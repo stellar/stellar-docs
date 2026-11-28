@@ -85,6 +85,7 @@
   }
 
   var programmaticClick = false;
+  var userOverride = false;
   function selectTab(tab) {
     if (!tab || isSelected(tab)) return;
     programmaticClick = true;
@@ -96,6 +97,7 @@
   }
 
   function userHasOverridden() {
+    if (userOverride) return true;
     try {
       return sessionStorage.getItem(SESSION_OVERRIDE_KEY) === "1";
     } catch (e) {
@@ -104,6 +106,7 @@
   }
 
   function markUserOverride() {
+    userOverride = true;
     try {
       sessionStorage.setItem(SESSION_OVERRIDE_KEY, "1");
     } catch (e) {
