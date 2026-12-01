@@ -3,7 +3,7 @@ name: standards
 description: Stellar standards, ecosystem, and reference. Covers SEPs (Stellar Ecosystem Proposals), CAPs (Core Advancement Proposals), and a quick map for picking the right standard for wallets, anchors, payments, deposits/withdrawals, federation, deep links, and KYC. Also bundles ecosystem references (DeFi protocols, dev tools, wallets, infra, community projects), curated documentation links, and MCP servers (live tools such as Raven). Use when you need to know which SEP applies, or want a starting point for ecosystem integrations, official docs, or live MCP tooling.
 user-invocable: true
 argument-hint: "[standards or ecosystem lookup]"
-source: https://github.com/stellar/stellar-dev-skill/tree/b1785b7b74deef345b16b9ee7022afc334e24ea4/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/9098e8ba24de3299cda24b21bb5cb80aa1cb5d2b/skills
 ---
 
 # Standards, Ecosystem, and Resources
@@ -250,6 +250,16 @@ AMM protocol on Stellar.
 - **GitHub**: https://github.com/Phoenix-Protocol-Group
 - **Use Case**: Token swaps, liquidity pools
 
+#### XOXNO Swap Aggregator
+DEX aggregator that splits and routes swaps across Soroswap, Aquarius, Phoenix, Sushi, Comet, and Curve, and executes each route atomically through one router contract. `GET /api/v1/config` returns the live venue list.
+- **Use Case**: Best-price swaps, multi-venue routing, swaps inside lending strategies
+- **Website**: https://xoxno.com
+- **Docs**: https://xoxno.com/docs/stellar-aggregator/overview (append `.md` for Markdown)
+- **Agent skill**: [`xoxno-swap-aggregator/SKILL.md`](https://raw.githubusercontent.com/XOXNO/rs-lending-xlm/main/skills/xoxno-swap-aggregator/SKILL.md)
+- **API**: https://stellar-swap.xoxno.com (quotes and unsigned XDR, [OpenAPI](https://stellar-swap.xoxno.com/api-docs/openapi.json)), no API key
+- **SDK**: TypeScript [`@xoxno/sdk-js`](https://github.com/XOXNO/sdk-js) (`stellar-lending`: `getStellarAggregatorQuote`, `buildStellarExecuteStrategyTx`)
+- **Router (mainnet)**: `CCVENFSVCBYDHVOACFZXMNNYVOZ3LKXPZYU5LUI4N7KTXOKRVYD7F3TR`
+
 ### Yield & Vaults
 
 #### DeFindex
@@ -326,6 +336,27 @@ Payments platform with yield features.
 SDK for integrating multiple Stellar wallets.
 - **GitHub**: https://github.com/Creit-Tech/Stellar-Wallets-Kit
 - **Supports**: Varial, LOBSTR, xBull, Albedo, Rabet, Hana, Ledger, Trezor, WalletConnect
+
+#### WalletConnect
+Open protocol that connects mobile wallets to dapps. It defines a `stellar` namespace.
+- **Docs**: https://docs.walletconnect.com/wallets/chains/stellar
+- **Chains (CAIP-2)**: `stellar:pubnet`, `stellar:testnet`. Accounts are CAIP-10, for example `stellar:pubnet:G...`
+- **Methods**: `stellar_signXDR`, `stellar_signAndSubmitXDR`, `stellar_signMessage`, `stellar_signAuthEntry`
+- **Events**: `accountsChanged`, `chainChanged`
+- **Status**: the Stellar RPC standard is a proposal under review, so shapes can change
+- **Dapp integration**: the Stellar Wallets Kit WalletConnect module needs a project ID and app metadata. See [dapp/walletconnect.md](/.well-known/agent-skills/dapp/skill.md#walletconnect-on-stellar)
+
+#### WalletConnect Pay
+Payment network where WalletConnect Pay builds the payment and the wallet only signs. Supports Stellar since 29 October 2026; LOBSTR was the first live wallet.
+- **Docs**: https://docs.walletconnect.com/payments/wallets/token-chain-support/stellar-support
+- **Network and asset**: `stellar:pubnet` only, Circle USDC (`stellar:pubnet/asset:USDC-GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN`)
+- **Fees**: WalletConnect Pay wraps the signed transaction in a fee bump and pays the XLM fee. The buyer needs only USDC
+- **Wallet rules**:
+  - Sign with `stellar_signXDR` and return the envelope. Never use `stellar_signAndSubmitXDR`: the buyer then pays the fee and uses the payment's sequence number
+  - Advertise only `G...` accounts. Muxed (`M...`) accounts are not valid
+  - The account must exist and hold a USDC trustline with enough USDC, or the gateway does not offer Stellar
+  - Do not change the fee, sequence number, time bounds, memo or operations. The gateway rejects a changed envelope
+- **Implementation guide**: [dapp/walletconnect.md](/.well-known/agent-skills/dapp/skill.md#wallet-accept-walletconnect-pay)
 
 ## Developer Tools
 
@@ -481,7 +512,7 @@ Community-powered price oracle for Stellar.
 - **Docs**: https://developers.stellar.org/docs/data/oracles/oracle-providers
 - **Interface**: SEP-40 plus extensions: https://reflector.network/docs/interface. Read `decimals()` and `resolution()` from the contract; do not hard-code them.
 - **Features**: SEP-40 compatible, on-chain/off-chain prices, webhooks
-- **Integrations**: Blend, OrbitCDP, DeFindex, EquitX, Slender
+- **Integrations**: Blend, OrbitCDP, DeFindex, EquitX, Slender, XOXNO
 - **Examples**: staleness rules for Reflector, Chainlink Data Feeds and Pyth Pro side by side: https://github.com/kaankacar/stellar-chainlink-demo/blob/main/docs/field-note/oracle-comparison.md
 
 #### DIA Oracle
@@ -515,6 +546,17 @@ Pull oracle (formerly Pyth Lazer) with sub-second prices, live on Stellar mainne
 - **Freshness**: the verifier checks only that a currently trusted signer signed the update. It does not check price age or block replay. Request the `feedUpdateTimestamp` property and reject old or carried-forward feeds in your contract.
 - **Access**: needs a Pyth Pro API key from a Pyth Terminal account: https://docs.pyth.network/pro/acquire-api-key. Check that your plan covers the feeds you need, such as XLM/USD.
 - **Examples**: Pyth Pro prices verified and stored in a Soroban contract on testnet, with tests and scripts: https://github.com/kaankacar/stellar-pyth-pro-demo
+
+#### RedStone
+Push oracle with multi-source prices for majors, stablecoins, and tokenized assets.
+- **Website**: https://www.redstone.finance
+- **Docs**: https://docs.redstone.finance/docs/technical-reference/non-evm-chains/stellar/ (contract IDs: https://developers.stellar.org/docs/data/oracles/oracle-providers)
+- **Interface**: one SEP-40 contract (`lastprice`, `price`, `prices`) for supported Stellar assets, plus per-asset MultiFeed contracts that read from a shared adapter
+- **SEP-40 (mainnet)**: `CBMGLKUQZVSAIL5CPDDAWSUY7MAKXISHMOZEVLMBUWBMFGHRJSR4WYRF`
+- **MultiFeed adapter**: mainnet `CA526Y2NQWGWVVQ7RFFPGAZMU66PSYJ3UC2MTVAV4ZU7OM5BOPHDXUSG`, testnet `CBIHT4HVRIT5OMVLSXZ44J2ZAXYBDDGOSCN3LTN2DOC6SWHDS5IP6BK3`
+- **Updates**: on a 0.01 to 0.5 percent deviation or a heartbeat, depending on the feed. Most heartbeats are 12 or 24 hours; a few feeds update every few minutes or every 6 hours.
+- **SDK**: Rust https://github.com/redstone-finance/rust-sdk
+- **Integrations**: Blend, Templar, XOXNO
 
 #### Band Protocol
 Cross-chain data oracle on BandChain.
@@ -647,6 +689,7 @@ Notable teams shipping production-level code on Stellar. For a broader directory
 | **Creit Tech** | [creit.tech](https://creit.tech) | [Creit-Tech](https://github.com/Creit-Tech) | [@CreitTech_](https://x.com/CreitTech_) | Stellar Wallets Kit, xBull, SorobanHub |
 | **Ultra Stellar** | [ultrastellar.com](https://ultrastellar.com) | [lobstrco](https://github.com/lobstrco) | [@Lobstrco](https://x.com/Lobstrco) | LOBSTR wallet, StellarExpert |
 | **Trustless Work** | [trustlesswork.com](https://www.trustlesswork.com) | [Trustless-Work](https://github.com/Trustless-Work) | [@TrustlessWork](https://x.com/TrustlessWork) | Escrow-as-a-Service platform |
+| **Boundless** | [boundlessfi.xyz](https://www.boundlessfi.xyz) | [boundlessfi](https://github.com/boundlessfi) | [@boundless_fi](https://x.com/boundless_fi) | Hackathon, bounty, grant, and crowdfunding platform |
 
 ## Project Directories
 
@@ -673,6 +716,17 @@ Grants up to $150K per funding round.
 Security audit funding for SCF projects.
 - **Website**: https://stellar.org/grants-and-funding/soroban-audit-bank
 - **Features**: Pre-negotiated audit rates, readiness checklist
+
+### Hackathon & Bounty Platforms
+
+#### Boundless
+Platform for Stellar hackathons, bounties, grants, and crowdfunding. Builders find open programs and submit work. Organizers fund prizes into a Soroban escrow contract and winners are paid in USDC.
+- **Website**: https://www.boundlessfi.xyz
+- **Browse**: [Hackathons](https://www.boundlessfi.xyz/hackathons), [Bounties](https://www.boundlessfi.xyz/bounties), [Grants](https://www.boundlessfi.xyz/grants)
+- **Docs**: https://docs.boundlessfi.xyz
+- **GitHub**: https://github.com/boundlessfi
+- **Mainnet Escrow Contract**: `CCFVEGOQJEM47LRAJU2LHEK4KTL5VYN7AOGZ2HH2GNHAMXTILNMMJGQZ`
+- **Features**: Built-in USDC wallet, application credits that keep spam out, regional chapters, testing quests, judge panels and scoring, milestone releases for crowdfunding, one reputation and leaderboard across every program
 
 ## Real-World Assets
 
