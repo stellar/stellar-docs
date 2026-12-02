@@ -325,6 +325,10 @@ const tokens: NavbarItem = {
       to: '/docs/tokens/cross-chain-transfers',
       label: 'CCTP',
     },
+    {
+      to: '/docs/tokens/usdt0-layerzero',
+      label: 'USDT0',
+    },
   ],
 }
 
@@ -348,6 +352,11 @@ const data: NavbarItem = {
       to: '/docs/data/analytics/hubble',
       label: 'Hubble',
       activeBasePath: 'docs/data/analytics/hubble'
+    },
+    {
+      to: '/docs/data/analytics/public-dashboards',
+      label: 'Dashboards',
+      activeBasePath: 'docs/data/analytics/public-dashboards'
     },
     {
       to: '/docs/data/analytics/analytics-providers',
@@ -428,6 +437,11 @@ const tools: NavbarItem = {
       to: '/docs/tools/cli',
       label: 'Stellar CLI',
       activeBasePath: 'docs/tools/cli'
+    },
+    {
+      to: '/docs/tools/cli/agent-cli',
+      label: 'Stellar CLI for Agents',
+      activeBasePath: 'docs/tools/cli/agent-cli'
     },
     {
       to: '/docs/tools/lab',

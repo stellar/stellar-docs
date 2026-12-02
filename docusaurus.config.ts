@@ -22,8 +22,11 @@ const config: Config = {
   title: "Stellar Docs",
   tagline:
     "Stellar is a self-serve distributed ledger that you can use as a backend to power all kinds of apps and services",
-  url: "https://developers.stellar.org",
+  url: "https://legacydocs.stellar.org",
   baseUrl: "/",
+  // Archived site: keep it out of search results so it doesn't compete with
+  // the Developer Portal. Also skips the sitemap.
+  noIndex: true,
   trailingSlash: false,
   onBrokenAnchors: "ignore",
   onBrokenLinks: "throw",
@@ -36,8 +39,11 @@ const config: Config = {
       async: true,
     },
   ],
-  // Exposes a WebMCP `search_docs` tool to in-browser AI agents (#2556).
-  clientModules: ['./src/clientModules/webmcp.ts'],
+  clientModules: [
+    // Exposes a WebMCP `search_docs` tool to in-browser AI agents (#2556).
+    './src/clientModules/webmcp.ts',
+    './src/clientModules/apiReferenceMarkdownButton.js',
+  ],
   plugins: [
     "docusaurus-plugin-sass",
     [
@@ -55,6 +61,7 @@ const config: Config = {
           horizon: {
             specPath: "openapi/horizon/bundled.yml",
             outputDir: "docs/data/apis/horizon/api-reference",
+            showInfoPage: false,
             sidebarOptions: {
               groupPathsBy: "tagGroup",
             },
@@ -63,17 +70,20 @@ const config: Config = {
             specPath: "openapi/anchor-platform/bundled-platform.yaml",
             outputDir: "docs/platforms/anchor-platform/api-reference/platform/transactions",
             hideSendButton: true,
+            showInfoPage: false,
             template: "src/template.mustache",
           } satisfies OpenApiPlugin.Options,
           ap_callbacks: {
             specPath: "openapi/anchor-platform/bundled-callbacks.yaml",
             outputDir: "docs/platforms/anchor-platform/api-reference/callbacks",
             hideSendButton: true,
+            showInfoPage: false,
             template: "src/template.mustache",
           } satisfies OpenApiPlugin.Options,
           stellar_disbursement_platform: {
             specPath: "openapi/stellar-disbursement-platform/bundled.yaml",
             outputDir: "docs/platforms/stellar-disbursement-platform/api-reference",
+            showInfoPage: false,
             sidebarOptions: {
               groupPathsBy: "tag",
               categoryLinkSource: 'tag',
@@ -86,21 +96,9 @@ const config: Config = {
     './src/plugins/route-export/index.ts',
     './src/plugins/analytics-module/index.ts',
     'docusaurus-markdown-source-plugin',
-    [
-      "docusaurus-plugin-llms",
-      {
-        generateLLMsTxt: false, // keep our curated static/llms.txt untouched
-        generateLLMsFullTxt: true,
-        docsDir: "docs",
-        llmsFullTxtFilename: "llms-full.txt",
-        title: "Stellar Developer Documentation",
-        description:
-          "Full text of the Stellar developer documentation, concatenated as Markdown for LLM ingestion.",
-        includeBlog: false,
-        excludeImports: true,
-        removeDuplicateHeadings: true,
-      },
-    ],
+    // Dumps the .md-twin → source-file map consumed by the postbuild step
+    // that restores <CodeExample> content (scripts/rewrite_md_code_examples.mjs).
+    './src/plugins/markdown-source-map/index.ts',
   ],
   markdown: {
     mermaid: true,
@@ -135,7 +133,6 @@ const config: Config = {
           rehypePlugins: [rehypeKatex],
           sidebarPath: "config/sidebars.ts",
           sidebarItemsGenerator: require("./src/sidebar-generator"),
-          editUrl: "https://github.com/stellar/stellar-docs/edit/main",
           exclude: ['**/component/**', '**/CONTRIBUTING.md'],
         },
         theme: {
@@ -147,6 +144,25 @@ const config: Config = {
         },
         googleTagManager: {
           containerId: "GTM-M2JLH37",
+        },
+        sitemap: {
+          // Files under static/ bypass the Docusaurus build, so pages served
+          // from there never appear in the generated sitemap. /launch/usdt0 is
+          // a permanent page and was invisible to crawlers without this.
+          createSitemapItems: async ({
+            defaultCreateSitemapItems,
+            ...rest
+          }) => {
+            const items = await defaultCreateSitemapItems(rest);
+            return [
+              ...items,
+              {
+                url: `${rest.siteConfig.url}/launch/usdt0`,
+                changefreq: "weekly",
+                priority: 0.5
+              },
+            ];
+          },
         },
       } satisfies Preset.Options,
     ],
@@ -161,6 +177,12 @@ const config: Config = {
   ],
   headTags: headTags,
   themeConfig: {
+    announcementBar: {
+      id: 'legacy-docs',
+      content:
+        'This version of the Stellar Docs is no longer updated. Find the latest guides and references in the new <a href="https://developers.stellar.org">Stellar Developer Portal</a>.',
+      isCloseable: false,
+    },
     docs: {
       sidebar: {
         autoCollapseCategories: false,
@@ -187,7 +209,7 @@ const config: Config = {
         navbarItems.validators,
         ...navbarItems.translation,
         {
-          href: "https://github.com/stellar/stellar-docs",
+          href: "https://github.com/stellar/stellar-docs/tree/legacy-docs",
           position: "right",
           className: "header-github-link",
           'aria-label': "GitHub",
