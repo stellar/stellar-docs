@@ -13,7 +13,7 @@ Here we will look at the objects involved and their definitions.
 
 ## RPC Services
 
-Stellar Development Foundation provides a testnet RPC service at `http://soroban-testnet.stellar.org`. For public network providers please refer to the [Ecosystem RPC Providers](../../../data/apis/rpc/providers.mdx) list.
+Stellar Development Foundation provides a testnet RPC service at `http://soroban-testnet.stellar.org`. For public network providers please refer to the [Ecosystem RPC Providers](../../../data/apis/rpc/providers) list.
 
 ### Testnet Endpoint:
 
@@ -30,7 +30,7 @@ interface SimulateTransactionParams {
 }
 ```
 
-**SimulateTransactionResult** is the return result from the call. It includes [many useful things](../../../data/apis/rpc/api-reference/methods/simulateTransaction.mdx)!
+**SimulateTransactionResult** is the return result from the call. It includes [many useful things](../../../data/apis/rpc/api-reference/methods/simulateTransaction)!
 
 ## Things `simulateTransaction` is used for:
 
@@ -38,7 +38,7 @@ interface SimulateTransactionParams {
 2. **Footprint Determination**: To determine the ledger footprint, which includes all the data entries the transaction will read or write.
 3. **Authorization Identification**: To identify the authorizations required for the transaction.
 4. **Error Detection**: To detect potential errors and issues before actual submission, saving time and network resources.
-5. **Restoring Archived Ledger Entries or Contract Code**: To prepare and restore archived data before actual transaction submission.
+5. **Restoring Archived Ledger Entries or Contract Code**: To restore archived data automatically in the invocation, or to prepare a manual restore when needed.
 6. **Simulating Contract Getter Calls**: To retrieve certain data from the contract without affecting the ledger state. (It's worth noting you could also retrieve certain contract data direct from the ledgerkeys without simulation if it doesn't require any manipulation within the contract logic.)
 7. **Resource Calculation**: To calculate the necessary resources (CPU instructions, memory, etc.) that a transaction will consume.
 
@@ -70,8 +70,19 @@ async function simulateTransaction(transactionXDR) {
     body: JSON.stringify(requestBody),
   });
 
-  const result = await response.json();
-  console.log(JSON.parse(result));
+  // response.json() already returns a parsed object
+  const body = await response.json();
+  if (body.error) {
+    // Only a malformed JSON-RPC request gets a top-level `error`
+    throw new Error(`simulateTransaction failed: ${body.error.message}`);
+  }
+  if (body.result.error) {
+    // A failed simulation (bad transaction, contract trap, auth failure)
+    // is a normal response with `result.error` set
+    throw new Error(`simulation failed: ${body.result.error}`);
+  }
+  console.log(body.result);
+  return body.result;
 }
 
 // Example XDR transaction envelope
@@ -82,11 +93,13 @@ const transactionXDR =
 simulateTransaction(transactionXDR);
 ```
 
-### Using the JavaScript SDK
+### Using an SDK
 
-The Stellar SDK provides a convenient method to simulate a transaction:
+The Stellar SDKs provide a convenient method to simulate a transaction:
 
-```javascript
+<CodeGroup>
+
+```javascript JavaScript
 import {
   Keypair,
   rpc as StellarRpc,
@@ -97,29 +110,28 @@ import {
   Operation,
 } from "@stellar/stellar-sdk";
 
-const FRIENDBOT_URL = "https://friendbot-testnet.stellar.org/";
-
 const rpc_url = "https://soroban-testnet.stellar.org:443";
+
+// Initialize the rpcServer
+const RpcServer = new StellarRpc.Server(rpc_url, { allowHttp: true });
 
 // Generate a new keypair for transaction authorization.
 const keypair = Keypair.random();
 const secret = keypair.secret();
 const publicKey = keypair.publicKey();
 console.log("publicKey:", publicKey);
-// you need to fund the account.
-await fetch(`https://friendbot-testnet.stellar.org/?addr=${publicKey}`).then(
-  (res) => {
-    console.log(`funded account: ${publicKey}`);
-  },
-);
 
-// Initialize the rpcServer
-const RpcServer = new StellarRpc.Server(rpc_url, { allowHttp: true });
+// Fund the account with Friendbot. `fundAddress` checks that the funding
+// transaction succeeded and throws if it did not.
+await RpcServer.fundAddress(publicKey);
+console.log(`funded account: ${publicKey}`);
 
 // Load the account (getting the sequence number for the account and making an account object.)
 const account = await RpcServer.getAccount(publicKey);
 
-// Define the transaction
+// Define the transaction. This example only simulates it and never sends it,
+// so the fee does not matter here. To send a transaction, bid a fee from
+// getFeeStats() instead: BASE_FEE is the network minimum and gets outbid.
 const transaction = new TransactionBuilder(account, {
   fee: BASE_FEE,
 })
@@ -136,25 +148,327 @@ const transaction = new TransactionBuilder(account, {
   .build();
 // If you want to get this as an XDR string directly, you would use `transaction.toXDR('base64')`
 
-RpcServer.simulateTransaction(transaction).then((sim) => {
-  console.log("cost:", sim.cost);
+const sim = await RpcServer.simulateTransaction(transaction);
+console.log("latestLedger:", sim.latestLedger);
+
+if (StellarRpc.Api.isSimulationError(sim)) {
+  // A failed simulation has no result to decode, so report the error first.
+  console.error("error:", sim.error);
+} else if (!sim.result) {
+  // Only the simulation of a contract invocation returns a result.
+  console.log("no invocation result");
+} else {
+  console.log("minResourceFee:", sim.minResourceFee);
   console.log("result:", sim.result);
-  // the result is a ScVal and so we can parse that to human readable output using the sdk's `scValToNative` function:
-  console.log("humanReadable Result:", scValToNative(sim.result?.retval));
-  console.log("error:", sim.error);
-  console.log("latestLedger:", sim.latestLedger);
-});
+  // the result is a ScVal and so we can parse that to human readable output using the sdk's `scValToNative` function.
+  // A function that returns nothing decodes to `null`.
+  console.log("humanReadable Result:", scValToNative(sim.result.retval));
+}
 ```
+
+```python Python
+import requests
+from stellar_sdk import Keypair, Network, SorobanServer, TransactionBuilder, scval
+
+rpc_url = "https://soroban-testnet.stellar.org:443"
+
+# Initialize the rpc server
+rpc_server = SorobanServer(rpc_url)
+
+# Generate a new keypair for transaction authorization.
+keypair = Keypair.random()
+secret = keypair.secret
+public_key = keypair.public_key
+print("publicKey:", public_key)
+
+# Fund the account with Friendbot. raise_for_status() raises if the
+# funding request failed.
+friendbot_url = rpc_server.get_network().friendbot_url
+requests.get(friendbot_url, params={"addr": public_key}, timeout=30).raise_for_status()
+print(f"funded account: {public_key}")
+
+# Load the account (getting the sequence number for the account and making an
+# account object.)
+account = rpc_server.load_account(public_key)
+
+# Define the transaction. This example only simulates it and never sends it,
+# so the fee does not matter here, and the builder uses the network minimum.
+# To send a transaction, bid a fee from get_fee_stats() instead: the minimum
+# gets outbid.
+transaction = (
+    TransactionBuilder(account, Network.TESTNET_NETWORK_PASSPHRASE)
+    .set_timeout(30)
+    .append_invoke_contract_function_op(
+        # the contract function and address need to be set by you.
+        contract_id="CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+        function_name="symbol",
+        parameters=[],
+    )
+    .build()
+)
+# To get this as an XDR string directly, use `transaction.to_xdr()`
+
+sim = rpc_server.simulate_transaction(transaction)
+print("latestLedger:", sim.latest_ledger)
+
+if sim.error:
+    # A failed simulation has no result to decode, so report the error first.
+    print("error:", sim.error)
+elif not sim.results:
+    # Only the simulation of a contract invocation returns a result.
+    print("no invocation result")
+else:
+    print("minResourceFee:", sim.min_resource_fee)
+    print("result:", sim.results[0])
+    # the result is a base64 ScVal, so we can parse it to human readable output
+    # using the sdk's `scval.to_native` function.
+    # A function that returns nothing decodes to `None`.
+    print("humanReadable Result:", scval.to_native(sim.results[0].xdr))
+```
+
+```go Go
+package main
+
+import (
+  "context"
+  "log"
+  "net/http"
+  "net/url"
+
+  "github.com/stellar/go-stellar-sdk/keypair"
+  "github.com/stellar/go-stellar-sdk/strkey"
+  "github.com/stellar/go-stellar-sdk/txnbuild"
+  "github.com/stellar/go-stellar-sdk/xdr"
+
+  client "github.com/stellar/go-stellar-sdk/clients/rpcclient"
+  protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
+)
+
+const rpcURL = "https://soroban-testnet.stellar.org:443"
+
+func main() {
+  ctx := context.Background()
+
+  // Initialize the rpc client
+  rpcClient := client.NewClient(rpcURL, nil)
+  defer rpcClient.Close()
+
+  // Generate a new keypair for transaction authorization.
+  kp := keypair.MustRandom()
+  publicKey := kp.Address()
+  log.Println("publicKey:", publicKey)
+
+  // Fund the account with Friendbot, and stop if the funding request failed.
+  networkInfo, err := rpcClient.GetNetwork(ctx)
+  check(err)
+  resp, err := http.Get(networkInfo.FriendbotURL + "?addr=" + url.QueryEscape(publicKey))
+  check(err)
+  resp.Body.Close()
+  if resp.StatusCode != http.StatusOK {
+    log.Fatalf("friendbot returned %s", resp.Status)
+  }
+  log.Println("funded account:", publicKey)
+
+  // Load the account (getting the sequence number for the account and making an
+  // account object.)
+  account, err := rpcClient.LoadAccount(ctx, publicKey)
+  check(err)
+
+  // the contract function and address need to be set by you.
+  var contractID xdr.ContractId
+  copy(contractID[:], strkey.MustDecode(strkey.VersionByteContract, "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"))
+
+  // Define the transaction. This example only simulates it and never sends it,
+  // so the fee does not matter here. To send a transaction, bid a fee from
+  // GetFeeStats() instead: txnbuild.MinBaseFee is the network minimum and gets outbid.
+  transaction, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
+    SourceAccount:        account,
+    IncrementSequenceNum: true,
+    BaseFee:              txnbuild.MinBaseFee,
+    Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(30)},
+    Operations: []txnbuild.Operation{
+      &txnbuild.InvokeHostFunction{
+        HostFunction: xdr.HostFunction{
+          Type: xdr.HostFunctionTypeHostFunctionTypeInvokeContract,
+          InvokeContract: &xdr.InvokeContractArgs{
+            ContractAddress: xdr.ScAddress{
+              Type:       xdr.ScAddressTypeScAddressTypeContract,
+              ContractId: &contractID,
+            },
+            FunctionName: "symbol",
+            Args:         []xdr.ScVal{},
+          },
+        },
+        SourceAccount: publicKey,
+      },
+    },
+  })
+  check(err)
+
+  // The XDR string to simulate
+  transactionXDR, err := transaction.Base64()
+  check(err)
+
+  sim, err := rpcClient.SimulateTransaction(ctx, protocol.SimulateTransactionRequest{Transaction: transactionXDR})
+  check(err)
+  log.Println("latestLedger:", sim.LatestLedger)
+
+  if sim.Error != "" {
+    // A failed simulation has no result to decode, so report the error first.
+    log.Println("error:", sim.Error)
+  } else if len(sim.Results) == 0 || sim.Results[0].ReturnValueXDR == nil {
+    // Only the simulation of a contract invocation returns a result.
+    log.Println("no invocation result")
+  } else {
+    log.Println("minResourceFee:", sim.MinResourceFee)
+    log.Println("result:", *sim.Results[0].ReturnValueXDR)
+    // the result is a base64 ScVal. Go has no scValToNative, so decode it and
+    // read the arm that matches its type. `symbol` returns a string.
+    var retval xdr.ScVal
+    check(xdr.SafeUnmarshalBase64(*sim.Results[0].ReturnValueXDR, &retval))
+    if str, ok := retval.GetStr(); ok {
+      log.Println("humanReadable Result:", string(str))
+    } else {
+      log.Println("result type:", retval.Type)
+    }
+  }
+}
+
+func check(err error) {
+  if err != nil {
+    log.Fatal(err)
+  }
+}
+```
+
+```java Java
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+
+import org.stellar.sdk.KeyPair;
+import org.stellar.sdk.Network;
+import org.stellar.sdk.SorobanServer;
+import org.stellar.sdk.Transaction;
+import org.stellar.sdk.TransactionBuilder;
+import org.stellar.sdk.TransactionBuilderAccount;
+import org.stellar.sdk.operations.InvokeHostFunctionOperation;
+import org.stellar.sdk.responses.sorobanrpc.SimulateTransactionResponse;
+import org.stellar.sdk.scval.Scv;
+import org.stellar.sdk.xdr.SCVal;
+import org.stellar.sdk.xdr.SCValType;
+
+public final class Simulate {
+  private static final String RPC_URL = "https://soroban-testnet.stellar.org:443";
+
+  public static void main(String[] args) throws Exception {
+    // Initialize the rpc server
+    SorobanServer rpcServer = new SorobanServer(RPC_URL);
+
+    // Generate a new keypair for transaction authorization.
+    KeyPair keypair = KeyPair.random();
+    String publicKey = keypair.getAccountId();
+    System.out.println("publicKey: " + publicKey);
+
+    // Fund the account with Friendbot, and stop if the funding request failed.
+    String friendbotUrl = rpcServer.getNetwork().getFriendbotUrl();
+    HttpRequest fundRequest = HttpRequest.newBuilder(
+        URI.create(friendbotUrl + "?addr=" + URLEncoder.encode(publicKey, StandardCharsets.UTF_8)))
+      .GET()
+      .build();
+    HttpResponse<String> fundResponse =
+      HttpClient.newHttpClient().send(fundRequest, HttpResponse.BodyHandlers.ofString());
+    if (fundResponse.statusCode() != 200) {
+      throw new IllegalStateException("friendbot returned " + fundResponse.statusCode());
+    }
+    System.out.println("funded account: " + publicKey);
+
+    // Load the account (getting the sequence number for the account and making an
+    // account object.)
+    TransactionBuilderAccount account = rpcServer.getAccount(publicKey);
+
+    // Define the transaction. This example only simulates it and never sends it,
+    // so the fee does not matter here. To send a transaction, bid a fee from
+    // getFeeStats() instead: MIN_BASE_FEE is the network minimum and gets outbid.
+    Transaction transaction = new TransactionBuilder(account, Network.TESTNET)
+      .setBaseFee(Transaction.MIN_BASE_FEE)
+      .setTimeout(30)
+      .addOperation(
+        InvokeHostFunctionOperation.invokeContractFunctionOperationBuilder(
+            // the contract function and address need to be set by you.
+            "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+            "symbol",
+            Collections.emptyList())
+          .build())
+      .build();
+    // To get this as an XDR string directly, use `transaction.toEnvelopeXdrBase64()`
+
+    SimulateTransactionResponse sim = rpcServer.simulateTransaction(transaction);
+    System.out.println("latestLedger: " + sim.getLatestLedger());
+
+    if (sim.getError() != null) {
+      // A failed simulation has no result to decode, so report the error first.
+      System.out.println("error: " + sim.getError());
+    } else if (sim.getResults() == null || sim.getResults().isEmpty()) {
+      // Only the simulation of a contract invocation returns a result.
+      System.out.println("no invocation result");
+    } else {
+      System.out.println("minResourceFee: " + sim.getMinResourceFee());
+      System.out.println("result: " + sim.getResults().get(0).getXdr());
+      // the result is a base64 ScVal. Java has no scValToNative, so decode it and
+      // read the arm that matches its type. `symbol` returns a string.
+      SCVal retval = sim.getResults().get(0).parseXdr();
+      if (retval.getDiscriminant() == SCValType.SCV_STRING) {
+        System.out.println(
+          "humanReadable Result: " + new String(Scv.fromString(retval), StandardCharsets.UTF_8));
+      } else {
+        System.out.println("result type: " + retval.getDiscriminant());
+      }
+    }
+  }
+}
+```
+
+</CodeGroup>
 
 #### Running the example
 
 To run the above code, you will need to install the Stellar SDK into your project. You can do this by running the following command in your project directory:
 
-`npm install @stellar/stellar-sdk`
+<CodeGroup>
 
-Once your project is set up, you can create a new mjs file and paste the code above. You can then run the file using Node.js by running:
+```bash JavaScript
+npm install @stellar/stellar-sdk
+```
+
+```bash Python
+pip install stellar-sdk
+```
+
+```bash Go
+go get github.com/stellar/go-stellar-sdk
+```
+
+```xml Java
+<!-- Maven: add to the <dependencies> section of pom.xml -->
+<dependency>
+  <groupId>network.lightsail</groupId>
+  <artifactId>stellar-sdk</artifactId>
+  <version>6.0.0</version>
+</dependency>
+```
+
+</CodeGroup>
+
+Once your project is set up, create a new file and paste the code above. For JavaScript, use an `.mjs` file and run it with Node.js:
 
 `node <filename>.mjs`
+
+For Python, run it with `python <filename>.py`. For Go, run it with `go run <filename>.go` inside a Go module. For Java, save it as `Simulate.java` in a Maven project and run its `main` method.
 
 ## Understanding the Footprint
 
@@ -167,11 +481,13 @@ The footprint ensures that a transaction is aware of all the ledger entries it w
 
 ## Assembling a Transaction
 
-Once you have simulated the transaction and obtained the necessary data, you can assemble the transaction for actual submission. The `assembleTransaction` function in the SDK helps with this process, but you can also call `prepareTransaction` to have it both simulate and assemble the transaction for you in one step. Using the JavaScript SDK, we can call [`assembleTransaction`](https://stellar.github.io/js-stellar-sdk/module-rpc.html#.assembleTransaction) to easily assemble a transaction.
+Once you have simulated the transaction and obtained the necessary data, you can assemble the transaction for actual submission. The `assembleTransaction` function in the SDK helps with this process, but you can also call `prepareTransaction` to have it both simulate and assemble the transaction for you in one step. Using the JavaScript SDK, we can call [`assembleTransaction`](https://stellar.github.io/js-stellar-sdk/reference/network-rpc/#rpcassembletransaction) to easily assemble a transaction.
 
 ## Handling Archived Ledger Entries
 
-When a ledger entry is archived, it needs to be restored before the transaction can be submitted. This is indicated in the `restorePreamble` field of the result.
+Since Protocol 23, you usually do not need a separate restore step. When simulation finds archived persistent entries, including contract code, it adds them to the restore list in the returned `transactionData` (`archivedSorobanEntries`). The same `InvokeHostFunction` transaction restores those entries first and then runs the host function. `assembleTransaction` and `prepareTransaction` copy this data into your transaction. Learn more in [Contract Data Automatic Restoration](/docs/learn/fundamentals/contract-development/storage/state-archival#contract-data-automatic-restoration).
+
+For a contract invocation, Stellar RPC normally returns no `restorePreamble`. A manual `RestoreFootprint` operation is a rare fallback, for example when automatic restoration makes the transaction too large for the network limits, or when you want to pay the restoration fees yourself. The [`RestoreFootprintOp` section](/docs/learn/fundamentals/contract-development/storage/state-archival#restorefootprintop) lists these cases. When a simulation result does include a `restorePreamble`, it holds the fee and the transaction data for that restore transaction:
 
 ```typescript
 interface RestorePreamble {
@@ -180,187 +496,7 @@ interface RestorePreamble {
 }
 ```
 
-Here is an example for handling restoration using the `restorePreamble` to restore archived data:
-
-```typescript
-// Make sure to add the necessary imports:
-import { Contract } from "@stellar/stellar-sdk/contract";
-import {
-  Account,
-  Keypair,
-  Operation,
-  SorobanDataBuilder,
-  rpc as StellarRpc,
-  TimeoutInfinite,
-  Transaction,
-  TransactionBuilder,
-  scValToNative,
-  xdr,
-} from "@stellar/stellar-sdk";
-/**
- * Simulates a restoration transaction to determine if restoration is needed.
- * This function first checks the ledger entry for the given WASM hash. If the entry is found and has expired,
- * it attempts a restoration. If the entry hasn't expired yet but the TTL needs extension, it proceeds with TTL extension.
- * @param contract - The address of the contract to check
- * @param txParams - The transaction parameters including account and signer.
- * @returns A promise that resolves to a simulation response, indicating whether restoration or TTL extension is needed.
- */
-export async function simulateRestorationIfNeeded(
-  contract: ContractAddress,
-  txParams: TxParams,
-): Promise<
-  StellarRpc.Api.SimulateTransactionRestoreResponse | string | undefined
-> {
-  try {
-    const RpcServer = new StellarRpc.Server(
-      "https://soroban-testnet.stellar.org",
-      { allowHttp: true },
-    );
-    const account = await RpcServer.getAccount(txParams.account.accountId());
-    const contract = new Contract(contract);
-    const ledgerKey = contract.getFootprint();
-    const response = await RpcServer.getLedgerEntries(ledgerKey);
-    // Here we parse the response to make sure we got a response and that the liveUntilLedgerSeq parameter is there to make sure it's the response we want before continuing.
-    if (
-      response.entries &&
-      response.entries.length > 0 &&
-      response.entries[0].liveUntilLedgerSeq
-    ) {
-      const expirationLedger = response.entries[0].liveUntilLedgerSeq;
-      const desiredLedgerSeq = response.latestLedger + 500000;
-      // Be very aware of how many ledgers you want to extend it by.  It could quickly become extremely pricey in fees.
-      let extendLedgers = desiredLedgerSeq - expirationLedger;
-      if (extendLedgers < 10000) {
-        extendLedgers = 10000;
-      }
-      console.log("Expiration:", expirationLedger);
-      console.log("Desired TTL:", desiredLedgerSeq);
-      const sorobanData = new SorobanDataBuilder()
-        .setReadWrite([ledgerKey])
-        .build();
-      const restoreTx = new TransactionBuilder(
-        account,
-        txParams.txBuilderOptions,
-      )
-        .setSorobanData(sorobanData)
-        .addOperation(Operation.restoreFootprint({})) // The actual restore operation
-        .build();
-      // Simulate a transaction with a restoration operation to check if it's necessary
-
-      const restorationSimulation: StellarRpc.Api.SimulateTransactionResponse =
-        await RpcServer.simulateTransaction(restoreTx);
-
-      //check if restore is necessary. this code also checks if the simulation was successful.
-      const restoreNeeded = StellarRpc.Api.isSimulationRestore(
-        restorationSimulation,
-      );
-      console.log(`restoration needed: ${restoreNeeded}`);
-      // Check if the simulation indicates a need for restoration
-      if (restoreNeeded) {
-        return restorationSimulation as StellarRpc.Api.SimulateTransactionRestoreResponse;
-      } else {
-        console.log("No restoration needed., bumping the ttl.");
-        const account1 = await RpcServer.getAccount(
-          txParams.account.accountId(),
-        );
-
-        const bumpTTLtx = new TransactionBuilder(
-          account1,
-          txParams.txBuilderOptions,
-        )
-          .setSorobanData(
-            new SorobanDataBuilder().setReadOnly([ledgerKey]).build(),
-          )
-          .addOperation(
-            Operation.extendFootprintTtl({
-              extendTo: desiredLedgerSeq,
-            }),
-          ) // The actual TTL extension operation
-          .build();
-        const ttlSimResponse: StellarRpc.Api.SimulateTransactionResponse =
-          await RpcServer.simulateTransaction(bumpTTLtx);
-        const assembledTx = StellarRpc.assembleTransaction(
-          bumpTTLtx,
-          ttlSimResponse,
-        ).build();
-        const signedTx = new Transaction(
-          await txParams.signerFunction(assembledTx.toXDR()),
-          Networks.TESTNET,
-        );
-        // submit the assembled and signed transaction to bump it.
-        try {
-          const response = await sendTransaction(signedTx, (result) => {
-            console.log(`bump ttl for contract result: ${result}`);
-            return result;
-          });
-          return response;
-        } catch (error) {
-          console.error("Transaction submission failed with error:", error);
-          throw error;
-        }
-      }
-    } else {
-      console.log("No ledger entry found for the given WASM hash.");
-    }
-  } catch (error) {
-    console.error("Failed to simulate restoration:", error);
-    throw error;
-  }
-}
-
-/**
- * Handles the restoration of a Soroban contract.
- * @param {StellarRpc.Api.SimulateTransactionRestoreResponse} simResponse - The simulation response containing restoration information.
- * @param {TxParams} txParams - The transaction parameters.
- * @returns {Promise<void>} A promise that resolves when the restoration transaction has been submitted.
- */
-export async function handleRestoration(
-  simResponse: StellarRpc.Api.SimulateTransactionRestoreResponse,
-  txParams: TxParams,
-): Promise<void> {
-  const RpcServer = new StellarRpc.Server(
-    "https://soroban-testnet.stellar.org",
-    { allowHttp: true },
-  );
-  const restorePreamble = simResponse.restorePreamble;
-  console.log("Restoring for account:", txParams.account.accountId());
-  const account = await RpcServer.getAccount(txParams.account.accountId());
-  // Construct the transaction builder with the necessary parameters
-  const restoreTx = new TransactionBuilder(account, {
-    ...txParams.txBuilderOptions,
-    fee: restorePreamble.minResourceFee, // Update fee based on the restoration requirement
-  })
-    .setSorobanData(restorePreamble.transactionData.build()) // Set Soroban Data from the simulation
-    .addOperation(Operation.restoreFootprint({})) // Add the RestoreFootprint operation
-    .build(); // Build the transaction
-
-  const simulation: StellarRpc.Api.SimulateTransactionResponse =
-    await RpcServer.simulateTransaction(restoreTx);
-  const assembledTx = StellarRpc.assembleTransaction(
-    restoreTx,
-    simulation,
-  ).build();
-
-  const signedTx = new Transaction(
-    await txParams.signerFunction(assembledTx.toXDR()),
-    Networks.TESTNET,
-  );
-
-  console.log("Submitting restoration transaction");
-
-  try {
-    // Submit the transaction to the network
-    const response = await RpcServer.sendTransaction(signedTx);
-    console.log(
-      "Restoration transaction submitted successfully:",
-      response.hash,
-    );
-  } catch (error) {
-    console.error("Failed to submit restoration transaction:", error);
-    throw new Error("Restoration transaction failed");
-  }
-}
-```
+For the manual path, see [Restore archived contract data](/docs/build/guides/archival/restore-data). Its example submits the `RestoreFootprint` transaction from the `restorePreamble` and then retries the invocation.
 
 ## Fees and Resource Usage
 
@@ -373,11 +509,11 @@ Soroban smart contracts on Stellar use a multidimensional resource fee model, ch
 5. **Events & Return Value Size**: Size of the events produced by the contract and the return value of the top-level contract function.
 6. **Ledger Space Rent**: Payment for ledger entry TTL extensions and rent payments for increasing ledger entry size.
 
-Fees are calculated based on the resource consumption declared in the transaction. Refundable fees are charged before execution and refunded based on actual usage, while non-refundable fees are calculated from CPU instructions, read bytes, write bytes, and transaction size. [Check out this document for a more in depth understanding of fees and metering.](../../../learn/fundamentals/fees-resource-limits-metering.mdx)
+Fees are calculated based on the resource consumption declared in the transaction. Refundable fees are charged before execution and refunded based on actual usage, while non-refundable fees are calculated from CPU instructions, read bytes, write bytes, and transaction size. [Check out this document for a more in depth understanding of fees and metering.](../../../learn/fundamentals/fees-resource-limits-metering)
 
 ## Error Handling
 
-The transaction simulation mechanism provides an estimation of CPU and memory consumption of a contract invocation during a transaction. It also highlights [potential errors and resource limitations](../../../learn/fundamentals/contract-development/errors-and-debugging/debugging-errors.mdx#1-transaction-simulation) of the invocation before actual submission.
+The transaction simulation mechanism provides an estimation of CPU and memory consumption of a contract invocation during a transaction. It also highlights [potential errors and resource limitations](../../../learn/fundamentals/contract-development/errors-and-debugging/debugging-errors#1-transaction-simulation) of the invocation before actual submission.
 
 ## Backend Code and Workflow
 
@@ -405,7 +541,7 @@ These functions are defined in the [`rs-soroban-env`](https://github.com/stellar
 
 For more information and examples, check out the code and other documentation:
 
-- [openRpc Documentation](../../../data/apis/rpc/api-reference/methods/simulateTransaction.mdx)
+- [openRpc Documentation](../../../data/apis/rpc/api-reference/methods/simulateTransaction)
 - [openRpc json Specification](https://github.com/stellar/stellar-docs/tree/main/openrpc)
 - [preflight.go](https://github.com/stellar/stellar-rpc/blob/release/v22.1.2/cmd/stellar-rpc/internal/preflight/preflight.go)
 - [Soroban Example Code](https://github.com/stellar/soroban-examples)
