@@ -1,0 +1,519 @@
+---
+title: Choose a source of randomness for your contract
+sidebarTitle: Choose a randomness source
+description: Compare the built-in PRNG, commit-reveal schemes, and drand rounds verified on-chain as sources of randomness for contracts on the Stellar network.
+---
+
+Many contracts need to pick something at random: one entry out of hundreds, or the order of a queue. When something of value rides on the pick, nobody should be able to predict or steer it. That's hard on a blockchain: every validator runs your contract and must reach the same result, so a contract can't toss a coin of its own. Whatever looks random to it was computed from data that someone saw, or chose, first.
+
+This guide compares the sources of randomness that a contract on the Stellar network can use, and asks two questions of each: who could learn the value while the inputs to the decision can still change, and who could change the value itself. Terms are defined in the [Glossary](#glossary) at the end.
+
+<Tip>
+
+**The short answer**
+
+If nothing of value depends on the result, use `env.prng()`. If something does, store every input to the decision first (commit), and only then learn the value (reveal). If you can accept some validator influence, do it with commit-reveal and `env.prng()`. If you can't, commit to a future [drand](https://drand.love) round that your contract verifies, one published well after the commit. For a few known participants who decide together, see [Commit-reveal between participants](#commit-reveal-between-participants).
+
+</Tip>
+
+## Why randomness is hard for a contract
+
+Picture a contract that picks one of 500 entries. Three parties could tilt the pick:
+
+- **The caller** decides whether and when to call. If it can see the result during its own transaction, it can make the transaction fail whenever it dislikes the result, and try again.
+- **Validators** choose each ledger's close time and transaction set, and the network derives the seed of the built-in pseudo-random number generator (PRNG) from that set.
+- **The source of an outside value**, such as a randomness beacon or an oracle, could learn the value before everyone else, or withhold it.
+
+Every defense in this guide applies one rule: **commit first, learn later**. Store every input to the decision before anyone you're defending against can learn the random value, so that by the time they know it there's nothing left to change. The options differ in whom that protects you from, and in who can learn the value early. Read each timeline from top to bottom.
+
+**`env.prng()`:**
+
+```mermaid
+flowchart TB
+    accTitle: Who learns the random value with env.prng()
+    accDescr: The seed is public once the ledger is nominated. During its own call, the caller sees the result and can make the call fail.
+    P1["Ledger nominated: the seed is public"] --> P2["Your call: the caller sees the result"] --> P3["The caller can make the call fail"]
+```
+
+**Commit-reveal with `env.prng()`:**
+
+```mermaid
+flowchart TB
+    accTitle: Who learns the random value with commit-reveal and env.prng()
+    accDescr: The commit stores the inputs and a seed that validators can influence. Once the commit is stored, the seed is public, but the inputs can no longer change. The reveal, in a later ledger, makes the decision.
+    C1["Commit: inputs and a seed validators influence"] --> C2["Seed public, inputs fixed"] --> C3["Reveal, in a later ledger: decide"]
+```
+
+**A future drand round:**
+
+```mermaid
+flowchart TB
+    accTitle: Who learns the random value with a future drand round
+    accDescr: The commit stores the round and the inputs, when nobody outside a colluding threshold of drand nodes can compute the value. The margin passes, drand publishes the round and everyone learns the value, and anyone submits its signature to reveal.
+    D1["Commit: round and inputs stored"] --> D2["The margin passes"] --> D3["drand publishes: everyone learns the value"] --> D4["Reveal: anyone submits the signature"]
+```
+
+Only in the third timeline does the value become computable after the commit, and before the round's publication time only a colluding threshold of drand nodes could compute it. In the second, the rule holds against the caller but not against validators.
+
+## Compare the options
+
+Costs are medians of simulations on Testnet (protocol 30) on November 4, 2026. On Mainnet, storing the commitment pays about 17 times as much rent (see [Measured costs](#measured-costs)). One stroop is 0.0000001 XLM.
+
+| Option | Guarantees | Leaves open | Cost | Use it when |
+| --- | --- | --- | --- | --- |
+| Ledger data (close time, sequence number) | Nothing | Anyone can predict it; a validator can shift the close time | Nothing beyond the call | Never, for randomness |
+| [`env.prng()`](#the-built-in-prng) | A fresh value in every invocation | Validators influence the seed; callers can retry | 6,348 stroops for a call that draws once, 68 more than an empty call | Nothing of value depends on the result |
+| [Commit-reveal with `env.prng()`](#commit-reveal-with-the-prng) | Callers can't retry | Validators influence the seed; the outcome is public before the reveal | 24,109 stroops to store the commitment, rent included; 6,458 to reseed and draw | Validator influence is acceptable |
+| [Commit-reveal between participants](#commit-reveal-between-participants) | Nobody can predict the value until the last honest participant reveals | The last to reveal can compute the result first and withhold | Not measured; one commitment per participant | A few known participants decide together |
+| [A future drand round, verified by your contract](#verify-a-round-in-your-contract) | Nobody can know the value when the inputs are fixed, if the close time lags by less than your margin, and nobody can change a round's value | A colluding threshold of drand nodes could compute values early; if drand stops, or someone holds a round back, the decision waits | 24,109 stroops to store the commitment, rent included; 14,985 to verify the round and derive its value | Something of value depends on the result |
+| [A drand relay](#three-ways-to-bring-the-value-on-chain) | As above, once the round you committed to is stored | Anyone who can upgrade the relay contract | Not measured here; the feeder pays for every round it stores | Many contracts share one stream of rounds |
+| [A verifiable random function (VRF) oracle](#three-ways-to-bring-the-value-on-chain) | Depends on the design | The operator can withhold results it dislikes, and one that can rotate keys can bias them | Not measured; a request, a fulfillment, and any fee | You want a callback and trust the operator |
+
+```mermaid
+flowchart TD
+    accTitle: Choosing a source of randomness
+    accDescr: If nothing of value depends on the result, use env.prng(). If validator influence is acceptable, use commit-reveal with env.prng(). If a few known participants decide together, use commit-reveal between participants. Otherwise, choose who brings the value on-chain: anyone, by submitting its signature to your contract; a drand relay; or a VRF oracle.
+    A{"Does anything of value depend on the result?"} -->|No| P["Use env.prng()"]
+    A -->|Yes| B{"Is it acceptable that validators could influence it?"}
+    B -->|Yes| C["Use commit-reveal with env.prng()"]
+    B -->|No| Q{"Do a few known participants decide together, all online?"}
+    Q -->|Yes| R["Use commit-reveal between participants"]
+    Q -->|No| D{"Who brings the random value on-chain?"}
+    D -->|"Anyone"| E["Verify a future drand round in your contract"]
+    D -->|"A shared contract"| F["Read the round you committed to from a drand relay"]
+    D -->|"A callback service"| G["Request from a VRF oracle"]
+```
+
+What you need to run each option:
+
+| Option | Who must be online | What you operate |
+| --- | --- | --- |
+| Ledger data, `env.prng()` | Nobody | Nothing |
+| Commit-reveal with `env.prng()` | Anyone, to reveal in a later ledger | Nothing |
+| Commit-reveal between participants | Every participant, in both phases | Nothing, but you need deposits or penalties against withholding |
+| A future drand round, verified by your contract | Anyone, to submit the round's signature | Nothing on-chain; someone fetches the signature and submits it |
+| A drand relay | A feeder, or anyone who pushes the round you need | A feeder, unless you rely on one that someone else runs |
+| A VRF oracle | The oracle | Nothing on-chain; the operator may charge a fee per request |
+
+<Info>
+
+**As of November 2026**
+
+**Checked:** November 2026. **Protocol:** Stellar Protocol 30. Projects, deployments, and network fees change, so this guide describes each project at the commit or release it links to, and Stellar code at the versions that [Software Versions](/docs/networks/software-versions) lists for protocol 30 on Mainnet.
+
+</Info>
+
+## What a contract gets on its own
+
+Two things come with every contract: ledger data and a built-in PRNG. Neither gives it a value that validators can't influence. That has to come from outside the network (see [Public randomness from drand](#public-randomness-from-drand)).
+
+### Ledger data
+
+The ledger tells a contract the time, `env.ledger().timestamp()`, and its position in the chain, `env.ledger().sequence()`. Neither is random: anyone can predict the next sequence number, and a validator proposes the close time. The network requires only that each close time is later than the previous one and at most 60 seconds ahead of a validator's clock ([stellar-core](https://github.com/stellar/stellar-core/blob/v30.0.0/src/herder/HerderSCPDriver.cpp#L275-L300)). It sets no limit on how far a close time can lag behind real time, although [a few seconds is usual](/docs/learn/fundamentals/stellar-data-structures/ledgers#close-time). That missing limit comes back when you choose a margin for drand.
+
+<Note>
+
+**Protocol 30 and close times**
+
+Protocol 30 ([CAP-88](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0088.md#existing-time-based-protocol-features)) gives each ledger a close time in milliseconds, but `env.ledger().timestamp()` still returns whole seconds, so two consecutive ledgers can report the same value. Order steps by sequence number and use timestamps only for time windows.
+
+</Note>
+
+### The built-in PRNG
+
+`env.prng()` gives every contract invocation a ChaCha20 generator, derived from a per-transaction seed that comes from the hash of the ledger's transaction set and the transaction's position in it. The [Soroban SDK documentation](https://docs.rs/soroban-sdk/29.0.1/soroban_sdk/prng/index.html) gives two warnings. The seed is public as soon as each ledger is [nominated](/docs/learn/fundamentals/stellar-consensus-protocol#nomination-protocol), that is, proposed during consensus, so the PRNG "**should never be used to generate secrets**". Validators control it, so the PRNG "**should only be used in applications where the risk of validator influence is acceptable**". A corrupt validator could bias it, the way it can bias which transactions enter a ledger, so ask whether anyone who runs a validator would gain from tilting your result. To pick one of `n` options when nothing of value depends on the result:
+
+```rust
+use soroban_sdk::Env;
+
+/// Picks one of `n` options (n > 0). Validators can influence this value and
+/// callers can retry the call, so use it only when nothing of value depends on
+/// the result.
+fn pick_one(env: &Env, n: u64) -> u64 {
+    env.prng().gen_range(0..n)
+}
+```
+
+### Why callers can retry the PRNG
+
+When something of value depends on the result, beware of **blind-replay attacks** ([rs-soroban-sdk#1748](https://github.com/stellar/rs-soroban-sdk/issues/1748), [soroban-examples#255](https://github.com/stellar/soroban-examples/issues/255)). An attacker contract calls a helper through a `try_` client method (or `env.try_invoke_contract`), the helper calls your contract and returns a recoverable error if the random choice doesn't suit the attacker, and the attacker repeats the call until it does. The error rolls back state changes but not the PRNG, which keeps advancing. This is deliberate, because if a failed call rolled the PRNG back, an attacker could make a call, see the value, fail on purpose, and then know exactly what its next call would get.
+
+To see how much retries help, suppose each attempt is a fresh draw from $n$ equally likely options and the attacker can make $k$ attempts. The chance that at least one of them gives the option it wants is
+
+```math
+\Pr[\text{hit}] = 1 - \left(1 - \frac{1}{n}\right)^{k} .
+```
+
+With 100 options and 50 attempts, that's about 39%, instead of 1%. The attempts can run in a loop within one transaction, so the only limit is the transaction's resource budget. The mitigation is commit-reveal, described next.
+
+## Commit-reveal with the PRNG
+
+Use this pattern for a single random decision that callers could retry, when validator influence is acceptable. The idea is to split the decision across two transactions, so that the caller is bound to the decision before the seed can be seen. The [host documents it](https://github.com/stellar/rs-soroban-env/blob/v30.0.1/soroban-env-host/src/host/prng.rs#L44-L66) as two steps:
+
+1. **Commit:** in one transaction, store every input to the decision, the current ledger sequence number `N`, and 32 bytes from `env.prng()` as the seed `S`.
+2. **Reveal:** in a later transaction, require that the ledger sequence number is greater than `N`, reseed the local PRNG with `S`, and make the decision.
+
+A caller can't tell during the commit whether `S` favors it, so it has no reason to abort, and it can't change `S` afterward.
+
+This is how [an example contract](https://github.com/nema1502/stellar-randomness-examples/tree/9b0bb3d06cbeb9e7ba04194feccb189750f347d6/contracts/commit-reveal) does it, in `contracts/commit-reveal/src/lib.rs`, with its imports and its stored type; the `Error` and `DataKey` enums are in the same file. The functions below sit inside the contract's `#[contractimpl]` block. Don't deploy it as written: anyone can call `commit`, and the contract holds a single decision, so a stranger could commit first. A real contract decides who may commit. `options` is the only input to the decision:
+
+```rust
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, BytesN, Env};
+
+#[contracttype]
+#[derive(Clone)]
+pub struct Commitment {
+    pub options: u64,     // every input to the decision
+    pub ledger: u32,      // N
+    pub seed: BytesN<32>, // S
+}
+
+pub fn commit(env: Env, options: u64) -> Result<(), Error> {
+    let storage = env.storage().persistent();
+    if storage.has(&DataKey::Commitment) {
+        return Err(Error::AlreadyCommitted);
+    }
+    if options == 0 {
+        return Err(Error::NoOptions);
+    }
+    let commitment = Commitment {
+        options,
+        ledger: env.ledger().sequence(),
+        seed: env.prng().gen(),
+    };
+    storage.set(&DataKey::Commitment, &commitment);
+    Ok(())
+}
+
+pub fn reveal(env: Env) -> Result<u64, Error> {
+    let storage = env.storage().persistent();
+    let commitment: Commitment = storage
+        .get(&DataKey::Commitment)
+        .ok_or(Error::NotCommitted)?;
+    if storage.has(&DataKey::Choice) {
+        return Err(Error::AlreadyRevealed);
+    }
+    if env.ledger().sequence() <= commitment.ledger {
+        return Err(Error::TooEarly);
+    }
+    env.prng().seed(commitment.seed.into());
+    let choice: u64 = env.prng().gen_range(0..commitment.options);
+    storage.set(&DataKey::Choice, &choice);
+    Ok(choice)
+}
+```
+
+The example repository pins soroban-sdk 29.0.1, the version that [Software Versions](/docs/networks/software-versions) lists for protocol 30 on Mainnet, and its tests also pass with 30.0.0-rc.1, the version it lists for protocol 30 on Testnet. It uses Rust edition 2021: in edition 2024, `gen` is a reserved word, so write `env.prng().r#gen()`.
+
+For this to hold:
+
+- **Fix every input at commit time**, because anything the reveal accepts as an argument can be chosen after `S` is known.
+- **One decision, one commitment.** If a caller can replace a stored commitment or open a second one, it retries by committing again.
+- **No function exposes `S`**, or anything derived from it, to a caller in the commit transaction. Other contracts can't read your storage, so only your own functions could leak `S` before the commit lands.
+- **Let anyone reveal, with no deadline.** The outcome is public before the reveal: once the commit lands, anyone can read `S` from the contract's ledger entry with the RPC method [`getLedgerEntries`](/docs/data/apis/rpc/api-reference/methods/getLedgerEntries). A deadline that cancels the decision or applies a default outcome gives a party that dislikes the result an exit, if it can keep the reveal from landing in time.
+
+## Commit-reveal between participants
+
+When a small group of known participants decides together, each commits to the hash of a fresh random secret, bound to their address so that nobody can copy another's commitment. Once the group is fixed and every commitment is stored, each participant reveals their secret, the contract checks it against that participant's commitment, and once all are in, it hashes the secrets together, in a fixed order, to derive the value. The pattern doesn't depend on any Stellar feature. Nobody can predict the result until the last honest participant reveals, but the last one to reveal can compute it first and decide not to, so make withholding costly, for example with a deposit that a missed reveal forfeits.
+
+## Public randomness from drand
+
+To take validators out of the picture, the value must come from outside the network, with a proof that the contract can check on its own. A randomness beacon publishes exactly that, at fixed times.
+
+### Why quicknet
+
+[drand](https://drand.love) is a distributed randomness beacon, and the League of Entropy, a voluntary consortium of organizations, runs its public networks ([about drand](https://docs.drand.love/about/)). A threshold of its nodes must cooperate to produce each round: a BLS (Boneh–Lynn–Shacham) signature on a message derived from the round number. The SHA-256 hash of that signature is the round's random value. The quicknet network suits contracts:
+
+- **A round every 3 seconds**, at times you can compute in advance ([info endpoint](https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/info), which also publishes the public key and the genesis time).
+- **Unchained rounds.** A signature covers only the SHA-256 hash of the round number, as 8 big-endian bytes ([specification](https://docs.drand.love/docs/specification/), [drand's scheme code](https://github.com/drand/drand/blob/v2.1.8/crypto/schemes.go#L234-L239)), so every round verifies on its own and the message for any future round is known in advance.
+
+Round $r \ge 1$ is published at
+
+```math
+t_{\text{pub}}(r) = t_0 + (r - 1) \cdot p ,
+```
+
+where $t_0$ is quicknet's genesis time, 1,692,803,367 in Unix seconds (August 23, 2023, 15:09:27 UTC), and $p$ is its period, 3 seconds (`GENESIS_TIME` and `PERIOD` in the example). Round 33,162,096, which the request below fetches, was published at 1,692,803,367 + 33,162,095 × 3 = 1,792,289,652, on October 18, 2026, at 02:14:12 UTC.
+
+[drand's security model](https://docs.drand.love/docs/security-model/) assumes that fewer than half of the nodes are malicious. Colluding nodes couldn't produce a different value for a round, but a threshold of them could compute future rounds early. Rounds can also arrive late or never (see [What no option solves for you](#what-no-option-solves-for-you)).
+
+### Verify a round in your contract
+
+The BLS12-381 host functions from [CAP-59](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0059.md) (protocol 22), which the Soroban SDK exposes through `env.crypto().bls12_381()`, verify a quicknet round with two calls. Messages are hashed to the curve as specified in [RFC 9380](https://www.rfc-editor.org/rfc/rfc9380):
+
+```text
+msg        = sha256(round as 8 big-endian bytes)
+h          = hash_to_g1(msg, "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_")
+valid      = pairing_check([signature, h], [-g2, quicknet_public_key])
+randomness = sha256(compressed signature)
+```
+
+Quicknet's public key is $\mathit{pk} = \mathit{sk} \cdot g_2$, where $g_2$ generates G2 and no node holds the secret $\mathit{sk}$ alone, so producing the signature $\sigma = \mathit{sk} \cdot h$ of the hashed message $h$ takes a threshold of nodes. Since the [pairing](/docs/build/smart-contracts/example-contracts/bls-signature#background-on-bls-signature) $e$ (that example puts keys in G1, and quicknet puts them in G2) is bilinear, a valid signature satisfies
+
+```math
+e(\sigma, g_2) = e(h, g_2)^{\mathit{sk}} = e(h, \mathit{pk}),
+```
+
+and `pairing_check` tests it as $e(\sigma, -g_2) \cdot e(h, \mathit{pk}) = 1$.
+
+The following function from [a second example contract](https://github.com/nema1502/stellar-randomness-examples/tree/9b0bb3d06cbeb9e7ba04194feccb189750f347d6/contracts/drand-verify), in `contracts/drand-verify/src/lib.rs`, does that, with the contract's imports. `DST` is the domain separation tag from the pseudocode, `compress` encodes the point in the 48-byte form that drand publishes (x, with the flag 0x80 set in its first byte, and 0x20 too when y is the larger square root), and `public_key` and `neg_g2_generator` return constants derived off-chain:
+
+```rust
+use soroban_sdk::{
+    bytesn, contract, contracterror, contractimpl, contracttype,
+    crypto::bls12_381::{Bls12381G1Affine, Bls12381G2Affine},
+    vec, Bytes, BytesN, Env,
+};
+
+pub fn verify(env: Env, round: u64, point: BytesN<96>) -> Result<BytesN<32>, Error> {
+    // drand signs sha256(round as 8 big-endian bytes).
+    let message = env
+        .crypto()
+        .sha256(&Bytes::from_array(&env, &round.to_be_bytes()));
+    let bls = env.crypto().bls12_381();
+    let hashed = bls.hash_to_g1(&message.into(), &Bytes::from_slice(&env, DST));
+    let compressed = compress(&point);
+    // e(signature, -g2) * e(hashed, public_key) == 1
+    // holds exactly when e(signature, g2) == e(hashed, public_key).
+    let valid = bls.pairing_check(
+        vec![&env, Bls12381G1Affine::from_bytes(point), hashed],
+        vec![&env, neg_g2_generator(&env), public_key(&env)],
+    );
+    if !valid {
+        return Err(Error::InvalidSignature);
+    }
+    // The round's random value is sha256 of the 48-byte compressed signature.
+    Ok(env
+        .crypto()
+        .sha256(&Bytes::from_array(&env, &compressed))
+        .into())
+}
+```
+
+A few details decide whether this works:
+
+- **Points are uncompressed.** Quicknet's signatures are points in G1 and its public key is a point in G2, the two groups of the BLS12-381 pairing ([drand's scheme code](https://github.com/drand/drand/blob/v2.1.8/crypto/schemes.go#L212-L230)). The host functions take G1 points as 96 bytes and G2 points as 192 bytes, uncompressed, while drand publishes compressed forms of 48 and 96 bytes. Decompress $\mathit{pk}$ and compute $-g_2$ once, off-chain (the example's `scripts/quicknet_constants.py` does it), and store both as constants.
+- **Errors versus `false`.** A well-formed point other than $\sigma$ makes `pairing_check` return `false`, but a malformed point, or one that isn't on the curve or is outside the correct subgroup, makes it trap and abort the invocation. To return your own error instead, validate the point first, in this order, as `is_valid_g1` in the example's tests does:
+  1. Check that no flag bit is set and that both coordinates are below the field modulus.
+  2. Call `g1_is_on_curve`, added by [CAP-80](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0080.md) in protocol 26, which returns `false` for a point that isn't on the curve instead of trapping.
+  3. Only if it returns `true`, call `g1_is_in_subgroup`, which returns `false` for a point outside the subgroup but traps if the point isn't on the curve.
+
+To get a round's signature, request the round from drand's public API:
+
+```bash
+CHAIN=52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971
+ROUND=33162096
+curl https://api.drand.sh/$CHAIN/public/$ROUND
+```
+
+The response is JSON with `round`, `randomness`, and `signature`, the compressed G1 point as 96 hexadecimal characters, or 48 bytes. In the example, `verify` and `reveal` take the point uncompressed (`x || y`, 96 bytes), and the contract never decompresses it, because CAP-59 has no host function for that and doing it in Wasm takes 381-bit arithmetic: the function `decompress_g1`, in the example's `scripts/drand_round.py`, does it off-chain and prints the result as `signature_point`.
+
+### Commit to a future round
+
+A round's value is public once drand publishes it, so the contract must fix the round, and every other input to the decision, before then:
+
+1. **Commit:** require that the round's publication time is at least a safety margin after the ledger's close time, `env.ledger().timestamp()`, and store the round with every other input.
+2. **Reveal:** accept the round's signature, verify it against the stored round, derive the value, and decide.
+
+A valid signature proves that a threshold of drand nodes signed the round, which honest nodes do only once it's due, so the reveal doesn't check the time.
+
+```mermaid
+sequenceDiagram
+    accTitle: Committing to a future drand round
+    accDescr: The caller commits to round r and every other input. The contract requires that round r is published at least a safety margin after the ledger's close time and stores the inputs. drand publishes round r, anyone submits its signature in the reveal, and the contract verifies it against the stored round, derives the value, and decides.
+    participant Caller
+    participant Contract as Your contract
+    participant Anyone
+    participant drand
+    Caller->>Contract: Commit: round r and every other input
+    Note over Contract: Require publication time of r ≥<br/>ledger close time + safety margin,<br/>and store r and every other input
+    drand-->>Anyone: Publish round r
+    Anyone->>Contract: Reveal: the signature of round r
+    Note over Contract: Verify it against the stored r,<br/>derive the value, and decide
+```
+
+In numbers: the contract sees the close time $t_c$ and requires $t_{\text{pub}}(r) \ge t_c + M$ for a margin $M$. If $t_c$ lags real time by $L$ seconds, counting its truncation to whole seconds, the commit lands at real time $t_c + L$, when round $r$ is still
+
+```math
+t_{\text{pub}}(r) - (t_c + L) \ge M - L
+```
+
+seconds away, so the round is guaranteed to be unpublished only while $L < M$. With a margin of 30 seconds and a lag of 5, at least 25 seconds remain; a lag of 30 seconds or more can let a committer commit to a round that is already public.
+
+The margin is therefore a decision about trust: choose $M$ larger than the longest close-time lag you want to rule out. The protocol doesn't bound how far a close time can lag behind real time (see [Ledger data](#ledger-data)), so the more value depends on the result, the larger the margin should be: minutes rather than seconds.
+
+Let anyone submit the reveal. Don't add a deadline that cancels the decision or applies a default result: on-chain, a round that never arrives looks the same as a reveal that someone keeps from landing, so the deadline would hand them an exit. If you need a way out, open it only after a long window counted from the round's publication time, hours rather than minutes, and make it a new commitment to a later round with the same inputs. Whoever can block every reveal for that whole window then gets a second draw, not an escape, and so does anyone who can keep drand from publishing the round for that long (see [What no option solves for you](#what-no-option-solves-for-you)).
+
+<Warning>
+
+**Don't deploy this `commit` as written**
+
+Like the commit-reveal `commit` above, anyone can call it, and nothing caps how far ahead the round can be, so a stranger could lock the contract's only decision. The example sets `MARGIN` to 30 seconds; with something at stake, use minutes.
+
+</Warning>
+
+This function is from the same example contract, together with the `publication_time` it calls:
+
+```rust
+pub fn commit(env: Env, round: u64, options: u64) -> Result<(), Error> {
+    let storage = env.storage().persistent();
+    if storage.has(&DataKey::Commitment) {
+        return Err(Error::AlreadyCommitted);
+    }
+    if options == 0 {
+        return Err(Error::NoOptions);
+    }
+    if publication_time(round) < env.ledger().timestamp() + MARGIN {
+        return Err(Error::RoundTooSoon);
+    }
+    storage.set(&DataKey::Commitment, &Commitment { round, options });
+    Ok(())
+}
+
+pub fn publication_time(round: u64) -> u64 {
+    GENESIS_TIME.saturating_add(round.saturating_sub(1).saturating_mul(PERIOD))
+}
+```
+
+### Turn the value into an index without bias
+
+`gen_range` already samples without bias, but a drand value is just 32 bytes, so you have to do this yourself. In the example, `reveal` calls `verify` with the stored round and passes the value to `pick`, which turns it into an index from 0 to $n - 1$. Unless $n$ is a power of 2, taking a 64-bit number modulo $n$ is unfair, slightly so when $n$ is much smaller than $2^{64}$. Shrink the numbers to see why: with a random byte and 3 options, $256 = 3 \cdot 85 + 1$, so the byte modulo 3 gives 0 for 86 bytes and 1 or 2 for 85 each.
+
+With 64 bits, write $2^{64} = q \cdot n + s$, with $0 \le s < n$. If $s > 0$, then $s$ of the options come up $q + 1$ times in $2^{64}$ and the rest $q$ times, so the favored ones are more likely by a factor of
+
+```math
+\frac{q + 1}{q} = 1 + \frac{1}{q} \approx 1 + \frac{n}{2^{64}} .
+```
+
+For 1,000 options the excess is about $5.4 \cdot 10^{-17}$: negligible, but not zero, and cheap to remove. `pick` uses rejection sampling: it hashes the value, a label fixed before anyone can compute the value, and a counter together with SHA-256, takes the hash's first 64 bits as $x$, and accepts $x$ only if
+
+```math
+x < n \cdot \left\lfloor \frac{2^{64} - 1}{n} \right\rfloor .
+```
+
+Otherwise it increments the counter and hashes again. Accepted values cover every index equally often, and anyone can recompute the result, $x \bmod n$, off-chain, for example with the example's `scripts/pick.py`.
+
+The rule rejects $((2^{64} - 1) \bmod n) + 1$ of the $2^{64}$ values, never more than $n$ and never more than half, so with a rejection probability $\rho$ the expected number of hashes is
+
+```math
+\frac{1}{1 - \rho} \le 2 ,
+```
+
+and for 1,000 options $\rho$ is about $3.3 \cdot 10^{-17}$. This is `pick`, from the same file:
+
+```rust
+fn pick(env: &Env, random: &BytesN<32>, purpose: &[u8], n: u64) -> u64 {
+    let limit = u64::MAX - u64::MAX % n; // the largest multiple of n that fits
+    let mut counter: u32 = 0;
+    loop {
+        let mut input = Bytes::from_array(env, &random.to_array());
+        input.extend_from_slice(purpose);
+        input.extend_from_array(&counter.to_be_bytes());
+        let digest = env.crypto().sha256(&input).to_array();
+        let x = u64::from_be_bytes(digest[..8].try_into().unwrap());
+        if x < limit {
+            return x % n; // accepted values cover every index equally often
+        }
+        counter += 1; // rejected: try the next block
+    }
+}
+```
+
+To make several independent choices from one value, give each its own `purpose` label.
+
+## Three ways to bring the value on-chain
+
+Verifying on demand and reading from a relay both check a quicknet signature with the CAP-59 host functions. A VRF oracle checks a proof instead, and what that proof is bound to depends on its design. The three differ in who submits each round, who pays, and what else you trust:
+
+- **Verify on demand.** Your contract verifies the signature itself, as [Verify a round in your contract](#verify-a-round-in-your-contract) describes.
+- **Read from a relay.** A relay is a contract that verifies rounds as they're pushed to it and stores their random values, so other contracts can read a round with a cross-contract call, such as `get(round)`. A feeder service pushes new rounds.
+- **Request from a VRF oracle.** Your contract sends a request, and an off-chain oracle fulfills it later with a verifiable random function output and a proof, which the oracle contract checks before it records the result or calls your contract back. A VRF is a keyed function whose output comes with a proof, checkable against a public key, that it was computed from the input. The key holder learns each output first. In a drand-based design, that output is bound to the request and to a drand round published after it.
+
+| Question | Verify on demand | Read from a relay | Request from a VRF oracle |
+| --- | --- | --- | --- |
+| Who submits each round | Anyone, in the reveal transaction: your app, a keeper, or whoever benefits | A feeder, or anyone who pushes a missing round if the relay accepts pushes from anyone | The oracle, when it fulfills the request |
+| Who pays | Whoever submits the reveal, for one verification | Whoever pushes a round pays to verify and store it; whoever submits the transaction that reads a round pays for the read | You pay for the request and any service fee; the oracle pays for submitting the fulfillment, and some designs hold your fee in escrow until then |
+| What can go wrong | If nobody submits the signature, the decision waits. You trust drand and your own contract's code, including anyone who can upgrade it | If the round you committed to isn't stored, the decision waits until someone pushes it. You trust the relay contract and anyone who can upgrade it. Each stored round is a persistent entry whose TTL starts at the network's minimum, and an expired entry must be restored before a contract can read it ([State archival](/docs/learn/fundamentals/contract-development/storage/state-archival)) | Fulfillment depends on the operator, so look for a timeout and a refund for unfulfilled requests, but a new request after a refund is a second draw for an operator that withholds results it dislikes. An operator that can replace the keys a proof is checked against can bias results outright, so check who can change keys or code |
+
+**Commit to a round before you read it from a relay.** A function that returns the latest round lets a caller wait for a value it likes.
+
+A feeder that pushes every quicknet round makes 28,800 pushes a day, one every 3 seconds, and each push pays to verify the round and to store it, rent included. That cost is the same however many contracts read from the relay. Verifying on demand pays for one verification per decision.
+
+Two public projects show the last two columns: [Drand-Relay](https://github.com/kaankacar/Drand-Relay/tree/9e84fa9b15121c719c56c01d9517cf84428b17d8) is a relay, with a verifier contract and a feeder, and [Stellar-VRF](https://github.com/NibrasD/Stellar-VRF/tree/2c53ee4ec71f60ca66330a0b965991b0057b4898) is a VRF oracle that fulfills requests with a future drand round. Each README describes its own design and costs. Check each repository's license before you reuse its code.
+
+## Measured costs
+
+Each figure is the median of ten [simulations](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) on Testnet on November 4, 2026 (protocol 30), of [a benchmark contract](https://github.com/nema1502/stellar-randomness-examples/tree/9b0bb3d06cbeb9e7ba04194feccb189750f347d6/contracts/benchmark) built with soroban-sdk 29.0.1. All ten runs gave the same numbers. The repository includes the measured Wasm, because another SDK, Rust, or CLI version builds a different Wasm whose costs can differ slightly.
+
+Read the table with two caveats. Simulation declares more CPU instructions than a call uses: it adds [4% or 50,000 instructions](https://github.com/stellar/rs-soroban-env/blob/v30.0.1/soroban-simulation/src/simulation.rs#L342-L352), whichever is larger, and it pads the transaction size and the refundable part of the fee, so a real transaction can be charged less. And these are Testnet's settings: when Mainnet moved to protocol 30 on November 23, 2026, its CPU and memory cost parameters and its fee rates matched the ones measured here, but its target state size and minimum TTL, which set rent, did not.
+
+| Operation | CPU instructions (declared) | Bytes written | Resource fee (stroops) | Resource fee (XLM) |
+| --- | --: | --: | --: | --: |
+| Empty contract call (baseline) | 424,662 | 0 | 6,280 | 0.0006 |
+| `env.prng().gen_range(0..n)` | 431,725 | 0 | 6,348 | 0.0006 |
+| Reseed the PRNG, then `gen_range` | 451,195 | 0 | 6,458 | 0.0006 |
+| Store a commitment: a new 132-byte persistent entry with the minimum TTL | 470,840 | 132 | 24,109 | 0.0024 |
+| Verify a quicknet round | 28,188,144 | 0 | 14,890 | 0.0015 |
+| Verify a round and derive its `randomness` | 28,207,749 | 0 | 14,985 | 0.0015 |
+
+Only the commitment row includes rent, and rent depends on the network and on when you measure, so treat the fee columns as a snapshot. The rent rate per KB follows the size of the live Soroban state: it rises linearly up to the network's target size and much faster above it, but it never falls below a floor of 1,000 stroops ([`compute_rent_write_fee_per_1kb`](https://github.com/stellar/rs-soroban-env/blob/v30.0.1/soroban-env-host/src/fees.rs#L245-L280)).
+
+The same commitment cost a median of 140,271 stroops on Testnet on October 21, 2026, and 24,109 on November 4. In between, the network raised its target state size from 4 to 7 billion bytes, which put the rate at that floor, so at Testnet's settings on November 4, the rent in this commitment's fee was as low as it could be.
+
+Rent also grows with the number of ledgers an entry is paid for, and a new persistent entry is paid for the network's minimum TTL, which is much longer on Mainnet: on November 23, 2026, it was 2,073,600 ledgers there against Testnet's 120,960, and Mainnet's rate per KB was at the same floor, so on Mainnet the same entry would pay about 17 times as much rent.
+
+Verifying a round takes about 27 million CPU instructions, or about 28 million as simulation declares them, about 7% of the per-transaction limit of 400 million on both Mainnet and Testnet as of November 23, 2026. Instruction costs, fee rates, and limits are network settings, so they can change and can differ between networks: `stellar network settings` reads the current values of any network. Every transaction also pays an [inclusion fee](/docs/learn/fundamentals/fees-resource-limits-metering#inclusion-fee) of at least 100 stroops. To measure a call yourself, see [Analyzing smart contract cost](/docs/build/guides/fees/analyzing-smart-contract-cost).
+
+### What a whole decision costs
+
+A two-step decision is two transactions, each paying its resource fee and an inclusion fee of at least 100 stroops, so a minimal contract totals about
+
+```math
+F \approx f_{\text{commit}} + f_{\text{reveal}} + 2 \cdot 100 \text{ stroops} .
+```
+
+| Option | Transactions | Building blocks | Total (stroops) | Total (XLM) |
+| --- | --: | --- | --: | --: |
+| `env.prng()` | 1 | `gen_range`, 6,348 | 6,448 | 0.0006 |
+| Commit-reveal with `env.prng()` | 2 | Store a commitment, 24,109; reseed and `gen_range`, 6,458 | 30,767 | 0.0031 |
+| A future drand round | 2 | Store a commitment, 24,109; verify and derive, 14,985 | 39,294 | 0.0039 |
+
+Treat these totals as a floor for a minimal contract on Testnet. A real commit also checks its inputs and can store more (the example contracts' commits write 204 and 156 bytes, against 132 here), and a real reveal stores the result in a second new entry that pays rent like the commitment. On November 4, storing the 132-byte commitment cost 17,829 stroops more than an empty call, more than checking the signature, so a real decision costs well above these totals. On Mainnet the rent is about 17 times higher, so simulate there before you rely on them.
+
+## What no option solves for you
+
+- **drand stops.** If too many nodes go offline, rounds stop until enough return, and your decision waits. Give it the way out from [Commit to a future round](#commit-to-a-future-round): after a long window, a commitment to a later round with the same inputs. A halt can also be selective: an attacker who keeps part of the network offline can see a round first and delay it past your window, which the way out turns into a second draw, so set the window longer than any stall you would tolerate.
+- **drand retires the network.** A network can also end for good. In September 2024, drand announced that the League of Entropy nodes running its fastnet network would stop operating it on November 6, 2024, and delete all the secret key material related to it, so no later round could be produced ([fastnet sunsetting dates](https://docs.drand.love/blog/fastnet-to-be-sunset/)). A commitment to a later round doesn't help then, and a contract that stores quicknet's public key, genesis time, and period as constants can't follow a successor network. New constants may not be enough either: fastnet hashed rounds to G1 with the domain separation tag meant for G2 signatures, and quicknet fixed that with a different one. If your decision must survive the end of a network, give the contract a way to change how it verifies a round, and count whoever can change it among the things you trust.
+- **drand's API is down, but rounds go on.** Your contract checks the signature, not where it came from, so the reveal can take the round from any source that serves it.
+- **A colluding threshold of drand nodes** can't change a round's value, but it could compute rounds early and help a committer choose favorable inputs. Nothing on-chain detects that, and no margin prevents it.
+- **Whoever can upgrade your contract** can change how it decides, even after the outcome is public and before the reveal lands, so count upgrades among the things you trust.
+
+## Before you deploy
+
+- **Budget for rent.** Commitments and results are storage entries, so their TTL decides what they cost ([State archival](/docs/learn/fundamentals/contract-development/storage/state-archival)). Keep commitments in persistent or instance storage: a temporary entry is deleted when its TTL runs out, and then a caller could commit again.
+- **Test with real rounds.** Use real quicknet rounds, a signature from a different round, and a valid point that isn't the signature, as the example's tests do.
+
+## Looking ahead: VRF-based protocol randomness
+
+As of November 2026, no accepted CAP changes how the Soroban PRNG is seeded. An open issue, [stellar-core#4388](https://github.com/stellar/stellar-core/issues/4388), considers using a VRF for the nomination leader, the transaction apply order, and the seed of the Soroban PRNG, to limit how much a validator can influence them. The pull request [stellar/stellar-protocol#2005](https://github.com/stellar/stellar-protocol/pull/2005) proposed this as CAP-89, "VRF-Based Protocol Randomness and Fair Leader Selection", and was closed without being merged on November 8, 2026. [CAP-89](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0089.md) is now a different proposal, "Host functions for invoker-less authorization". An ECVRF implementation, [stellar-core#5409](https://github.com/stellar/stellar-core/pull/5409), was closed without being merged on September 5, 2026.
+
+Until a CAP is accepted, plan with `env.prng()` as this guide describes it. A VRF-derived seed would limit validator influence, but a caller could still see the result inside its own transaction and retry, so commit-reveal would still be needed.
+
+## Glossary
+
+| Term | Meaning in this guide |
+| --- | --- |
+| Beacon | A service that publishes a random value at fixed times, with a proof anyone can check |
+| Blind replay | Retrying a call to a contract that uses `env.prng()`, through a helper that fails on purpose, until the result suits the caller |
+| Close time | The time a validator proposes for a ledger. `env.ledger().timestamp()` returns it in whole seconds, rounded down |
+| Commit, reveal | The step that fixes every input to the decision, and the step that supplies the value and decides |
+| Commitment | The stored inputs of one decision |
+| Feeder | A service that pushes drand rounds to a relay |
+| Margin | The minimum time from the commit's close time to the committed round's publication |
+| Nomination | The first phase of consensus, in which validators propose the contents of the next ledger |
+| Oracle | An off-chain service that submits data, here a random value and its proof, to a contract |
+| Rejection sampling | Discarding values that would bias the result and drawing again |
+| Relay | A contract that verifies pushed rounds and stores their values for others to read |
+| Round | One drand output, numbered and published at a known time |
+| Threshold | How many drand nodes must cooperate to sign a round |
+| VRF | A verifiable random function: its output comes with a proof that it was computed with a given key |
