@@ -783,12 +783,10 @@ const { result: balance, isReadCall } = await rpc.queryContract<bigint>(
 
 // Discover a contract's callable methods from just its ID.
 const methods = await rpc.getContractMethods(tokenId);
-// [{ name: "balance", inputs: [{ name: "id", type: "Address" }], outputs: ["I128"], clientMethod: "balance" }, ...]
+// [{ name: "balance", inputs: [{ name: "id", type: "Address" }], outputs: ["I128"] }, ...]
 ```
 
 `isReadCall` is per-call: `false` means the `result` is only a simulation preview of a call that would change state (apply it by signing a transaction via `contract.Client`).
-
-Each entry from `getContractMethods` (SDK 17.5.0+) names the `contract.Client` method for the function in `clientMethod`, or says why there is none in `noMethodReason` (`"constructor"`, `"reserved"` or `"shared"`). The client attaches no method for a function whose method name is reserved (such as `then` or `toString`) or shared by two functions (such as `delete` and `delete_`). Call those by on-chain name with `contract.Client.invoke(client, name, args?, options?)`, which returns a simulated `AssembledTransaction`.
 
 If you use Blux in React, [`useReadContracts`](https://docs.blux.cc/react/hooks/use-read-contracts) can read two token contracts in one hook call under `BluxProvider` ([setup](#provider-component)):
 
