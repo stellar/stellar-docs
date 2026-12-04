@@ -28,5 +28,7 @@ RUN pnpm build --no-minify
 
 FROM nginx:1.31-alpine-slim
 
+RUN apk upgrade --no-cache
+
 COPY --from=build /app/build/ /usr/share/nginx/html/
 COPY nginx /etc/nginx/
