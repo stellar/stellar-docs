@@ -47,7 +47,44 @@ Beyond the table:
 
 ## Parsing `contract read`
 
-`contract read --output json` currently writes CSV rows with a JSON value in one field, not a single JSON document. For a machine-readable result, use `--output xdr` and decode it with `stellar xdr decode`, or parse the output as CSV.
+`contract read --output json` currently writes CSV rows with a JSON value in one field, not a single JSON document. Use `--output xdr` for a machine-readable result — but that is CSV too: **one line of four comma-separated base64 fields**, not one base64 blob. Handing the whole line to `stellar xdr decode` fails on the first comma:
+
+```console
+$ stellar contract read --network testnet --id <CONTRACT_ID> --output xdr | stellar xdr decode --type ScVal --input single-base64
+❌ error: error decoding XDR: Invalid symbol 44, offset 8.
+```
+
+`Invalid symbol 44` is the `,` at offset 8. Split on commas and decode each field on its own. The four positions are fixed, and were matched against the same entries read over RPC on eleven testnet contract instances:
+
+| Position | Decode as | Contents |
+| --- | --- | --- |
+| 1 | `ScVal` | The storage key that was read — `"ledger_key_contract_instance"` for an instance read |
+| 2 | `ScVal` | The value — for an instance read, `{"contract_instance":{"executable":{"wasm":"<hex>"},"storage":[…]}}` |
+| 3 | `Uint32` | `lastModifiedLedgerSeq` |
+| 4 | `Uint32` | `liveUntilLedgerSeq` |
+
+```bash
+LINE=$(stellar contract read --network testnet --id "$ID" --output xdr)
+cut -d, -f1 <<<"$LINE" | stellar xdr decode --type ScVal  --input single-base64
+cut -d, -f2 <<<"$LINE" | stellar xdr decode --type ScVal  --input single-base64
+cut -d, -f3 <<<"$LINE" | stellar xdr decode --type Uint32 --input single-base64   # lastModifiedLedgerSeq
+cut -d, -f4 <<<"$LINE" | stellar xdr decode --type Uint32 --input single-base64   # liveUntilLedgerSeq
+```
+
+Positions 3 and 4 are the same two numbers `getLedgerEntries` returns as `lastModifiedLedgerSeq` and `liveUntilLedgerSeq`, and they matched byte for byte on every entry tested. If your agent already talks to RPC, that response is the shorter path: the CLI prints the entry's ledger metadata alongside the value, and the RPC gives it to you named.
+
+Two dead ends, so you don't repeat them:
+
+- Position 1 is an `ScVal`, not a `LedgerKey`. Decoding it as `--type LedgerKey` fails with `xdr value invalid`, even though it holds the key symbol.
+- `stellar xdr guess` prints nothing for the whole line. And `--input` names a format (`single`, `single-base64`, `stream`, `stream-base64`, `json`), not a path — pipe the payload in or pass files positionally.
+
+<Note>
+
+Position 4 is the field that tells you whether archival is about to bite, and a fresh contract instance starts at the network's floor rather than at any lifetime the contract asks for: across seven contracts deployed on protocol 30 testnet, every instance entry reported `creation_ledger + 120,959`, which is `min_persistent_ttl` (120,960) minus one. Later writes advance position 3 and leave position 4 where it was, so a contract you keep using does not automatically keep its expiry in step — that only happens when an in-contract `extend_ttl` runs with a threshold above the remaining life. Read the live minimums from the network's `state_archival` settings rather than hardcoding them, and see [State archival](/docs/learn/fundamentals/contract-development/storage/state-archival).
+
+Two of the eleven entries read `0` in position 4 after sitting untouched for six weeks while staying readable and writable. The CLI does not document what `0` means, so do not treat it as "expired".
+
+</Note>
 
 ## `tx new` has no machine-readable receipt
 
