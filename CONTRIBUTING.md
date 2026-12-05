@@ -4,7 +4,7 @@ Thank you for helping make the [Stellar developer docs](https://developers.stell
 
 This document covers how we work: what makes a PR easy to merge, the conventions we hold the content to, and the policies we apply to changes to the site itself. For environment setup, repository structure, and Mintlify components, see the [README](README.md).
 
-Before diving in, read the org-wide [Stellar Contribution Guide](https://github.com/stellar/.github/blob/master/CONTRIBUTING.md) and [Code of Conduct](https://github.com/stellar/.github/blob/master/CODE_OF_CONDUCT.md).
+Before diving in, please read the org-wide [Stellar Contribution Guide](https://github.com/stellar/.github/blob/master/CONTRIBUTING.md) and [Code of Conduct](https://github.com/stellar/.github/blob/master/CODE_OF_CONDUCT.md).
 
 > [!IMPORTANT]
 > The site moved from Docusaurus to [Mintlify](https://www.mintlify.com/docs) in October 2026. If you contributed before then, skim [MIGRATING.md](MIGRATING.md) first. The change you'll notice most: we now write **internal links as root-relative paths with no extension**.
@@ -70,7 +70,7 @@ We follow [Mintlify's conventions](https://www.mintlify.com/docs) wherever we ca
 - **Internal links are root-relative URL paths with no file extension**: `[fees](/docs/learn/fundamentals/fees-resource-limits-metering#inclusion-fee)`. This is a change from what we asked for under Docusaurus. Use a path from the site root rather than a relative one (`../`), and leave off the `.mdx` or `.md` extension.
 - A section's landing page is its URL: link to `/docs/build`, not to `index.mdx` or `README.mdx`.
 - Run `pnpm check:links` before opening a PR. It catches broken links and anchors, which `mint validate` doesn't, and CI fails on them. It checks site pages with `mint broken-links` and the agent skills in `.mintlify/skills/` with `scripts/check-skill-links.mjs`, since Mintlify serves those as raw Markdown, not pages.
-- Older pages still contain relative links. Converting them is welcome when you're already editing that area; don't add new ones.
+- Older pages still contain relative links. Converting them is welcome when you're already editing that area; please don't add new ones.
 - External links to other Stellar properties use `https://stellar.org/...` (no `www`).
 - Links inside the specs in `openapi/` and `openrpc/` use full `https://developers.stellar.org/...` URLs, so external consumers of those specs can resolve them.
 

@@ -21,8 +21,8 @@ Welcome to the official home repository for [Documentation][docs] for the [Stell
 
 Contributions are more than welcome! Thank you! 🎉
 
-Before diving in, read our [Stellar Contribution Guide][contrib] for
-details on contributing to Stellar's various repositories. Take special
+Before diving in, please read our [Stellar Contribution Guide][contrib] for
+details on contributing to Stellar's various repositories. Please take special
 note of the [code of conduct][coc]. Then read this repo's
 [CONTRIBUTING.md](CONTRIBUTING.md) for how we work and the conventions we hold
 the content to.
