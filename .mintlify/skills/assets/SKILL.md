@@ -43,7 +43,7 @@ Stellar has two token mechanisms:
 |------|-------------|
 | Native (XLM) | Stellar's native currency, no trustline needed |
 | Credit | Issued by an account, requires trustline |
-| Liquidity Pool Shares | Represent LP positions |
+| Liquidity-Pool Shares | Represent LP positions |
 
 ### Asset Identifiers
 
