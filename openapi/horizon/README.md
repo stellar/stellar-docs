@@ -36,12 +36,12 @@ Here's a quick tour of our files:
 - `/openapi/bundled.yml`: As part of the build process, all of the linked `.yml`
   files we have will be _bundled_ into one all-encompassing file that will then
   generate the API documentation that will actually be served on the docs site.
-  - **Please Note**: You don't want to edit this file as you're making changes
+  - **Note**: You don't want to edit this file as you're making changes
     to our documentation. If you make changes here, and preview them locally,
     those changes _may_ be reflected in your preview. However, since the bundled
     file is intended to be a generated file, those changes will likely not last
     once someone else makes changes.
-  - **Double Please Note**: While you don't want to edit this file by hand, you
+  - **Second Note**: While you don't want to edit this file by hand, you
     _do_ want to **commit changes to this file**.
 
 ### Bundle and generate
