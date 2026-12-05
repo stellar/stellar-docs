@@ -579,7 +579,7 @@ export function SendPayment() {
     try {
       const xdr = await buildPaymentTx(address, destination, amount);
 
-      setStatus("Please sign in your wallet...");
+      setStatus("Sign in your wallet...");
       const signedXdr = await sign(xdr, config.networkPassphrase);
 
       setStatus("Submitting transaction...");

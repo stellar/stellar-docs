@@ -38,7 +38,7 @@ const TARGETS = [
 const OPEN = "{/* rpc-method: generated from the OpenRPC spec */}";
 const CLOSE = "{/* /rpc-method */}";
 const BY_NAME_TIP =
-  "Please note that parameter structure within the request must contain named parameters as a by-name object, and not as positional arguments in a by-position array";
+  "Parameter structure within the request must contain named parameters as a by-name object, and not as positional arguments in a by-position array";
 const REQ_ID = 8675309;
 
 // ---------- schema ----------

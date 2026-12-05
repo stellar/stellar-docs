@@ -70,7 +70,7 @@ title: Plugins List
 description: See a list of published Stellar CLI plugin
 ---
 
-This is a list of all plugins made available by the community, so please review with care before using them.
+This is a list of all plugins made available by the community, so review with care before using them.
 
 ${pluginsContent.trimEnd()}
 `;
