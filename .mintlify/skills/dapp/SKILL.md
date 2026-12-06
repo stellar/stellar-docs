@@ -3,7 +3,7 @@ name: dapp
 description: Stellar dApp / frontend development. Covers the JavaScript stellar-sdk (browser + Node.js), Varial wallet, Stellar Wallets Kit (multi-wallet), WalletConnect and WalletConnect Pay, Wallet Standard, smart accounts with passkeys, transaction building / signing / submission, smart contract invocation from the client, simulation, and error handling. Use when building a React/Next.js/Node.js app that talks to Stellar — classic operations or smart contracts. Blux is also an option.
 user-invocable: true
 argument-hint: "[dapp task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/9098e8ba24de3299cda24b21bb5cb80aa1cb5d2b/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/22d5e2b42582225641e306b69c5dceab18af3887/skills
 ---
 
 # Stellar dApp / Frontend
@@ -783,10 +783,12 @@ const { result: balance, isReadCall } = await rpc.queryContract<bigint>(
 
 // Discover a contract's callable methods from just its ID.
 const methods = await rpc.getContractMethods(tokenId);
-// [{ name: "balance", inputs: [{ name: "id", type: "Address" }], outputs: ["I128"] }, ...]
+// [{ name: "balance", inputs: [{ name: "id", type: "Address" }], outputs: ["I128"], clientMethod: "balance" }, ...]
 ```
 
 `isReadCall` is per-call: `false` means the `result` is only a simulation preview of a call that would change state (apply it by signing a transaction via `contract.Client`).
+
+Each entry from `getContractMethods` (SDK 17.5.0+) names the `contract.Client` method for the function in `clientMethod`, or says why there is none in `noMethodReason` (`"constructor"`, `"reserved"` or `"shared"`). The client attaches no method for a function whose method name is reserved (such as `then` or `toString`) or shared by two functions (such as `delete` and `delete_`). Call those by on-chain name with `contract.Client.invoke(client, name, args?, options?)`, which returns an `AssembledTransaction` (simulated unless `options.simulate` is `false`); sign and send it for a write. The constructor runs only on deploy.
 
 If you use Blux in React, [`useReadContracts`](https://docs.blux.cc/react/hooks/use-read-contracts) can read two token contracts in one hook call under `BluxProvider` ([setup](#provider-component)):
 
