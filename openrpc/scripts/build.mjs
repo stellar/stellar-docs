@@ -134,7 +134,7 @@ async function buildSpecFile(serviceName) {
     spec.methods[i].result.schema = mergeAllOf(spec.methods[i].result.schema);
   }
 
-  let data = JSON.stringify(spec, null, 2);
+  const data = JSON.stringify(spec, null, 2) + "\n";
   const committed = `${services[serviceName].saveDir ?? '.'}/${serviceName}.openrpc.json`;
 
   if (check) {
