@@ -804,7 +804,7 @@ html.dark .usdt0 .themetog .moon{display:none}
               <details className="faq">
                 <summary><span className="fq">Which USDT0 on Stellar is the real one?</span></summary>
                 <div className="fa"><p className="ncopy">The one issued by <code>GATISXX6BZ6NC7IKQBY37CJD4SOZL3CYZJWXEDG6JVIY4WBS6KXJHN6Q</code> —{" "}
-                  <a href="https://stellar.expert/explorer/public/asset/USDT0-GATISXX6BZ6NC7IKQBY37CJD4SOZL3CYZJWXEDG6JVIY4WBS6KXJHN6Q" target="_blank" rel="noopener noreferrer">check it on Stellar Expert</a>.
+                  <a href="https://stellar.expert/explorer/public/asset/USDT0-GATISXX6BZ6NC7IKQBY37CJD4SOZL3CYZJWXEDG6JVIY4WBS6KXJHN6Q" target="_blank" rel="noopener noreferrer">check it on StellarExpert</a>.
                   Asset codes on Stellar are not unique — anyone can issue an asset called USDT0 — so identity is
                   the code <b>and</b> the issuer together. Pin that issuer, and confirm the contract you derive from it
                   matches <code>CBSJZEIO5C7KC2SF3MKSNXXJSW5G3VTNBX4ATMKUI3B2MR4JKM4R26YF</code>.</p></div>
