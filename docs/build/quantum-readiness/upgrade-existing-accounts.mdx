@@ -1,0 +1,165 @@
+---
+title: Adding ML-DSA to an Existing Account
+sidebarTitle: Upgrading Existing Accounts
+description: "Add a post-quantum ML-DSA signer to a contract account that's already in use, without changing its address."
+keywords:
+  [
+    post-quantum,
+    ML-DSA,
+    contract accounts,
+    smart accounts,
+    OpenZeppelin,
+    verifier,
+    contract upgrade,
+    migration,
+  ]
+---
+
+A contract account that's already in use can add an ML-DSA signer and keep its `C...` address, its balances, and its existing signers. How you do it depends on how the account is built.
+
+- **OpenZeppelin smart accounts** already support pluggable signers. You add an ML-DSA signer that points to a verifier contract, and the account's code doesn't change.
+- **Custom accounts** (your own `__check_auth`) need new code that can verify ML-DSA signatures. You upgrade the contract in place, so the address stays the same.
+
+If you haven't yet, read [Choosing an ML-DSA Setup](/docs/build/quantum-readiness/choosing-a-setup) first. The parameter set, the signer rules, and the context string all shape the steps below.
+
+## Before you start
+
+These apply to every account, however it's built.
+
+- **Add first, test, then tighten.** Add the ML-DSA signer, prove it works with a small action, and only then remove or weaken the old signers. Never remove an old signer in the same transaction that adds the new one. If the client signs incorrectly, the account can lock itself out.
+- **Close every bypass.** The account is only protected once _every_ way to authorize an action needs an ML-DSA signature. An old signer or rule that still accepts a passkey alone for the same action is a way around the new one.
+- **Budget for size.** ML-DSA keys and signatures are much larger than Ed25519's, and where that cost shows up depends on the account. An account that stores each full public key (1952 bytes for ML-DSA-65) pays far more rent per signer. An account that stores only a hash of the key, like the OpenZeppelin verifiers below, barely changes its storage cost, but every signature then carries the full public key, adding about 5 KB to each ML-DSA-65 authorization. And if your account emits the full public key in an event when a signer is added, the network's limit of 16,384 bytes of contract events per transaction also caps how many keys one transaction can add.
+
+## OpenZeppelin smart accounts
+
+[OpenZeppelin smart accounts](https://github.com/OpenZeppelin/stellar-contracts/tree/v0.8.0/packages/accounts) hand signature checks to verifier contracts. A signer on these smart accounts is a pair: the verifier's address and the key data that verifier understands (e.g., `Signer::External(verifier, key_data)`). Signers are grouped into context rules, and each rule decides which signers and policies an action needs. Adding ML-DSA means adding an `External` signer that points to an ML-DSA verifier. This section assumes OpenZeppelin `v0.8.0` or later, since earlier versions sign a different digest.
+
+### Pick a verifier
+
+OpenZeppelin doesn't ship an ML-DSA verifier, though a feature request ([OpenZeppelin/stellar-contracts#1014](https://github.com/OpenZeppelin/stellar-contracts/issues/1014)) proposes one. In the meantime, community projects have built their own verifier contracts, and these two are good places to start.
+
+<Warning>
+
+These verifiers are community-maintained and unaudited, as far as we know. Check each one's audit status, and read its code, before you rely on it in production.
+
+</Warning>
+
+- [ML-DSA smart account demo](https://github.com/brunomlr/mldsa-smart-account-demo/tree/main/contracts/mldsa-verifier): a reference ML-DSA-65 verifier for an unmodified OpenZeppelin smart account, with a TypeScript library, a web demo, and testnet scripts. It's a testnet demo, and its repository has no license, so treat it as something to learn from rather than something to deploy.
+- [Manatee Wallet](https://github.com/lightsail-network/manatee-wallet/tree/main/contracts/mldsa-verifier): the verifier from a passkey smart account wallet (in beta) that adds ML-DSA protection by default. It supports ML-DSA-44, ML-DSA-65, and ML-DSA-87, it's MIT licensed, and it's deployed on Mainnet and testnet.
+
+Both verifiers store the public key the same way, and for the same reason. OpenZeppelin limits an `External` signer's key data to 256 bytes, and an ML-DSA public key is between 1312 and 2592 bytes. So the account stores the SHA-256 hash of the public key as its key data (Manatee's key data adds a few bytes after the hash, which its verifier ignores), and every signature carries the full public key along with it. The verifier contract hashes that public key, checks it against the key data, and then verifies the signature.
+
+Beyond that, their formats differ, and a signature made for one won't verify against the other.
+
+|  | ML-DSA smart account demo | Manatee Wallet |
+| --- | --- | --- |
+| Parameter sets | ML-DSA-65 | ML-DSA-44, ML-DSA-65, and ML-DSA-87, chosen by the length of the signature data |
+| Signature data | The XDR encoding of `{ public_key, signature }` | The public key followed by the signature |
+| Context string | `nido-mldsa-v1` | `manatee-wallet/v1` |
+
+A verifier should be stateless and not upgradable, so its behavior can't change while accounts are depending on it.
+
+### Add the signer
+
+<Steps>
+  <Step title="Deploy the verifier, or pick an existing deployment">
+
+    Every account that uses a verifier points to the same contract address, so you can deploy your own or reuse an existing deployment. Manatee lists its verifier's Mainnet and testnet addresses in [section 12 of its `spec/formats.md`](https://github.com/lightsail-network/manatee-wallet/blob/main/spec/formats.md#12-contracts-on-the-network).
+
+  </Step>
+  <Step title="Generate the user's ML-DSA key">
+
+    Generate the key on the client, and keep the seed safe (see [key custody](/docs/build/quantum-readiness/choosing-a-setup#plan-key-custody-and-recovery)).
+
+  </Step>
+  <Step title="Add a context rule that requires both signers">
+
+    Call `add_context_rule` with the account's existing passkey or Ed25519 signer _and_ the new `External` ML-DSA signer, authorized by the account's current signers. In a rule with no policies, every signer in the rule must sign, so this rule requires both. While you test, you can scope this rule to a single contract or give it an expiration, but read the last step before you remove anything.
+
+  </Step>
+  <Step title="Test it">
+
+    Send a small action through the new rule, and confirm it succeeds with the right ML-DSA key and fails with a wrong key or a changed signature byte.
+
+  </Step>
+  <Step title="Close the bypasses">
+
+    In a separate transaction, remove the old rules that let the passkey alone authorize the same actions, with `remove_context_rule`. (A rule must keep at least one signer or policy, so `remove_signer` can't empty a passkey-only rule.) The client picks which rule each action uses, so any rule that still matches without ML-DSA is a way around it.
+
+    <Warning>
+
+    Don't remove the last rule that can manage the account. Changing the account's rules and signers is itself authorized by the account, through a `Default` rule or a `CallContract` rule for the account's own address. Before you remove an old rule, make sure a rule like that, with no expiration, includes the ML-DSA signer. Otherwise, nothing can authorize a change to the account ever again. OpenZeppelin's [caveats](https://github.com/OpenZeppelin/stellar-contracts/tree/v0.8.0/packages/accounts#caveats) cover this under "Losing the Last Administrative Rule."
+
+    </Warning>
+
+  </Step>
+</Steps>
+
+<Note>
+
+`External` signers don't sign the host's `signature_payload`. They sign `sha256(preimage.to_xdr())`, where the preimage combines the account, the chosen rule IDs, and the `signature_payload`. The account's `auth_digest` view returns the same value, so you can simulate it to check your client's math. This digest applies from `v0.8.0`; earlier versions sign `sha256(signature_payload || context_rule_ids.to_xdr())` instead, and don't have `auth_digest`. The [OpenZeppelin accounts README](https://github.com/OpenZeppelin/stellar-contracts/tree/v0.8.0/packages/accounts#authorizing-from-a-client) has the details.
+
+</Note>
+
+Adding a signer to an _existing_ rule works too, but watch the rule's policies. In a rule with no policies, the new signer is required as soon as it's added. In a rule with a threshold policy, adding a signer doesn't raise the threshold, so a 2-of-2 rule quietly becomes 2-of-3 and the ML-DSA signature isn't required at all. Update the threshold along with the signer, where necessary.
+
+The [ML-DSA smart account demo](https://github.com/brunomlr/mldsa-smart-account-demo) runs this flow on testnet against an unmodified OpenZeppelin smart account (`v0.9.0-rc.1`, a release candidate), including a hybrid rule and adding a signer to an existing account.
+
+## Custom accounts
+
+If your wallet runs its own account contract, its `__check_auth` has to verify ML-DSA signatures itself, by calling the host function (for example, `env.crypto().ml_dsa_65_verify()`). The [ML-DSA Account example](/docs/build/smart-contracts/example-contracts/ml-dsa-account) shows that call. An account that's already deployed gets the new check through a contract upgrade: the account replaces its own Wasm executable with `update_current_contract`, and its address and storage stay the same. [Upgrading Wasm bytecode for a deployed contract](/docs/build/guides/conventions/upgrading-contracts) walks through a full example.
+
+<Warning>
+
+This only works if the account already has an upgrade function. An account that can't upgrade itself can't add ML-DSA in place. In this case, you will need to move to a new smart account, with a new `C...` address.
+
+</Warning>
+
+<Steps>
+  <Step title="Update your toolchain">
+
+    The ML-DSA host functions need soroban-sdk `30.0.0` or later, and building with SDK 30 needs Stellar CLI 30 or later. Moving from an earlier SDK can bring breaking changes of its own, so do it as a separate step and make sure your existing tests still pass.
+
+  </Step>
+  <Step title="Write the new version">
+
+    Add an ML-DSA signer type for each parameter set you support, verify it in `__check_auth`, add a way to add and remove ML-DSA signers, and add a way to require an ML-DSA signature together with an existing one (such as a multisig with a threshold of 2).
+
+  </Step>
+  <Step title="Plan the storage migration">
+
+    The new code runs against the old code's storage. If any stored types change, convert them in a migration step that runs right after the upgrade, and block other upgrades until it finishes. [Migrate contract storage data when upgrading data structures](/docs/build/guides/storage/migrate-contract-storage) walks through the patterns for this, including lazy and eager migration and how to test them.
+
+  </Step>
+  <Step title="Test the upgrade against real Wasm">
+
+    Upgrade a test account built from the Wasm your users actually run, not just from current source, and check that it ends up in the state you expect.
+
+  </Step>
+  <Step title="Upgrade, then add the signer">
+
+    Upload the new Wasm, call the account's upgrade and migration functions (authorized by its current signers), and then follow the same add, test, and tighten steps as above.
+
+  </Step>
+</Steps>
+
+### Example: Crossmint smart accounts
+
+[Crossmint's smart account](https://github.com/crossmint/stellar-smart-account) follows this pattern in its upcoming v3 release, which adds ML-DSA-65 and ML-DSA-87 signer types ([crossmint/stellar-smart-account#141](https://github.com/crossmint/stellar-smart-account/pull/141)). Once v3 is released, an existing v2 account will upgrade by calling `upgrade()` and then `migrate(V2ToV3)`, keeping its address. To require both an Ed25519 signature and an ML-DSA signature, v3 combines the two keys in a multisig with a threshold of 2. One caveat from the pull request: a v2 signer that uses an `ExternalValidatorPolicy` doesn't decode after the upgrade, so the migration assumes no account uses that policy.
+
+<Note>
+
+v3 isn't released yet (the latest release is v2.0.0), and its audit is in progress. The ML-DSA code is merged to Crossmint's `main` branch, so you can build it from source if you want to try it on testnet.
+
+</Note>
+
+Crossmint measured these figures for its own contract, on the SDK 30 test host and with mainnet network settings. They're a useful reference point, but your account's numbers will differ, so measure your own with simulation.
+
+| Signer | `__check_auth` CPU instructions | Stored signer entry | Cost to add a signer |
+| --- | --- | --- | --- |
+| Ed25519 | 0.84 M | 252 bytes | about 0.042 XLM |
+| secp256r1 | 3.09 M | Not reported | Not reported |
+| ML-DSA-65 | 2.74 M | 2172 bytes | about 0.36 XLM |
+| ML-DSA-87 | 4.37 M | 2812 bytes | about 0.47 XLM |
+
+The cost to add a signer is almost all the rent a new storage entry prepays. Because Crossmint's `signer added` event carries the full public key, one transaction can add at most 7 ML-DSA-65 keys or 5 ML-DSA-87 keys.
