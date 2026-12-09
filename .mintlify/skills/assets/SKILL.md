@@ -3,7 +3,7 @@ name: assets
 description: Stellar Assets (classic) + trustlines + Stellar Asset Contract (SAC) bridge to smart contracts. Covers asset issuance, distribution, authorization flags, clawback, regulated assets, trustline management, and the SAC interop layer that exposes classic assets as SEP-41 contract tokens. Use when tokenizing real-world assets, issuing stablecoins, managing trustlines, or bridging classic assets to smart contracts.
 user-invocable: true
 argument-hint: "[asset task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/22d5e2b42582225641e306b69c5dceab18af3887/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/2eacc8a03ddd49422fc63dc2216e068419595f74/skills
 ---
 
 # Stellar Assets, Trustlines, and SAC
