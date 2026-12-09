@@ -51,8 +51,11 @@ cargo test
 Expected output:
 
 ```
-running 1 test
-test test::test_account ... ok
+running 4 tests
+test test::test_signature_by_other_key ... ok
+test test::test_signature_of_other_payload ... ok
+test test::test_signature_with_non_empty_context ... ok
+test test::test_valid_signature ... ok
 ```
 
 [setup]: /docs/build/smart-contracts/getting-started/setup
@@ -60,6 +63,25 @@ test test::test_account ... ok
 ## How it Works
 
 Open `ml_dsa_account/src/lib.rs`. The contract keeps one piece of state: the owner's ML-DSA-65 public key.
+
+### Sizes and context
+
+```rust title="ml_dsa_account/src/lib.rs"
+// Size in bytes of an encoded ML-DSA-65 public key (FIPS 204).
+pub const PUBLIC_KEY_LEN: usize = 1952;
+// Size in bytes of an encoded ML-DSA-65 signature (FIPS 204).
+pub const SIGNATURE_LEN: usize = 3309;
+
+// FIPS 204 context string the owner signs with. The context provides domain
+// separation: a signature made under one context does not verify under
+// another. This account uses the empty context, the default used by most
+// signers. Set it to an application-specific value to bind signatures to it.
+pub const CONTEXT: &[u8] = b"";
+```
+
+ML-DSA-65 keys and signatures are much larger than Ed25519's (1952 bytes versus 32 for the public key, and 3309 versus 64 for the signature), so this contract uses `BytesN<PUBLIC_KEY_LEN>` and `BytesN<SIGNATURE_LEN>` where Simple Account uses `BytesN<32>` and `BytesN<64>`.
+
+`CONTEXT` is the FIPS 204 context the contract verifies signatures with. `__check_auth` below explains how it's used.
 
 ### Initialize the owner
 
@@ -73,40 +95,44 @@ pub enum DataKey {
 #[contractimpl]
 impl MlDsaAccount {
     // Initialize the contract with the ML-DSA-65 public key as the owner.
-    // An encoded ML-DSA-65 public key is 1952 bytes.
-    pub fn __constructor(env: Env, public_key: BytesN<1952>) {
+    pub fn __constructor(env: Env, public_key: BytesN<PUBLIC_KEY_LEN>) {
         env.storage().instance().set(&DataKey::Owner, &public_key);
-    }
-```
-
-`__constructor` runs once, at deployment, to persist the owner's public key. ML-DSA-65 keys and signatures are much larger than Ed25519's (1952 bytes versus 32 for the public key, and 3309 versus 64 for the signature), so this contract uses `BytesN<1952>` and `BytesN<3309>` where Simple Account uses `BytesN<32>` and `BytesN<64>`.
-
-### Implement `__check_auth`
-
-```rust title="ml_dsa_account/src/lib.rs"
-    #[allow(non_snake_case)]
-    pub fn __check_auth(
-        env: Env,
-        signature_payload: BytesN<32>,
-        signature: BytesN<3309>,
-        _auth_context: Vec<Context>,
-    ) {
-        let public_key: BytesN<1952> = env
-            .storage()
-            .instance()
-            .get::<_, BytesN<1952>>(&DataKey::Owner)
-            .unwrap();
-        // Empty FIPS 204 context, the default used by most signers.
-        let context = Bytes::new(&env);
-        env.crypto()
-            .ml_dsa_65_verify(&public_key, &signature_payload.into(), &signature, &context);
     }
 }
 ```
 
-`__check_auth` runs whenever another contract invokes `require_auth` on this contract address. The implementation loads the stored key, verifies the signature with `ml_dsa_65_verify` (the CAP-87 host function `verify_sig_ml_dsa_65`), and traps on failure so the upstream `require_auth` call rejects. The failure happens inside the host function, so it aborts the transaction without a contract error code a client could match on.
+`__constructor` runs once, at deployment, to persist the owner's public key.
 
-Compared with `ed25519_verify`, `ml_dsa_65_verify` takes one extra argument: a FIPS 204 _context_, a domain separation string of 0 to 255 bytes that the signer chose. This contract passes empty bytes, the default most signers use (RustCrypto's `Signer::sign` and noble, for example). The signer and the contract must agree on the context, or verification fails. Domain separation still holds with an empty context, because `signature_payload` is the hash of the authorization entry, which already binds the network ID, a nonce, an expiry ledger, and the invocation tree.
+### Implement `__check_auth`
+
+```rust title="ml_dsa_account/src/lib.rs"
+#[contractimpl]
+impl CustomAccountInterface for MlDsaAccount {
+    type Signature = BytesN<SIGNATURE_LEN>;
+    type Error = Error;
+
+    #[allow(non_snake_case)]
+    fn __check_auth(
+        env: Env,
+        signature_payload: Hash<32>,
+        signature: Self::Signature,
+        _auth_contexts: Vec<Context>,
+    ) -> Result<(), Self::Error> {
+        let public_key: BytesN<PUBLIC_KEY_LEN> =
+            env.storage().instance().get(&DataKey::Owner).unwrap();
+        // A signature made with any other context does not verify.
+        let context = Bytes::from_slice(&env, CONTEXT);
+        // Panics if the signature is not valid, which fails the authorization.
+        env.crypto()
+            .ml_dsa_65_verify(&public_key, &signature_payload.into(), &signature, &context);
+        Ok(())
+    }
+}
+```
+
+`__check_auth` runs whenever another contract invokes `require_auth` on this contract address. Implementing it through the `CustomAccountInterface` trait makes the compiler check that its signature matches what the host expects. The implementation loads the stored key, verifies the signature with `ml_dsa_65_verify` (the CAP-87 host function `verify_sig_ml_dsa_65`), and traps on failure so the upstream `require_auth` call rejects. The failure happens inside the host function, so it surfaces as the host error `Error(Crypto, InvalidInput)` rather than a contract-defined error code.
+
+Compared with `ed25519_verify`, `ml_dsa_65_verify` takes one extra argument: a FIPS 204 _context_, a domain separation string of 0 to 255 bytes that the signer chose. This contract uses `CONTEXT`, which is empty by default, the default most signers use (RustCrypto's `Signer::sign` and noble, for example). The signer and the contract must agree on the context, or verification fails. Domain separation still holds with an empty context, because `signature_payload` is the hash of the authorization entry, which already binds the network ID, a nonce, an expiry ledger, and the invocation tree.
 
 The signature is pure ML-DSA (not the pre-hashed HashML-DSA variant), over the raw 32-byte `signature_payload`.
 
@@ -115,69 +141,76 @@ The signature is pure ML-DSA (not the pre-hashed HashML-DSA variant), over the r
 Open `ml_dsa_account/src/test.rs`. `__check_auth` is not exposed as a regular entry point, so tests call `env.try_invoke_contract_check_auth` to emulate the Soroban host and exercise the same path Soroban runs during `require_auth`. The tests sign with the [`ml-dsa`](https://crates.io/crates/ml-dsa) crate, a dev dependency only; the contract itself only verifies, through the host.
 
 ```rust title="ml_dsa_account/src/test.rs"
-// Keys are derived from a fixed seed so that the test is deterministic.
-fn generate_keypair(seed: u8) -> SigningKey<MlDsa65> {
-    SigningKey::from_seed(&[seed; 32].into())
+// Keys are derived from a fixed seed so that the tests are deterministic.
+fn generate_keypair(seed: u8) -> ExpandedSigningKey<MlDsa65> {
+    ExpandedSigningKey::from_seed(&[seed; 32].into())
 }
 
-// Signs with the empty context that the account verifies with.
-fn sign(e: &Env, signer: &SigningKey<MlDsa65>, payload: &BytesN<32>) -> Val {
-    let signature = signer.sign(payload.to_array().as_slice());
-    BytesN::<3309>::from_array(e, &signature.encode().into()).into_val(e)
+// Signs the payload with the given FIPS 204 context. The account verifies
+// signatures made with `CONTEXT`.
+fn sign(
+    e: &Env,
+    signer: &ExpandedSigningKey<MlDsa65>,
+    payload: &BytesN<32>,
+    context: &[u8],
+) -> Val {
+    let signature = signer
+        .sign_deterministic(payload.to_array().as_slice(), context)
+        .unwrap();
+    BytesN::<SIGNATURE_LEN>::from_array(e, &signature.encode().into()).into_val(e)
+}
+
+// Registers an account owned by the signer's public key.
+fn create_account(e: &Env, signer: &ExpandedSigningKey<MlDsa65>) -> Address {
+    let public_key = BytesN::<PUBLIC_KEY_LEN>::from_array(e, &signer.verifying_key().encode().into());
+    e.register(MlDsaAccount, MlDsaAccountArgs::__constructor(&public_key))
+}
+
+// The error the host returns when an ML-DSA signature does not verify.
+fn invalid_signature_error() -> Error {
+    Error::from_type_and_code(ScErrorType::Crypto, ScErrorCode::InvalidInput)
 }
 
 #[test]
-fn test_account() {
+fn test_valid_signature() {
     let env = Env::default();
-
     let signer = generate_keypair(0);
-    let public_key = BytesN::<1952>::from_array(&env, &signer.verifying_key().encode().into());
-    let contract_id = env.register(MlDsaAccount, MlDsaAccountArgs::__constructor(&public_key));
-    let account_contract = MlDsaAccountClient::new(&env, &contract_id);
+    let account = create_account(&env, &signer);
 
     let payload = BytesN::random(&env);
-    env.try_invoke_contract_check_auth::<Error>(
-        &account_contract.address,
-        &payload,
-        sign(&env, &signer, &payload),
-        &vec![&env],
-    )
-    .unwrap();
-
-    // A signature of the same payload by a different key is rejected.
-    let other_signer = generate_keypair(1);
-    assert!(env
-        .try_invoke_contract_check_auth::<Error>(
-            &account_contract.address,
+    assert_eq!(
+        env.try_invoke_contract_check_auth::<Error>(
+            &account,
             &payload,
-            sign(&env, &other_signer, &payload),
+            sign(&env, &signer, &payload, CONTEXT),
             &vec![&env],
-        )
-        .is_err());
+        ),
+        Ok(())
+    );
+}
 
-    // A signature by the owner of a different payload is rejected.
-    let other_payload = BytesN::random(&env);
-    assert!(env
-        .try_invoke_contract_check_auth::<Error>(
-            &account_contract.address,
-            &payload,
-            sign(&env, &signer, &other_payload),
-            &vec![&env],
-        )
-        .is_err());
+#[test]
+fn test_signature_with_non_empty_context() {
+    let env = Env::default();
+    let signer = generate_keypair(0);
+    let account = create_account(&env, &signer);
 
-    assert!(env
-        .try_invoke_contract_check_auth::<Error>(
-            &account_contract.address,
+    // A signature by the owner of the payload, but made with a different
+    // FIPS 204 context than the one the account verifies with.
+    let payload = BytesN::random(&env);
+    assert_eq!(
+        env.try_invoke_contract_check_auth::<Error>(
+            &account,
             &payload,
-            BytesN::<3309>::random(&env).into(),
+            sign(&env, &signer, &payload, b"some-context"),
             &vec![&env],
-        )
-        .is_err());
+        ),
+        Err(Ok(invalid_signature_error()))
+    );
 }
 ```
 
-The test proves one success case and three failure cases: a signature from a different key, a signature over a different payload, and random bytes in place of a signature.
+Each case is its own test, and each one checks the exact result with `assert_eq!`. `test_valid_signature` accepts the owner's signature of the payload. Three cases are rejected with `Error(Crypto, InvalidInput)`: a signature from a different key (`test_signature_by_other_key`), a signature over a different payload (`test_signature_of_other_payload`), and a signature made with a different context (`test_signature_with_non_empty_context`).
 
 ## Build the Contract
 
