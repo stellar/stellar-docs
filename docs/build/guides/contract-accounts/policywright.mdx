@@ -1,0 +1,175 @@
+---
+title: Derive smart account rules with Policywright
+sidebarTitle: Policywright
+description: "Use Policywright, an open-source tool, to draft an OpenZeppelin smart account context rule and policies from a Soroban transaction an account already sent, dry-run the draft, and compare it with what is installed."
+---
+
+[Policywright](https://github.com/NectarLabsio/policywright) is an open-source (MIT) tool that drafts an [OpenZeppelin smart account](https://docs.openzeppelin.com/stellar-contracts/accounts/smart-account) authorization from a Soroban transaction the account already sent. The draft is a context rule plus the policies attached to it, scoped to the contracts that transaction called. You dry-run the draft offline, a person installs it on the smart account in a separate signed step, and Policywright can then compare what is installed on-chain with the file that was reviewed. A typical use is giving a second key, such as an agent's, a rule for one flow instead of the account's full authority.
+
+Policywright 1.0.0 targets OpenZeppelin `stellar-accounts` 0.7.3.
+
+<Warning>
+
+**Not independently reviewed**
+
+Policywright has not been independently reviewed or audited. The Rust policy contract it generates is for Testnet only and carries this banner: "Generated contracts are illustrative and unaudited — not for production deployment until independently reviewed." A synthesized rule can admit more than the recorded flow. Read [Limits](#limits) before you install one.
+
+</Warning>
+
+## How it works
+
+Policywright works in five steps. The first three need no keys and change nothing on-chain.
+
+1. **Record.** Fetch one or more transactions by hash from Stellar RPC, and decode the contract calls and token flows of one account, the subject, into a recording.
+2. **Synthesize.** Derive the context rules and their policies: one `CallContract` rule per contract the account called, plus one per token whose `transfer` it authorized. Policywright configures a stock OpenZeppelin policy where one expresses the constraint, such as `spending_limit` on a token the account sent, and generates Rust only where none does: a call-frequency limit, `FrequencyLimitPolicy`. The output includes `context-rule.json`, which holds the installable rules, and warnings about what the rules do not restrict.
+3. **Simulate.** Dry-run a set of scenarios against the draft offline, such as the recorded flow, a call to an unrecorded function, a call after the rule expires, and a call over a limit. Each scenario gets a decision (permit, deny, or flag) and a reason.
+4. **Install.** A person signs `add_context_rule` on the smart account from the CLI, naming the key the rule is for.
+5. **Verify.** Read the account's installed rules and diff them against `context-rule.json`.
+
+Three interfaces share these steps:
+
+- **CLI** (`policywright`): every step, including install.
+- **MCP server** (`policywright-mcp`): a stdio server with four tools, `record`, `synthesize`, `simulate`, and `verify`. It has no install or deploy tool, and it never signs.
+- **Agent skill** (`skills/policywright`): instructions that take an agent through the four tools, have it show the dry run before it calls a rule safe, and stop it at the human-signed install.
+
+## Prerequisites
+
+- Node.js 22 or later, and Git.
+- For the on-chain steps, on Testnet:
+  - The [Stellar CLI](/docs/tools/cli/install-cli) on your `PATH`. Policywright calls it to create accounts, install rules, and read them back.
+  - A funded key for the smart account's owner and a second funded key for the delegate, set as `STELLAR_SECRET_KEY` and `POLICYWRIGHT_DELEGATE_SECRET_KEY` in a `.env` file in the repository root. The repository's `.gitignore` excludes `.env`.
+  - An OpenZeppelin smart account. `npm run cli -- account:create` deploys one on Testnet; fund it afterwards.
+
+Recording, synthesis, and the dry run need none of the on-chain setup.
+
+## Install
+
+Policywright is published on npm as [`policywright`](https://www.npmjs.com/package/policywright). One package holds the CLI (`policywright`), the MCP server (`policywright-mcp`), and the agent skill.
+
+```bash
+npx policywright --help
+npx policywright synth --input recorded.json
+```
+
+To run the offline demo and the examples below, which use committed fixtures and scripts, work from a clone of the repository:
+
+```bash
+git clone https://github.com/NectarLabsio/policywright && cd policywright && npm ci
+npm run demo
+```
+
+`npm run demo` records a committed fixture, synthesizes the rule, writes the artifacts to `out/`, and runs the dry-run scenarios. It needs no network access, and it exits non-zero if any scenario deviates from its expected decision.
+
+From a clone, the CLI runs as `npm run cli -- <command>`, recording runs as `npm run record -- <hash>`, and `npm run mcp` starts the MCP server.
+
+To add the agent skill, copy the package's `skills/policywright` directory (in `node_modules/policywright/` after `npm install policywright`, or in a clone) into your agent's skills directory. [Building with AI](/docs/build/building-with-ai#stellar-skills) lists where each agent reads skills from.
+
+## Example: delegate a Blend emissions claim
+
+This example condenses the [Blend yield claim walkthrough](https://github.com/NectarLabsio/policywright/blob/main/docs/walkthroughs/blend-yield-claim.md), run on Testnet on 2026-12-07 (UTC). The repository keeps the RPC response for each transaction under [`examples/live/2026-12-08/blend/`](https://github.com/NectarLabsio/policywright/tree/main/examples/live/2026-12-08/blend), and its `test/walkthroughs.test.ts` re-decodes every outcome below from them. Testnet resets on a regular cadence, so the transactions and contracts may no longer be on the network.
+
+The commands use these shell variables:
+
+| Variable | Value in the walkthrough |
+| --- | --- |
+| `$SA` | Smart account (`stellar-accounts` 0.7.3), `CA5PHZEKNM4MUZMXPSY3IDJJS2LGMBAHIPOIVYTFPDYGTA3HIELCWZ4D` |
+| `$POOL` | Blend pool "TestnetV2", `CCEBVDYM32YNYCVNRXQKDFFPISJJCV557CDZEIRBEE4NCV4KHPQ44HGF` |
+| `$DELEGATE` | Delegate key, `GCXAF7QJDM36X6JVO6VF25S66D6RJDQ7OLZLYURHEBHJKU3PYLX3ZYFQ` |
+| `$FREQUENCY_POLICY` | A deployed `FrequencyLimitPolicy` (see the note in step 3) |
+
+Before step 1, the owner gave the account a Blend position that earns emissions, through the account's `Default` rule: it supplied 5 XLM as collateral and borrowed 0.05 USDC.
+
+### 1. Record the flow
+
+The owner claimed the emissions to the account, then recorded that transaction:
+
+```bash
+npm run cli -- prove --smart-account $SA --rule-ids 0 --id $POOL --expect success \
+  --out 00-owner-claim.json -- claim --from $SA --reserve_token_ids '[6]' --to $SA
+npm run record -- 430d05c85a1f83a99aebccf9ad5eac7be30bad67eaef6ad960c1b5ad405f7e1d --account $SA > recorded.json
+```
+
+Transaction [`430d05c8…7e1d`](https://stellar.expert/explorer/testnet/tx/430d05c85a1f83a99aebccf9ad5eac7be30bad67eaef6ad960c1b5ad405f7e1d) moved 5 stroops of BLND from the backstop to the account. The pool pays the account, so the account authorized no token transfer.
+
+### 2. Synthesize and dry-run
+
+```bash
+npm run cli -- synth    --input recorded.json --frequency-max 3 --frequency-window 3600
+npm run cli -- simulate --input recorded.json --frequency-max 3 --frequency-window 3600
+```
+
+`synth` produced one rule, `pw:claim`, on `CallContract(pool)`, with a `FrequencyLimitPolicy` of at most 3 calls per 3600 seconds. The account sent nothing, so no spending limit was derived. It printed two warnings: no spend cap was derived, and "rule pw:claim admits EVERY function of CCEBVDYM…, not only claim". The recorded flow suggests one claim per hour; `--frequency-max 3` lets the delegate's test calls in step 4 run within one window.
+
+The dry run, from [`simulate.txt`](https://github.com/NectarLabsio/policywright/blob/main/examples/live/2026-12-08/blend/simulate.txt):
+
+| Scenario | Decision | Reason |
+| --- | --- | --- |
+| replay recorded flow | permit (permit) | within scope, lifetime, and frequency limits (no spend cap was derived — value is not limited) |
+| call to an unseen function | flag (scope) | set_admin @ CCEBVDYM32YNYCVNRXQKDFFPISJJCV557CDZEIRBEE4NCV4KHPQ44HGF was not in the recording, but OZ context rules match at contract level and no policy on this rule narrows functions, so the installed rule PERMITS it on-chain |
+| call after rule expiry | deny (lifetime) | call at 1799267995 is after the rule expires at 1799267994 |
+| over the frequency limit | deny (frequency-limit) | this would be call 4 within 3600s, over the cap of 3 |
+
+### 3. Install the rule
+
+The owner installed the rule as rule 5, with the delegate as its only signer, in transaction [`647385ff…618c`](https://stellar.expert/explorer/testnet/tx/647385ffa872ee2034003a8f006c1610253547e1de18b10d48fca0dfc3b1618c):
+
+```bash
+npm run cli -- install --smart-account $SA --context-rule context-rule.json \
+  --signer $DELEGATE --frequency-policy $FREQUENCY_POLICY
+```
+
+This step changes what the account authorizes, so the owner signs it, and the MCP server has no tool for it. In this run the CLI signed with the owner key from `.env`.
+
+<Note>
+
+**Use the fixed FrequencyLimitPolicy**
+
+The walkthrough installed the first `FrequencyLimitPolicy` deployment, `CAHJ2VL7WXH7LPX6YM7KFZ7TPLJQUNDXROHZIBQXQBEFSYOU6KNP6FTH`. On a rule where it was the only policy, that version also admitted calls that no signer of the rule authorized ([threat model](https://github.com/NectarLabsio/policywright/blob/main/docs/THREAT-MODEL.md) TM-10). The fixed deployment, `CASHG63RQLMP436SKVSXSAKMRU2OQQN4ZBVYGSMFCKESOQKXMJBOVWLX`, refuses a call with no authenticated signer, and it is the CLI's default. The delegate's results in step 4 are unaffected, because the delegate signed each of those calls.
+
+</Note>
+
+### 4. Test what the delegate can do
+
+Each call below was signed by the delegate alone, citing rule 5: `npm run cli -- prove --signer-key-env POLICYWRIGHT_DELEGATE_SECRET_KEY --rule-ids 5 --id $POOL …`. `prove` submits one call through the smart account and records the on-chain outcome.
+
+| Case | Call | Outcome | Transaction |
+| --- | --- | --- | --- |
+| (a) the recorded flow | `claim(SA, [6], to = SA)` | Success: 25 stroops of BLND, backstop to account | [`23d0f26b…10ef`](https://stellar.expert/explorer/testnet/tx/23d0f26bcab722e1717d8a7d3487fab489a875e15f74a527e9679541391110ef) |
+| (b) redirected claim | `claim(SA, [6], to = delegate)` | Success: 2 stroops of BLND, backstop to **delegate** | [`d8f07513…dc6c`](https://stellar.expert/explorer/testnet/tx/d8f07513362600356b1f8579b44194e001882367881e96e808934cde74ccdc6c) |
+| (c) another function | `submit(SA, SA, to = delegate, [WithdrawCollateral 1 XLM])` | Success: 1 XLM, pool to **delegate** | [`3d4ce336…d2a0`](https://stellar.expert/explorer/testnet/tx/3d4ce336235a89c4dc0e3932581e80524a1049237ef8b6487024747c5924d2a0) |
+| (d) fourth call in the hour | `claim(SA, [6], to = SA)` | Failed on-chain: `CAHJ2VL7…` #3231 `CallLimitExceeded` | [`09e13ddc…f0e7a1`](https://stellar.expert/explorer/testnet/tx/09e13ddc22854e874fc7a47bf66ce504c335cb6d40260e82e7e8438a89f0e7a1) |
+
+The rule enforced the frequency limit in (d), and it also let (b) and (c) through. With the account as `from` (and as `spender` for `submit`), Blend's `claim` and `submit` each ask the account to authorize one context, the pool call. OpenZeppelin context rules match at contract level, so rule 5 matched both calls, and its only policy counts calls. Neither call asks the account to authorize a token transfer, so a spending limit on a token rule would not see them either.
+
+<Warning>
+
+**Do not give a key you do not trust a rule on a lending pool**
+
+With any `CallContract` rule on the pool, that key can withdraw collateral and redirect rewards, as often as the rule's frequency limit allows. Preventing that needs a policy that checks the function name and pins the recipient argument (`to`) to the account. Stock `stellar-accounts` 0.7.3 has no such policy, and Policywright does not generate one yet (threat model TM-2 and TM-3).
+
+</Warning>
+
+### Compare the installed rule with the artifact
+
+`verify` reads a smart account's context rules and diffs them against a `context-rule.json` file. It takes `--context-rule` and `--smart-account`, plus `--frequency-policy` or `--spending-limit-policy` for the policies the rule uses. The Blend walkthrough tests its rule with `prove` instead; the [SEP-41 subscription walkthrough](https://github.com/NectarLabsio/policywright/blob/main/docs/walkthroughs/sep41-subscription.md) shows a `verify` run after install.
+
+## Limits
+
+- **Generated Rust is unaudited and for Testnet only.** The generated `FrequencyLimitPolicy` carries the banner quoted at the top of this page. Commands that sign default to Testnet, and the CLI refuses to install the generated policy on Mainnet. `synth --compose-only` drafts a rule that uses stock OpenZeppelin policies only.
+- **Install is a separate, human-signed step.** No MCP tool installs or deploys anything. The CLI signs the install with the owner key, which it reads from a local `.env` file.
+- **Rules match at contract level.** A rule on a protocol contract admits every function of that contract, and no installed policy constrains arguments such as a recipient. `synth` warns when a rule admits functions beyond the recorded one.
+- **The dry run is not an on-chain test.** `simulate` evaluates its scenarios against the draft offline. It does not execute calls, does not try every function or argument of the target contract, and does not check RPC responses against ledger headers. In the Blend run it flagged an unrecorded function as permitted on-chain; the redirected claim and the collateral withdrawal surfaced only when the delegate called through the installed rule.
+- **Swap routes are not enforced on-chain.** `--constrain-arguments` turns a swap through an unrecorded token from a flag into a deny in the dry run. No installed policy enforces it.
+- **A key on a broader rule is not bounded by a narrower one.** If the delegate key is also a signer on the account's `Default` rule, the synthesized rule constrains nothing. `install` does not check for this.
+- **Nothing binds the reviewed file to the installed one.** `install` reads `context-rule.json` from disk. Keep the file you reviewed, and run `verify` against it after install.
+
+## Where to go next
+
+- [Policywright repository](https://github.com/NectarLabsio/policywright)
+- [Policywright documentation](https://nectarlabs.io/policywright/)
+- [Walkthroughs](https://github.com/NectarLabsio/policywright/blob/main/docs/walkthroughs/README.md): a SEP-41 subscription, a bounded Soroswap delegation, and the Blend claim, each run on Testnet
+- [Threat model](https://github.com/NectarLabsio/policywright/blob/main/docs/THREAT-MODEL.md)
+- [When Policywright composes stock policies and when it generates one](https://github.com/NectarLabsio/policywright/blob/main/docs/compose-vs-generate.md)
+- [Changelog](https://github.com/NectarLabsio/policywright/blob/main/CHANGELOG.md)
+- [OpenZeppelin smart account documentation](https://docs.openzeppelin.com/stellar-contracts/accounts/smart-account)
+- [Smart wallets](/docs/build/guides/contract-accounts/smart-wallets) and [Advanced contract account patterns](/docs/build/guides/contract-accounts/advanced-patterns)
