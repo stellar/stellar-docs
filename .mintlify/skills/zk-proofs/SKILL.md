@@ -3,7 +3,7 @@ name: zk-proofs
 description: Zero-knowledge proofs and privacy patterns on Stellar. Covers Groth16 verification in smart contracts via BLS12-381 host functions (CAP-59), the BN254 + Poseidon host functions (CAP-74/75), and concrete toolchain walkthroughs for Circom, Noir, and RISC Zero. Use when building privacy-preserving applications, ZK-verifier contracts, or wiring a proving toolchain to Stellar.
 user-invocable: true
 argument-hint: "[zk task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/2eacc8a03ddd49422fc63dc2216e068419595f74/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/5a40eb3a335400f576f764c0b8b2b93045e158e4/skills
 ---
 
 # Zero-Knowledge Proofs & Privacy

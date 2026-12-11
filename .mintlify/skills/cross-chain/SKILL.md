@@ -3,7 +3,7 @@ name: cross-chain
 description: Cross-chain interoperability for Stellar. Entry point with a rail-selection decision table and shared pitfalls, routing to three companion files — cctp.md (Circle CCTP V2, native USDC burn-and-mint between Stellar and EVM/Solana chains, domain 27, the CctpForwarder requirement for Stellar recipients), axelar.md (Axelar GMP for Soroban contracts calling contracts on other chains, and the Interchain Token Service for multichain tokens), and layerzero.md (LayerZero V2 OApp messaging with configurable DVN security, OFT omnichain tokens, and USDT0 — native USDT on Stellar). Also covers NEAR Intents (intent-based cross-chain swaps into XLM or Stellar USDC) at the routing level. Use when bridging USDC or USDT to or from Stellar, sending messages between a Stellar contract and another blockchain, making a token exist on multiple chains, or adding cross-chain swaps to an app.
 user-invocable: true
 argument-hint: "[cross-chain task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/2eacc8a03ddd49422fc63dc2216e068419595f74/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/5a40eb3a335400f576f764c0b8b2b93045e158e4/skills
 ---
 
 # Cross-Chain on Stellar

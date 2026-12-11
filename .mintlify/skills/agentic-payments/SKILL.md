@@ -3,7 +3,7 @@ name: agentic-payments
 description: Agentic and machine-to-machine payments on Stellar. Covers x402 (HTTP 402 paid APIs through a facilitator, fee-sponsored clients; the guide configures OZ Channels) and MPP (Machine Payments Protocol) in both Charge mode (per-request SAC) and Session mode (channel-backed off-chain commits, high-frequency; formerly called Channel mode). Defaults to USDC (SEP-41 SAC) on `stellar:testnet`/`stellar:pubnet` (CAIP-2). Use when selling a paid API to AI agents, building an x402 client, or designing a payment-channel architecture for high-frequency agent traffic.
 user-invocable: true
 argument-hint: "[payment task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/2eacc8a03ddd49422fc63dc2216e068419595f74/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/5a40eb3a335400f576f764c0b8b2b93045e158e4/skills
 ---
 
 # Agentic Payments: x402 + MPP
@@ -520,7 +520,7 @@ The checklist above assumes OZ Channels: it is the mainnet facilitator Stellar's
 
 **Fee sponsorship** — the facilitator pays the Stellar network fees (~$0.00001/tx), so clients need a funded wallet with USDC but zero XLM. OZ Channels sponsors on both networks; the x402.org facilitator reports `areFeesSponsored: true` for `stellar:testnet`. A facilitator you run yourself pays them from its own account.
 
-**`exact-v2` scheme** — The Stellar x402 scheme version. Server advertises `scheme: "exact"` + `x402Version: 2`. Don't mix v1 and v2 packages.
+**`exact` scheme (x402 v2)** — The Stellar x402 scheme is `exact`; there is no `exact-v2` scheme. Server advertises `scheme: "exact"` + `x402Version: 2`. Don't mix v1 and v2 packages.
 
 **SAC (Stellar Asset Contract)** — USDC on Stellar is a classic asset wrapped in a smart contract. x402 payments invoke `transfer` on the SAC. Any SEP-41 token works; USDC is the default.
 
