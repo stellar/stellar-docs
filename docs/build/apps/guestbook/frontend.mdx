@@ -22,7 +22,7 @@ The `ConnectButtons.svelte` component shows either the Signup and Login buttons 
 ```svelte title="src/lib/components/ConnectButtons/ConnectButtons.svelte"
 <script lang="ts">
     import { wallet } from '#lib/state/UserState.svelte.js';
-    import { account } from '#lib/smartAccountClient.js';
+    import { account } from '#lib/stellar/smartAccountClient.js';
 
     import Settings from './Settings.svelte';
     import Signup from './Signup.svelte';
@@ -69,7 +69,7 @@ For signup, we call `account.createWallet()`. Under the hood, Smart Account Kit:
 
 ```svelte title="src/lib/components/ConnectButtons/Signup.svelte"
 <script lang="ts">
-    import { account, userDismissedPasskey } from '#lib/smartAccountClient.js';
+    import { account, userDismissedPasskey } from '#lib/stellar/smartAccountClient.js';
     import { PUBLIC_NATIVE_TOKEN_CONTRACT } from '$app/env/public';
 
     let username: string = $state('');
@@ -126,7 +126,7 @@ For returning users, `account.connectWallet({ prompt: true })` asks the browser'
         account,
         describeConnectionError,
         userDismissedPasskey,
-    } from '#lib/smartAccountClient.js';
+    } from '#lib/stellar/smartAccountClient.js';
     import { toaster } from '#lib/toaster.js';
 
     async function login() {
@@ -258,8 +258,8 @@ It's also a one-liner:
 
 ```svelte title="src/lib/components/ConnectButtons/DonateButton.svelte"
 <script lang="ts">
-    import { account } from '#lib/smartAccountClient.js';
-    import { networks } from 'ye_olde_guestbook';
+    import { account } from '#lib/stellar/smartAccountClient.js';
+    import { networks } from 'ye-olde-guestbook';
     import { PUBLIC_NATIVE_TOKEN_CONTRACT } from '$app/env/public';
 
     let donation: number | undefined = $state();
@@ -299,9 +299,10 @@ import { goto } from "$app/navigation";
 import { resolve } from "$app/paths";
 import { Api } from "@stellar/stellar-sdk/rpc";
 
-import { account, rpc } from "#lib/smartAccountClient.js";
+import { account } from "#lib/stellar/smartAccountClient.js";
+import { rpc } from "#lib/stellar/rpc.js";
 import { wallet } from "#lib/state/UserState.svelte.js";
-import ye_olde_guestbook from "#lib/contracts/ye_olde_guestbook.js";
+import ye_olde_guestbook from "#lib/contracts/ye-olde-guestbook.js";
 
 async function signGuestbook() {
   try {
@@ -325,11 +326,11 @@ async function signGuestbook() {
     const response = await rpc.pollTransaction(result.hash);
     if (
       response.status !== Api.GetTransactionStatus.SUCCESS ||
-      !response.returnValue
+      response.returnValue?.type !== "scvU32"
     ) {
-      throw new Error(`Transaction ${result.hash} did not return a value`);
+      throw new Error(`Transaction ${result.hash} did not return a message id`);
     }
-    const messageId = response.returnValue.u32();
+    const messageId = response.returnValue.u32;
 
     goto(resolve(`read/${messageId}`));
   } catch (err: unknown) {
@@ -349,6 +350,8 @@ So to get the message ID, we take the hash, poll the network for that transactio
 
 </Warning>
 
+The `returnValue` is an `xdr.ScVal`, the network's representation of a contract value. In `@stellar/stellar-sdk` v17, XDR values like this one are plain objects tagged with a `type`. Checking that `type` is `"scvU32"` both guards against a surprise and tells TypeScript the value has a `u32` property, which holds the number itself.
+
 With the ID in hand, we redirect the user to the page for their shiny new entry.
 
 ## Read guestbook entries
@@ -359,31 +362,54 @@ Reading doesn't involve passkeys, relayers, or signatures at all, which makes it
 
 ```ts title="src/routes/read/[id]/+page.server.ts"
 import { error } from "@sveltejs/kit";
-import guestbook from "#lib/contracts/ye_olde_guestbook.js";
+import type { Result } from "@stellar/stellar-sdk/contract";
+import type { Message } from "ye-olde-guestbook";
+import guestbook from "#lib/contracts/ye-olde-guestbook.js";
 
 import type { PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ params }) => {
-  try {
-    const { result } = await guestbook.read_message({
-      message_id: parseInt(params.id),
-    });
+// Message ids are `u32` values in the contract.
+const MAX_MESSAGE_ID = 2 ** 32 - 1;
 
-    return {
-      id: params.id,
-      message: result.unwrap(),
-    };
+export const load: PageServerLoad = async ({ params }) => {
+  // Anything that isn't a whole number in the `u32` range can't be a message
+  // id, so there's no need to ask the network about it.
+  const messageId = Number(params.id);
+  if (!/^\d+$/.test(params.id) || messageId > MAX_MESSAGE_ID) {
+    error(404, `"${params.id}" isn't a valid message id.`);
+  }
+
+  let result: Result<Message>;
+  try {
+    ({ result } = await guestbook.read_message({ message_id: messageId }));
   } catch (err: unknown) {
+    // A network problem, or an unexpected failure in the contract.
     console.error(err);
     error(
       500,
-      "Sorry, something went wrong. Most likely, the message you're looking for doesn't exist.",
+      "Sorry, something went wrong reading this message. Please try again later.",
     );
   }
+
+  // The only error `read_message` returns is `NoSuchMessage`.
+  if (result.isErr()) {
+    error(404, `There's no message with id ${messageId} in the guestbook.`);
+  }
+
+  return {
+    id: params.id,
+    message: result.unwrap(),
+  };
 };
 ```
 
-`read_message` is a read-only function, so the bindings client simulates it and we can use the result directly. No signing and no submission needed. The `result.unwrap()` call is there because our contract function returns a Rust `Result`, which the bindings faithfully carry across into TypeScript.
+`read_message` is a read-only function, so the bindings client simulates it and we can use the result directly. No signing and no submission needed.
+
+Our contract function returns a Rust `Result`, and the bindings faithfully carry it across into TypeScript. That lets this `load` function tell three situations apart, and answer each with the right [SvelteKit error](https://svelte.dev/docs/kit/errors):
+
+- An `id` that can't possibly be a message (like `abc`, or a number too big for a `u32`) is a 404 before we ever touch the network.
+- A `result` holding an error means the contract ran fine and told us the message doesn't exist (the `NoSuchMessage` variant of our `Error` enum). That's a 404 too.
+- An exception from `read_message` itself means something went wrong talking to the network, which is a 500. The visitor didn't do anything wrong, and trying again later might well work.
 
 The page component then hands that `message` straight to a shared `GuestbookMessage` component for display, which is where we're headed next.
 
@@ -415,10 +441,9 @@ export async function getAllMessages(): Promise<MessageWithIndex[]> {
     const chunk = ledgerKeysArray.slice(offset, offset + MAX_LEDGER_KEYS);
     const result = await rpc.getLedgerEntries(...chunk);
     for (const message of result.entries) {
-      const key = scValToNative(message.val.contractData().key())[1]; // scVal of the key is ['Message', 2]
-      const val = scValToNative(
-        message.val.contractData().val(),
-      ) as MessageWithIndex;
+      const entry = contractData(message.val);
+      const key = scValToNative(entry.key)[1]; // scVal of the key is ['Message', 2]
+      const val = scValToNative(entry.val) as MessageWithIndex;
       val.id = key;
       messages.push(val);
     }
@@ -426,7 +451,16 @@ export async function getAllMessages(): Promise<MessageWithIndex[]> {
 
   return messages;
 }
+
+function contractData(data: xdr.LedgerEntryData): xdr.ContractDataEntry {
+  if (data.type !== "contractData") {
+    throw new Error(`Expected a contract data entry, got ${data.type}`);
+  }
+  return data.contractData;
+}
 ```
+
+A ledger entry could be any kind of entry (an account, a trustline, contract code, and so on), so the small `contractData` helper checks the entry's `type` before reading its `contractData` property. Once that check passes, TypeScript knows exactly which kind of entry it's holding.
 
 This is a genuinely useful trick to have in your pocket. Because we know how the contract lays out its storage keys (a `Message(u32)` variant of the `DataKey` enum, remember), we can construct those ledger keys ourselves and ask RPC for them in batches of at most 200. See the [full implementation](https://github.com/ElliotFriend/ye-olde-guestbook/blob/main/src/lib/server/getLedgerEntries.ts) for the key-building helper and the message-count read.
 
@@ -435,8 +469,8 @@ This is a genuinely useful trick to have in your pocket. Because we know how the
 Inside the `GuestbookMessage` component, the logged-in author of a message can edit it. When they submit the edit, we call `edit_message` the same way we called `write_message`: build, sign, submit, done.
 
 ```ts title="src/lib/components/GuestbookMessage.svelte"
-import ye_olde_guestbook from "#lib/contracts/ye_olde_guestbook.js";
-import { account } from "#lib/smartAccountClient.js";
+import ye_olde_guestbook from "#lib/contracts/ye-olde-guestbook.js";
+import { account } from "#lib/stellar/smartAccountClient.js";
 import { wallet } from "#lib/state/UserState.svelte.js";
 
 const submitEdit = async () => {
