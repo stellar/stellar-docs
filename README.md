@@ -1,7 +1,7 @@
 # Stellar Documentation and API Reference 🌌 <!-- omit in toc -->
 
 [![Apache 2.0 licensed](https://img.shields.io/badge/license-apache%202.0-blue.svg)](LICENSE)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/stellar/stellar-docs)
+[![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-blue.svg)](https://deepwiki.com/stellar/stellar-docs)
 
 Welcome to the official home repository for [Documentation][docs] for the [Stellar network][stellar].
 
@@ -63,8 +63,6 @@ If you have questions, feel free to ask in the [Stellar Developer Discord](https
 ## Quick Start
 
 [![Open in Codespaces](https://github.com/codespaces/badge.svg)][open-in-github-codespaces]
-
-[![Open in Codeanywhere](https://codeanywhere.com/img/open-in-codeanywhere-btn.svg)][open-in-code-anywhere]
 
 ### Prerequisites
 
@@ -222,4 +220,3 @@ documentation][mintlify-code] for titles, line highlighting, and other options.
 [tutorial]: https://www.markdowntutorial.com/
 [guide]: https://www.markdownguide.org/
 [open-in-github-codespaces]: https://github.com/codespaces/new?repo=stellar/stellar-docs&editor=web
-[open-in-code-anywhere]: https://app.codeanywhere.com/#https://github.com/stellar/stellar-docs
