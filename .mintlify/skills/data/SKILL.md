@@ -3,7 +3,7 @@ name: data
 description: Querying Stellar chain data via Stellar RPC (preferred) and Horizon (legacy). Covers RPC JSON-RPC methods, Horizon REST endpoints, streaming, pagination, historical queries, Hubble/Galexie for deep history, and the RPC/Horizon migration story. Use when reading balances, transactions, operations, ledgers, contract events, or building any indexer/analytics workflow.
 user-invocable: true
 argument-hint: "[data task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/2eacc8a03ddd49422fc63dc2216e068419595f74/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/5a40eb3a335400f576f764c0b8b2b93045e158e4/skills
 ---
 
 # Stellar Data: RPC + Horizon
