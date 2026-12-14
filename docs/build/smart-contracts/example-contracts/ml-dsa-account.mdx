@@ -1,0 +1,341 @@
+---
+title: ML-DSA Account
+og:title: "Minimal contract account secured by a single post-quantum ML-DSA-65 public key."
+og:description: "Walk through the ML-DSA account example to see how __check_auth can verify a post-quantum signature with the CAP-87 host functions."
+description: A minimal contract account secured by a single post-quantum ML-DSA-65 public key.
+---
+
+This example implements a post-quantum [contract account](/docs/learn/glossary#contract-account): each `require_auth` call delegates to one ML-DSA-65 public key. ML-DSA is the post-quantum signature scheme that NIST standardized in FIPS 204, and Protocol 30 ([CAP-87](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0087.md)) added host functions to verify it. The contract is the [Simple Account example](/docs/build/smart-contracts/example-contracts/simple-account) with Ed25519 swapped for ML-DSA-65, so read that one first if you haven't.
+
+[![Open in Codespaces](https://github.com/codespaces/badge.svg)][open-in-github-codespaces]
+
+[open-in-github-codespaces]: https://github.com/codespaces/new?repo=stellar/soroban-examples&editor=web
+
+<Danger>
+
+Implementing a contract account requires a very good understanding of authentication and authorization and requires rigorous testing and review. The example here is _not_ a full-fledged account contract (it has no key rotation, recovery, or policy). Use it as an API reference only.
+
+</Danger>
+<Warning>
+
+ML-DSA verification requires Protocol 30 and soroban-sdk `30.0.0` or later. Only the account's own authorization is post-quantum: a transaction's source account and fee payer still sign with Ed25519.
+
+</Warning>
+
+The Stellar SDKs, the Stellar CLI, and most wallets don't create ML-DSA keys or signatures yet, so you'll bring your own signing library. These are good starting points, and each one signs with an empty context by default, which is what this contract expects:
+
+- **JavaScript:** [`@noble/post-quantum`](https://www.npmjs.com/package/@noble/post-quantum) (`ml_dsa65`), pure JavaScript that runs in Node.js and the browser
+- **Python:** [`cryptography`](https://cryptography.io/) `48.0.0` or later (`MLDSA65PrivateKey`)
+- **Go:** [`github.com/cloudflare/circl`](https://pkg.go.dev/github.com/cloudflare/circl/sign/mldsa/mldsa65) (`sign/mldsa/mldsa65`)
+- **Java:** [Bouncy Castle](https://www.bouncycastle.org/) (`org.bouncycastle:bcprov-jdk18on`, `MLDSAPrivateKeyParameters` and `MLDSASigner`). Java 24 and later also support ML-DSA with no extra dependency ([JEP 497](https://openjdk.org/jeps/497)), through `KeyPairGenerator.getInstance("ML-DSA-65")` and `Signature.getInstance("ML-DSA")`
+- **Rust:** [`ml-dsa`](https://crates.io/crates/ml-dsa) (`MlDsa65`), the crate this example's tests use
+
+## Run the Example
+
+1. Finish the [Setup] checklist to install the Stellar CLI, Rust target, and required environment variables. Building this contract needs Stellar CLI 30 or later.
+2. Clone the `soroban-examples` repository at the `main` branch:
+
+```sh
+git clone -b main https://github.com/stellar/soroban-examples
+```
+
+3. If you prefer not to install anything locally, launch the repo in [GitHub Codespaces][open-in-github-codespaces].
+
+Run the tests from the `ml_dsa_account` directory:
+
+```sh
+cd ml_dsa_account
+cargo test
+```
+
+Expected output:
+
+```
+running 4 tests
+test test::test_signature_by_other_key ... ok
+test test::test_signature_of_other_payload ... ok
+test test::test_signature_with_non_empty_context ... ok
+test test::test_valid_signature ... ok
+```
+
+[setup]: /docs/build/smart-contracts/getting-started/setup
+
+## How it Works
+
+Open `ml_dsa_account/src/lib.rs`. The contract keeps one piece of state: the owner's ML-DSA-65 public key.
+
+### Sizes and context
+
+```rust title="ml_dsa_account/src/lib.rs"
+// Size in bytes of an encoded ML-DSA-65 public key (FIPS 204).
+pub const PUBLIC_KEY_LEN: usize = 1952;
+// Size in bytes of an encoded ML-DSA-65 signature (FIPS 204).
+pub const SIGNATURE_LEN: usize = 3309;
+
+// FIPS 204 context string the owner signs with. The context provides domain
+// separation: a signature made under one context does not verify under
+// another. This account uses the empty context, the default used by most
+// signers. Set it to an application-specific value to bind signatures to it.
+pub const CONTEXT: &[u8] = b"";
+```
+
+ML-DSA-65 keys and signatures are much larger than Ed25519's (1952 bytes versus 32 for the public key, and 3309 versus 64 for the signature), so this contract uses `BytesN<PUBLIC_KEY_LEN>` and `BytesN<SIGNATURE_LEN>` where Simple Account uses `BytesN<32>` and `BytesN<64>`.
+
+`CONTEXT` is the FIPS 204 context the contract verifies signatures with. `__check_auth` below explains how it's used.
+
+### Initialize the owner
+
+```rust title="ml_dsa_account/src/lib.rs"
+#[derive(Clone)]
+#[contracttype]
+pub enum DataKey {
+    Owner,
+}
+
+#[contractimpl]
+impl MlDsaAccount {
+    // Initialize the contract with the ML-DSA-65 public key as the owner.
+    pub fn __constructor(env: Env, public_key: BytesN<PUBLIC_KEY_LEN>) {
+        env.storage().instance().set(&DataKey::Owner, &public_key);
+    }
+}
+```
+
+`__constructor` runs once, at deployment, to persist the owner's public key.
+
+### Implement `__check_auth`
+
+```rust title="ml_dsa_account/src/lib.rs"
+#[contractimpl]
+impl CustomAccountInterface for MlDsaAccount {
+    type Signature = BytesN<SIGNATURE_LEN>;
+    type Error = Error;
+
+    #[allow(non_snake_case)]
+    fn __check_auth(
+        env: Env,
+        signature_payload: Hash<32>,
+        signature: Self::Signature,
+        _auth_contexts: Vec<Context>,
+    ) -> Result<(), Self::Error> {
+        let public_key: BytesN<PUBLIC_KEY_LEN> =
+            env.storage().instance().get(&DataKey::Owner).unwrap();
+        // A signature made with any other context does not verify.
+        let context = Bytes::from_slice(&env, CONTEXT);
+        // Panics if the signature is not valid, which fails the authorization.
+        env.crypto()
+            .ml_dsa_65_verify(&public_key, &signature_payload.into(), &signature, &context);
+        Ok(())
+    }
+}
+```
+
+`__check_auth` runs whenever another contract invokes `require_auth` on this contract address. Implementing it through the `CustomAccountInterface` trait makes the compiler check that its signature matches what the host expects. The implementation loads the stored key, verifies the signature with `ml_dsa_65_verify` (the CAP-87 host function `verify_sig_ml_dsa_65`), and traps on failure so the upstream `require_auth` call rejects. The failure happens inside the host function, so it surfaces as the host error `Error(Crypto, InvalidInput)` rather than a contract-defined error code.
+
+Compared with `ed25519_verify`, `ml_dsa_65_verify` takes one extra argument: a FIPS 204 _context_, a domain separation string of 0 to 255 bytes that the signer chose. This contract uses `CONTEXT`, which is empty by default, the default most signers use (RustCrypto's `Signer::sign` and noble, for example). The signer and the contract must agree on the context, or verification fails. Domain separation still holds with an empty context, because `signature_payload` is the hash of the authorization entry, which already binds the network ID, a nonce, an expiry ledger, and the invocation tree.
+
+The signature is pure ML-DSA (not the pre-hashed HashML-DSA variant), over the raw 32-byte `signature_payload`.
+
+## Tests
+
+Open `ml_dsa_account/src/test.rs`. `__check_auth` is not exposed as a regular entry point, so tests call `env.try_invoke_contract_check_auth` to emulate the Soroban host and exercise the same path Soroban runs during `require_auth`. The tests sign with the [`ml-dsa`](https://crates.io/crates/ml-dsa) crate, a dev dependency only; the contract itself only verifies, through the host.
+
+```rust title="ml_dsa_account/src/test.rs"
+// Keys are derived from a fixed seed so that the tests are deterministic.
+fn generate_keypair(seed: u8) -> ExpandedSigningKey<MlDsa65> {
+    ExpandedSigningKey::from_seed(&[seed; 32].into())
+}
+
+// Signs the payload with the given FIPS 204 context. The account verifies
+// signatures made with `CONTEXT`.
+fn sign(
+    e: &Env,
+    signer: &ExpandedSigningKey<MlDsa65>,
+    payload: &BytesN<32>,
+    context: &[u8],
+) -> Val {
+    let signature = signer
+        .sign_deterministic(payload.to_array().as_slice(), context)
+        .unwrap();
+    BytesN::<SIGNATURE_LEN>::from_array(e, &signature.encode().into()).into_val(e)
+}
+
+// Registers an account owned by the signer's public key.
+fn create_account(e: &Env, signer: &ExpandedSigningKey<MlDsa65>) -> Address {
+    let public_key = BytesN::<PUBLIC_KEY_LEN>::from_array(e, &signer.verifying_key().encode().into());
+    e.register(MlDsaAccount, MlDsaAccountArgs::__constructor(&public_key))
+}
+
+// The error the host returns when an ML-DSA signature does not verify.
+fn invalid_signature_error() -> Error {
+    Error::from_type_and_code(ScErrorType::Crypto, ScErrorCode::InvalidInput)
+}
+
+#[test]
+fn test_valid_signature() {
+    let env = Env::default();
+    let signer = generate_keypair(0);
+    let account = create_account(&env, &signer);
+
+    let payload = BytesN::random(&env);
+    assert_eq!(
+        env.try_invoke_contract_check_auth::<Error>(
+            &account,
+            &payload,
+            sign(&env, &signer, &payload, CONTEXT),
+            &vec![&env],
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn test_signature_with_non_empty_context() {
+    let env = Env::default();
+    let signer = generate_keypair(0);
+    let account = create_account(&env, &signer);
+
+    // A signature by the owner of the payload, but made with a different
+    // FIPS 204 context than the one the account verifies with.
+    let payload = BytesN::random(&env);
+    assert_eq!(
+        env.try_invoke_contract_check_auth::<Error>(
+            &account,
+            &payload,
+            sign(&env, &signer, &payload, b"some-context"),
+            &vec![&env],
+        ),
+        Err(Ok(invalid_signature_error()))
+    );
+}
+```
+
+Each case is its own test, and each one checks the exact result with `assert_eq!`. `test_valid_signature` accepts the owner's signature of the payload. Three cases are rejected with `Error(Crypto, InvalidInput)`: a signature from a different key (`test_signature_by_other_key`), a signature over a different payload (`test_signature_of_other_payload`), and a signature made with a different context (`test_signature_with_non_empty_context`).
+
+## Build the Contract
+
+To produce the Wasm executable, run:
+
+```sh
+stellar contract build
+# add --package soroban-ml-dsa-account-contract when building inside the soroban-examples workspace
+```
+
+The compiled file appears at `target/wasm32v1-none/release/soroban_ml_dsa_account_contract.wasm` (the exact filename depends on your crate name).
+
+## Generate a Keypair
+
+To deploy the account, you need an ML-DSA-65 keypair. Each example below creates one, prints the secret you'll keep to sign with later, and prints the 1952-byte public key as hex:
+
+<CodeGroup>
+
+```js JavaScript
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { randomBytes } from "node:crypto";
+
+// Keep the 32-byte seed secret: it recreates the whole keypair.
+const seed = randomBytes(32);
+const { publicKey } = ml_dsa65.keygen(seed);
+
+console.log("Seed (secret):", seed.toString("hex"));
+console.log("Public key:", Buffer.from(publicKey).toString("hex")); // 1952 bytes
+```
+
+```python Python
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+
+private_key = MLDSA65PrivateKey.generate()
+
+# Keep the 32-byte seed secret: it recreates the whole keypair.
+print("Seed (secret):", private_key.private_bytes_raw().hex())
+print("Public key:", private_key.public_key().public_bytes_raw().hex())  # 1952 bytes
+```
+
+```go Go
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+)
+
+func main() {
+	// Keep the 32-byte seed secret: it recreates the whole keypair.
+	var seed [mldsa65.SeedSize]byte
+	rand.Read(seed[:])
+	publicKey, _ := mldsa65.NewKeyFromSeed(&seed)
+
+	fmt.Println("Seed (secret):", hex.EncodeToString(seed[:]))
+	fmt.Println("Public key:", hex.EncodeToString(publicKey.Bytes())) // 1952 bytes
+}
+```
+
+```java Java
+// Maven: org.bouncycastle:bcprov-jdk18on:1.80
+import java.security.SecureRandom;
+import java.util.HexFormat;
+import org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters;
+import org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters;
+
+public class KeyGen {
+    public static void main(String[] args) {
+        // Keep the 32-byte seed secret: it recreates the whole keypair.
+        byte[] seed = new byte[32];
+        new SecureRandom().nextBytes(seed);
+        MLDSAPrivateKeyParameters privateKey = new MLDSAPrivateKeyParameters(MLDSAParameters.ml_dsa_65, seed);
+        byte[] publicKey = privateKey.getPublicKeyParameters().getEncoded(); // 1952 bytes
+
+        System.out.println("Seed (secret): " + HexFormat.of().formatHex(seed));
+        System.out.println("Public key: " + HexFormat.of().formatHex(publicKey));
+    }
+}
+```
+
+```rust Rust
+// Cargo.toml: ml-dsa = "0.1.2", getrandom = "0.3", hex = "0.4"
+use ml_dsa::{Keypair, MlDsa65, SigningKey};
+
+fn main() {
+    // Keep the 32-byte seed secret: it recreates the whole keypair.
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let signing_key = SigningKey::<MlDsa65>::from_seed(&seed.into());
+
+    println!("Seed (secret): {}", hex::encode(seed));
+    println!("Public key: {}", hex::encode(signing_key.verifying_key().encode())); // 1952 bytes
+}
+```
+
+</CodeGroup>
+
+<Warning>
+
+Anyone with the secret can authorize anything for the account, so store it like any other private key. These examples print it to the terminal only to keep them short.
+
+</Warning>
+
+Then pass the public key to the constructor when you deploy:
+
+```sh
+stellar contract deploy \
+  --wasm target/wasm32v1-none/release/soroban_ml_dsa_account_contract.wasm \
+  --source-account alice \
+  --network testnet \
+  -- \
+  --public_key <PUBLIC_KEY_HEX>
+```
+
+To authorize something from the account, hash the authorization entry's preimage to get the 32-byte `signature_payload`, sign it with the same library (with an empty context; hedged and deterministic signing both verify), and set the entry's signature to the 3309 signature bytes as an `ScVal` of type `Bytes`. In JavaScript, `authorizeEntry` from `@stellar/stellar-sdk` takes a callback that does this. View the end-to-end example in the [Post-quantum Stellar tour](https://github.com/kalepail/pq-wallet-tour/blob/main/src/lib/stellar.ts).
+
+## Further Reading
+
+- [Quantum Readiness](/docs/build/quantum-readiness): where Stellar's post-quantum work stands, who can use ML-DSA signers today, and what they protect.
+- [ML-DSA and post-quantum signatures](/docs/learn/fundamentals/contract-development/authorization#ml-dsa): the host functions for all three ML-DSA parameter sets (44, 65, and 87), with their key and signature sizes. The other parameter sets follow the same pattern as this example.
+- [Simple Account example](/docs/build/smart-contracts/example-contracts/simple-account): the same account with an Ed25519 key.
+- [Complex Account example](/docs/build/smart-contracts/example-contracts/complex-account): adds multisig support and spend limits.
+- [Post-quantum Stellar tour](https://github.com/kalepail/pq-wallet-tour): a browser demo that deploys ML-DSA-65 accounts to testnet, signs a payment with `@noble/post-quantum`, and compares the cost with an Ed25519 account. Its contract uses a non-empty signing context, so its signatures won't verify against this example.
+- [ML-DSA smart account demo](https://github.com/brunomlr/mldsa-smart-account-demo): puts an ML-DSA-65 signer on an unmodified [OpenZeppelin smart account](https://github.com/OpenZeppelin/stellar-contracts) through a small verifier contract, with a TypeScript library and a web demo that sends XLM on testnet. Its verifier signs with the context string `nido-mldsa-v1`, so its signatures won't verify against this example either.
+- [Manatee Wallet](https://github.com/lightsail-network/manatee-wallet): a passkey smart-account wallet (beta, not yet audited) that uses ML-DSA three ways: a recovery code, a second signer that adds post-quantum protection to a P-256 passkey, and native ML-DSA passkeys ([RFC 9964](https://www.rfc-editor.org/info/rfc9964/)) where the password manager supports them. Its [`spec/formats.md`](https://github.com/lightsail-network/manatee-wallet/blob/main/spec/formats.md) documents its key and signature formats. Its raw ML-DSA signers use the context string `manatee-wallet/v1`, and its passkeys sign WebAuthn data instead of the raw `signature_payload`, so neither verifies against this example.
