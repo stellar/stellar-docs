@@ -7,14 +7,14 @@ As with developing software in any language, developing a Stellar smart contract
 
 There are two kinds of dependencies that can be introduced in a Stellar smart contract:
 
-1. Other Rust crates can be used (provided that they are compatible with Soroban's [Rust dialect](../../../learn/fundamentals/contract-development/rust-dialect));
-2. Other smart contract can be used. This is referred to as a [cross-contract call](../../../learn/fundamentals/contract-development/contract-interactions/cross-contract).
+1. Other Rust crates can be used (provided that they are compatible with Soroban's [Rust dialect](/docs/learn/fundamentals/contract-development/rust-dialect));
+2. Other smart contract can be used. This is referred to as a [cross-contract call](/docs/learn/fundamentals/contract-development/contract-interactions/cross-contract).
 
 In the following, we will see how contracts can be leveraged from within another contract.
 
 ## Contract as a dependency
 
-While finding a contract is out of scope for this guide, there are a few places to be on the lookout. Most projects and dApps publicly disclose the address of their Stellar smart contract on their website. With this information, a [block explorer](../../../tools/developer-tools/block-explorers) is a powerful tool to understand how a contract is being used. Some explorers also allow you to download the compiled contract as a Wasm file. There are also projects that provide a link to access the code itself.
+While finding a contract is out of scope for this guide, there are a few places to be on the lookout. Most projects and dApps publicly disclose the address of their Stellar smart contract on their website. With this information, a [block explorer](/docs/tools/developer-tools/block-explorers) is a powerful tool to understand how a contract is being used. Some explorers also allow you to download the compiled contract as a Wasm file. There are also projects that provide a link to access the code itself.
 
 <Info>
 
@@ -95,6 +95,37 @@ contract_a::ContractAEnum::SomeField
 
 </Tip>
 
+## Getting a client
+
+Two macros of the SDK generate a client for a contract outside your crate:
+
+| Macro | Generates the client from |
+| --- | --- |
+| `contractimport!` | The contract's Wasm file. It also generates the contract's types and a `WASM` constant that holds the file. Add `sha256 = "<hex>"` to make the build fail when the file is not the one you reviewed |
+| `#[contractclient]` | A trait that lists the contract's functions, such as an interface the contract's author shared |
+
+With `#[contractclient]`, the same call needs no Wasm file:
+
+```rust
+#[contractclient(name = "ContractAClient")]
+pub trait ContractAInterface {
+    fn add(env: Env, x: u32, y: u32) -> u32;
+}
+
+#[contract]
+pub struct ContractB;
+
+#[contractimpl]
+impl ContractB {
+    pub fn add_with(env: Env, contract: Address, x: u32, y: u32) -> u32 {
+        let client = ContractAClient::new(&env, &contract);
+        client.add(&x, &y)
+    }
+}
+```
+
+The trait only describes the calls: if it does not match the deployed contract, the call fails when it runs.
+
 ## Handling responses
 
 In the examples above, we have used `env.invoke_contract` and `client.some_function`. In both cases, if there is an issue with the underlying contract call, the contract will panic. This might be a valid approach, but in some cases we want to catch errors and handle them depending on the outcome. This allows you to forward a custom error message, or even trigger an alternative code path.
@@ -105,27 +136,118 @@ Enter `try_`. By using `env.try_invoke_contract` or `client.try_some_function`, 
 client.try_add(&x, &y).unwrap_or(Ok(0)).unwrap()
 ```
 
-Of course, we could have far more complex error handling by leveraging the `match` statement:
-
-```rust
-match client.try_add(&x, &y) {
-    // the contract returned a value
-    Ok(Ok(number)) => todo!("do something with the number returned"),
-    Ok(Err(ConversionError)) => todo!("got a value back, but it wasn't a number like we expected"),
-
-    // the contract errored
-    Err(Ok(Error::AnError)) => todo!("do something when an error occurs that the contract included in its contract spec"),
-    Err(Err(status)) => todo!("do something when an unrecognized error, or system error, occurs"),
-}
-```
+[Calling a contract that can fail](#contract-can-fail) covers each outcome of a `try_` call and how to handle it.
 
 <Warning>
 
 **Some errors cannot be caught**
 
-`try_` does not catch every error. A resource limit error, a footprint violation, or an internal host error still traps the contract, and the transaction fails. See [Recoverable and Non-Recoverable Errors](../../../learn/fundamentals/contract-development/contract-interactions/overview#recoverable-and-non-recoverable-errors).
+`try_` does not catch every error. A resource limit error, a footprint violation, or an internal host error still traps the contract, and the transaction fails. See [Recoverable and Non-Recoverable Errors](/docs/learn/fundamentals/contract-development/contract-interactions/overview#recoverable-and-non-recoverable-errors).
 
 </Warning>
+
+A call back into the caller, or into any contract already on the call stack, is refused with `Error(Context, InvalidAction)` ([re-entry](/docs/learn/fundamentals/contract-development/contract-interactions/cross-contract#re-entry)).
+
+## Calling a contract that can fail {#contract-can-fail}
+
+A plain cross-contract call fails the caller when the callee fails. The client's `try_` method returns the failure to the caller as a value instead. The host then undoes the callee's changes, and the caller continues. A token's `transfer` returns no value: it signals a failure by failing the call, so a `transfer` that returns has succeeded.
+
+The examples in this section use a vault that asks a strategy contract for funds. The vault declares the strategy's interface and error, and its own errors:
+
+```rust
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum StrategyError {
+    InsufficientFunds = 1,
+}
+
+#[contractclient(name = "StrategyClient")]
+pub trait StrategyInterface {
+    fn withdraw(env: Env, amount: i128) -> Result<i128, StrategyError>;
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum VaultError {
+    StrategyEmpty = 1,
+    StrategyBadReturn = 2,
+    StrategyUnknownCode = 3,
+    StrategyFailed = 4,
+    TokenRejected = 5,
+    TokenFailed = 6,
+}
+```
+
+### The four outcomes of a `try_` call {#four-outcomes}
+
+A `try_` method returns `Result<Result<T, C>, Result<E, InvokeError>>`. `T` is the function's return type and `C` is the error of converting a value to `T`. `E` is the function's declared error type, or `soroban_sdk::Error` when the function returns no `Result`, as a token's `transfer` does. For an `i128` the conversion error is `soroban_sdk::Error`, so write the second arm as `Ok(Err(_))`.
+
+The arm depends on `E`, which a generated client takes from the callee's declared signature, so the same failure lands in a different arm for the two kinds of callee. Each row gives the value a `try_` call returns for the strategy's `withdraw`, which returns `Result<i128, StrategyError>`, and for a token's `transfer`, which returns nothing:
+
+| Arm | When, and the value returned |
+| --- | --- |
+| `Ok(Ok(v))` | The call succeeded and its value converted to the declared type. The strategy: `Ok(Ok(100))`. A token's `transfer`: `Ok(Ok(()))` |
+| `Ok(Err(e))` | The call succeeded, but its value does not convert to the declared type. The callee's changes stay. For an `i128`: `Ok(Err(Error(Value, UnexpectedType)))` |
+| `Err(Ok(e))` | The strategy returned an error its enum declares: `Err(Ok(InsufficientFunds))`. A token's `transfer`: every failure arrives here, a contract error code as `Err(Ok(Error(Contract, #10)))` and a `panic!` or host error as `Err(Ok(Error(Context, InvalidAction)))` |
+| `Err(Err(e))` | Callee with an error enum only. A code its enum does not declare: `Err(Err(Contract(99)))`. A `panic!`, a missing function, or a missing authorization: `Err(Err(Abort))` |
+
+### What a failed call rolls back {#rollback}
+
+When a call made with `try_` fails, the host restores the state the callee started from, and the caller continues with its own writes in place.
+
+| The failed callee's | What happens to it |
+| --- | --- |
+| Storage writes | Undone. The caller's writes before and after the call stay |
+| Events | Left out of the transaction's events, and kept in the [diagnostic events](/docs/learn/fundamentals/stellar-data-structures/events#what-are-diagnosticevents) marked as from a failed call. In a test, `env.events().all()` lists none of them |
+| Authorizations | Restored, so a retry in the same transaction can use the same authorization. After a successful call, the authorization is used up |
+| Resources used | The CPU instructions stay counted toward the transaction's limit and its fee. In a test, a strategy that computed 200 hashes before failing raised the vault's call from about 0.64 million to 2.16 million instructions |
+| Running out of budget | Not returned to the caller: the transaction fails, and none of the caller's writes stay |
+
+If the caller fails after catching, the whole transaction is undone, the caller's own writes included.
+
+### Failures that look the same {#same-error}
+
+Under `try_`, the host narrows every recoverable host error to one value. A caller whose `E` is `soroban_sdk::Error` gets `Error(Context, InvalidAction)`, and a caller whose `E` is an error enum gets `InvokeError::Abort`. A `panic!` in the callee, a call to a function the callee does not have, and a missing authorization all arrive as that value. So does a refused re-entry.
+
+Contract error codes pass through unchanged, so a caller can tell a token's own refusal from a host failure. For example, the Stellar Asset Contract refuses a transfer to an account without a [trustline](/docs/learn/glossary#trustline) with `Error(Contract, #13)` (see its [errors](/docs/tokens/stellar-asset-contract#contract-errors)). This `pay` function checks the error's type:
+
+```rust
+/// Pays `amount` of `token` to `to` from the vault, mapping a failure to a `VaultError`.
+pub fn pay(env: Env, token: Address, to: Address, amount: i128) -> Result<(), VaultError> {
+    let token = token::TokenClient::new(&env, &token);
+    match token.try_transfer(&env.current_contract_address(), &to, &amount) {
+        Ok(_) => Ok(()),
+        Err(Ok(error)) if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) => {
+            Err(VaultError::TokenRejected)
+        }
+        Err(_) => Err(VaultError::TokenFailed),
+    }
+}
+```
+
+The original error is recorded in the diagnostic events, beside the text "contract try_call failed". In a test, call the plain client method and read its panic message to see the cause.
+
+### Example: map each outcome to your own error {#map-outcomes}
+
+The vault's `withdraw` asks the strategy for funds and maps each arm of the result to a variant of its own `VaultError`. `Self::strategy` reads the strategy's address from the vault's storage:
+
+```rust
+/// Asks the strategy for `amount` and maps each failure to a `VaultError`.
+pub fn withdraw(env: Env, amount: i128) -> Result<i128, VaultError> {
+    let strategy = StrategyClient::new(&env, &Self::strategy(&env));
+    match strategy.try_withdraw(&amount) {
+        Ok(Ok(got)) => Ok(got),
+        Ok(Err(_conversion_error)) => Err(VaultError::StrategyBadReturn),
+        Err(Ok(StrategyError::InsufficientFunds)) => Err(VaultError::StrategyEmpty),
+        Err(Err(InvokeError::Contract(_code))) => Err(VaultError::StrategyUnknownCode),
+        Err(Err(InvokeError::Abort)) => Err(VaultError::StrategyFailed),
+    }
+}
+```
+
+Mapping each failure to a variant of the caller's own `#[contracterror]` enum gives the caller's own callers a stable error code that names the cause the caller knows, whatever the callee's errors are. Treat `Error(Context, InvalidAction)` and `InvokeError::Abort` as an unknown failure, never as a specific cause: a `panic!`, a missing function, and a missing authorization all give that value, so the vault maps all three to one variant, `StrategyFailed`.
 
 ## Depending on another contract
 
@@ -145,10 +267,19 @@ stellar contract fetch --id C... --network ... > contract.wasm
 
 </Tip>
 
+A contract can read which code another contract runs with `Address::executable()`. It returns `Some(Executable::Wasm(hash))` with the hash of a Wasm contract's code, `Some(Executable::StellarAsset)` for a Stellar Asset Contract, `Some(Executable::Account)` for an account, and `None` when nothing exists at the address. To keep depending on the code you reviewed, store its hash and compare it with `executable()` before each call, because a contract's code can be replaced while its address stays the same:
+
+```rust
+match contract.executable() {
+    Some(Executable::Wasm(hash)) if hash == reviewed_hash => {}
+    _ => panic!("the contract's code is not the reviewed code"),
+}
+```
+
 Besides this security consideration, upgrading a contract is an integral part of a contract's lifecycle. New features are added, bugs are fixed, and public API changes are made. Here as well, it is important to observe any development on these contracts to ensure the continuous operation of your own contract.
 
 ## Examples
 
 See the following full example with tests:
 
-- [Cross-contract calls](../../smart-contracts/example-contracts/cross-contract-call) shows how to create two contracts, deploy them, and then how to call one from the other.
+- [Cross-contract calls](/docs/build/smart-contracts/example-contracts/cross-contract-call) shows how to create two contracts, deploy them, and then how to call one from the other.
