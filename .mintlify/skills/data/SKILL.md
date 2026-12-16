@@ -3,7 +3,7 @@ name: data
 description: Querying Stellar chain data via Stellar RPC (preferred) and Horizon (legacy). Covers RPC JSON-RPC methods, Horizon REST endpoints, streaming, pagination, historical queries, Hubble/Galexie for deep history, and the RPC/Horizon migration story. Use when reading balances, transactions, operations, ledgers, contract events, or building any indexer/analytics workflow.
 user-invocable: true
 argument-hint: "[data task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/5a40eb3a335400f576f764c0b8b2b93045e158e4/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/0ea1407f8e9ce645e53f35101784125f65e52b15/skills
 ---
 
 # Stellar Data: RPC + Horizon
@@ -58,7 +58,7 @@ Stellar provides two API paradigms:
 | Mainnet | Provider-specific endpoint (see [RPC providers directory](https://developers.stellar.org/docs/data/apis/rpc/providers)) |
 | Testnet | `https://soroban-testnet.stellar.org` |
 | Futurenet | `https://rpc-futurenet.stellar.org` |
-| Local | `http://localhost:8000/soroban/rpc` |
+| Local | `http://localhost:8000/rpc` |
 
 ### Setup
 
@@ -341,7 +341,7 @@ const configs: Record<string, () => NetworkConfig> = {
     friendbotUrl: "https://friendbot.stellar.org",
   }),
   local: () => ({
-    rpcUrl: "http://localhost:8000/soroban/rpc",
+    rpcUrl: "http://localhost:8000/rpc",
     horizonUrl: "http://localhost:8000",
     networkPassphrase: "Standalone Network ; February 2017",
     friendbotUrl: "http://localhost:8000/friendbot",
