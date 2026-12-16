@@ -21,7 +21,7 @@ The on-chain guest environment is isolated inside a WebAssembly (Wasm) virtual m
 
 The use of a VM helps provide security against any potential guest-code misbehavior, to both host and other guest environments, as well as ensuring portability of guest code between hosts running on different types of hardware.
 
-When developing and testing contract code off-chain, it is possible to compile contract code to native machine code rather than Wasm bytecode, and to [run tests and debug contracts](./errors-and-debugging/debugging) against a local copy of the host environment by linking directly to it, rather than executing within a VM. This configuration runs much faster and provides much better debugging information, but is only possible locally, off-chain. On-chain deployed contracts are always Wasm.
+When developing and testing contract code off-chain, it is possible to compile contract code to native machine code rather than Wasm bytecode, and to [run tests and debug contracts](/docs/learn/fundamentals/contract-development/errors-and-debugging/debugging) against a local copy of the host environment by linking directly to it, rather than executing within a VM. This configuration runs much faster and provides much better debugging information, but is only possible locally, off-chain. A contract run this way also leaves out the cost of instantiating and running it in the VM, so the cost figures a test reports for it are lower than the deployed contract's. To measure a contract's cost, use a test that registers its compiled Wasm. [How the test host differs from the network](/docs/build/guides/testing/test-host) covers this and the other differences. On-chain deployed contracts are always Wasm.
 
 WebAssembly is a relatively low-level VM, which means that it does not provide a very rich set of standard or "built-in" operations. In contrast to VMs like the JVM, it has no garbage collector (not even a memory allocator), no IO facilities, no standard data structures like lists, arrays, maps or strings, no concepts of objects or types at all besides basic machine types like 32 and 64-bit integers.
 
@@ -42,6 +42,69 @@ There are also host functions for interacting with select components of the host
 ### Serialization
 
 Host objects can be passed (by handle) directly to storage routines or between collaborating contracts. **No serialization or deserialization code needs to exist in the guest**: the host knows how to serialize and deserialize all of its object types and does so transparently whenever necessary.
+
+## Cryptography and randomness
+
+The host provides cryptographic functions and a pseudo-random number generator as host functions, and charges their work to the transaction's metered resources. A contract reaches them through [`env.crypto()`](https://docs.rs/soroban-sdk/30.0.0/soroban_sdk/crypto/struct.Crypto.html) and [`env.prng()`](https://docs.rs/soroban-sdk/30.0.0/soroban_sdk/prng/struct.Prng.html). The tables below list the functions of soroban-sdk 30.0.0, each with the protocol version that added its host function.
+
+### Hashes and signatures
+
+| Function on `env.crypto()` | What it does | Added in |
+| --- | --- | --- |
+| `sha256(&Bytes) -> Hash<32>` | Returns the SHA-256 hash of the data | Protocol 20 |
+| `keccak256(&Bytes) -> Hash<32>` | Returns the Keccak-256 hash of the data | Protocol 20 |
+| `ed25519_verify(&BytesN<32>, &Bytes, &BytesN<64>)` | Verifies an ed25519 signature of a message with a public key | Protocol 20 |
+| `secp256k1_recover(&Hash<32>, &BytesN<64>, u32) -> BytesN<65>` | Returns the secp256k1 public key that made a 64-byte signature over a 32-byte digest, for a recovery ID. The key is 65 bytes, SEC-1-encoded and uncompressed, with `0x04` as the first byte | Protocol 20 |
+| `secp256r1_verify(&BytesN<65>, &Hash<32>, &BytesN<64>)` | Verifies a 64-byte secp256r1 signature over a 32-byte digest with a SEC-1-encoded public key | Protocol 21 |
+| `ml_dsa_44_verify`, `ml_dsa_65_verify`, `ml_dsa_87_verify` | Verifies an ML-DSA signature (NIST FIPS 204), one function per parameter set. Each takes a public key, a message, a signature, and a context of at most 255 bytes, empty when the signer used none. See the [ML-DSA account example](/docs/build/smart-contracts/example-contracts/ml-dsa-account) | Protocol 30 |
+
+A verify function returns nothing when the signature is valid. When it is not, the host fails the invocation with `Error(Crypto, InvalidInput)`, for example with the message "failed ED25519 verification" or "failed secp256r1 verification". A caller that catches the failure, with a contract client's `try_` function or with `try_invoke_contract`, gets `Error(Context, InvalidAction)` instead. The host narrows every recoverable error that isn't a contract's own error to that code, and leaves the specific error in the diagnostic events.
+
+The host refuses a secp256k1 or secp256r1 signature whose `s` value is not in its low form, with "ECDSA signature 's' part is not normalized to low form". Some signers, such as WebAuthn authenticators, don't normalize `s`. To verify an ES256 WebAuthn signature, decode the DER signature into `r` and `s`, check that both are in the range 1 to `n - 1`, where `n` is the P-256 group order, and replace `s` with `n - s` when it is greater than `n / 2`. Pass `r` followed by `s`, each as exactly 32 unsigned big-endian bytes. This only converts the signature: a wallet must also check the assertion's challenge, origin, relying party ID, and authenticator flags, as the [WebAuthn specification](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion) describes.
+
+The digest that `secp256k1_recover` and `secp256r1_verify` take is a `Hash<32>`, which a contract gets only from `sha256` or `keccak256`, or as the signature payload of `__check_auth`. The SDK and the host guarantee that its bytes came from a hash function. A contract function can't take a `Hash<32>` as an argument, except for that payload: the build refuses it. A digest supplied from outside arrives as `BytesN<32>`, which proves nothing about where its bytes came from. The SDK also says not to store a `Hash`. To check a signature over a digest the contract did not compute, use the functions behind [`hazmat-crypto`](#hazmat-crypto).
+
+### Pairing curves
+
+`env.crypto().bls12_381()` and `env.crypto().bn254()` return the functions of two pairing-friendly elliptic curves, BLS12-381 and BN254.
+
+| Curve | Functions | Added in |
+| --- | --- | --- |
+| `bls12_381()` | `g1_add`, `g1_mul`, `g1_msm`, `g2_add`, `g2_mul`, `g2_msm`; `map_fp_to_g1`, `map_fp2_to_g2`, `hash_to_g1`, `hash_to_g2`; `g1_is_in_subgroup`, `g2_is_in_subgroup`; `pairing_check`; `fr_add`, `fr_sub`, `fr_mul`, `fr_pow`, `fr_inv` | Protocol 22 ([CAP-59](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/core/cap-0059.md)) |
+| `bls12_381()` | `g1_is_on_curve`, `g2_is_on_curve` | Protocol 26 ([CAP-80](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/core/cap-0080.md)) |
+| `bn254()` | `g1_add`, `g1_mul`, `pairing_check` | Protocol 25 ([CAP-74](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/core/cap-0074.md)) |
+| `bn254()` | `g1_msm`, `g1_is_on_curve`, `fr_add`, `fr_sub`, `fr_mul`, `fr_pow`, `fr_inv` | Protocol 26 ([CAP-80](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/core/cap-0080.md)) |
+
+On BLS12-381, `g1_add` and `g2_add` check that each input point is on the curve, and don't check that it is in the right subgroup. `g1_checked_add` and `g2_checked_add` also check that the sum is in the subgroup, and return `None` when it is not. The subgroup check is expensive, so the SDK suggests using the checked version only for the last addition of a series. On both curves, `pairing_check` returns `true` when the product of the pairings is the identity, and panics when its two vectors differ in length or are empty. The [BLS Signature](/docs/build/smart-contracts/example-contracts/bls-signature) example verifies an aggregate signature with `bls12_381()`.
+
+### Low-level functions behind `hazmat-crypto` {#hazmat-crypto}
+
+The SDK keeps cryptographic functions that are easy to misuse behind the Cargo feature `hazmat-crypto`. With the feature on, `env.crypto_hazmat()` returns them as a [`CryptoHazmat`](https://docs.rs/soroban-sdk/30.0.0/soroban_sdk/crypto/struct.CryptoHazmat.html). The feature `hazmat` turns on `hazmat-crypto` and `hazmat-address` together.
+
+```toml title="Cargo.toml"
+[dependencies]
+soroban-sdk = { version = "30.0.0", features = ["hazmat-crypto"] }
+```
+
+| Function on `env.crypto_hazmat()` | What it does | Added in |
+| --- | --- | --- |
+| `secp256k1_recover`, `secp256r1_verify` | The same as on `env.crypto()`, on a digest passed as `BytesN<32>`. The digest must come from a secure hash function applied to the message, or an attacker can forge signatures | Protocol 20 and Protocol 21 |
+| `poseidon_permutation`, `poseidon2_permutation` | Runs one Poseidon or Poseidon2 permutation over the scalar field of BLS12-381 or BN254, with the parameters the caller gives. A `U256` above the field's modulus is reduced without an error, so two different inputs can give the same output: check that each input is in the field | Protocol 25 ([CAP-75](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/core/cap-0075.md)) |
+
+For Poseidon hash functions that validate their input, the SDK's documentation points to the [`rs-soroban-poseidon`](https://github.com/stellar/rs-soroban-poseidon/tree/v30.0.0) repository.
+
+### Pseudo-random numbers
+
+`env.prng()` returns the invocation's pseudo-random number generator, with `gen`, `gen_len`, `gen_range`, `fill`, and `shuffle`, and `seed` to replace its seed with 32 bytes of the contract's own. A seed of any other length fails with `Error(Value, UnexpectedSize)`. Its host functions date from Protocol 20.
+
+The generator is ChaCha20, and every validator seeds it with the same value, derived from the hash of the ledger's transaction set and the transaction's position in it. Two limits follow, which the SDK states as warnings:
+
+- The seed is public as soon as the ledger is nominated. Never use the generator to make a secret.
+- Validators control the data the seed comes from, and a corrupt validator can bias it. Use the generator only where the risk of a validator's influence is acceptable.
+
+The SDK describes this seed as stronger than one a contract derives from a timestamp, a ledger number, or a counter, and weaker than a commit and reveal scheme with an off-chain source of trusted randomness.
+
+Each contract invocation has its own generator, seeded from a base generator that the network seeds. An invocation can use or reseed only its own generator, a re-entry of the same contract counts as a new invocation, and the generator is dropped when the invocation ends. In tests, the test host seeds the base generator with zero, so each invocation's values depend only on its place in the order of invocations, and a test whose order doesn't change sees the same values on every run.
 
 ## Values and types
 
