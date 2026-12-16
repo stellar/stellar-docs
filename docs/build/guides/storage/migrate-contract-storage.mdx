@@ -1,6 +1,6 @@
 ---
 title: Migrate contract storage data when upgrading data structures
-description: Use the version marker pattern to safely read and migrate stored data when a contract upgrade changes a data structure
+description: Use a versioned enum or a version marker to safely read and migrate stored data when a contract upgrade changes a data structure
 ---
 
 When a contract is upgraded and a stored data structure gains new fields, the data already written to the ledger still uses the old layout. What happens when you read those old entries with the new type depends on the new fields. With `soroban-sdk` 28 or later, a missing field reads as `None` when its type is `Option`, and the read fails when a missing field has any other type. This guide introduces two patterns that record which version an entry was written with, covers lazy versus eager migration strategies and how to test them, and explains when the "intuitive" approaches fail.
@@ -178,7 +178,7 @@ fn write_data(env: &Env, id: u32, data: &DataV2) {
 }
 ```
 
-### Lazy vs eager migration
+### Lazy vs eager migration {#lazy-vs-eager-migration}
 
 Once version-aware read/write logic is in place, there are two strategies for converting old entries.
 
@@ -211,6 +211,8 @@ pub fn migrate_all(env: &Env, ids: Vec<u32>) {
     }
 }
 ```
+
+[Strategy 8: Enumeration — build the index yourself](/docs/build/guides/storage/storage-strategies#strategy-8-enumeration--build-the-index-yourself) shows how a contract keeps a list of its records, such as the `ids` that `migrate_all` takes.
 
 Eager migration is rarely practical for large datasets on Soroban. Each rewrite consumes fees and burns instructions, and a single transaction cannot migrate an unbounded number of records - the contract will hit instruction or ledger-entry limits. If the batch must span multiple transactions, the contract is in a mixed-version state throughout the window, which means version-aware read logic is still required anyway.
 
@@ -334,6 +336,10 @@ let data: DataV2 = env.storage().persistent().get(&key).unwrap();
 
 With `soroban-sdk` 28 or later, this works, because `c` is an `Option`. It fails as soon as the new type has a field of any other type that the old entry does not have, for example `d: bool`: the conversion returns a `ConversionError`, and `get` traps.
 
+A `#[contracttype]` struct is stored as a map keyed by its field names, and a field missing from the stored map reads as `None` for an `Option` field. A missing field of another type does not fail the read when that type accepts a void value, as `()` does. Before `soroban-sdk` 28, a missing field and a stored field that the struct lacks were both errors.
+
+In a contract built to Wasm, reading a struct that gained a `bool` field fails a plain call with `Error(WasmVm, InvalidAction)`, while a call made with a client's `try_` function returns `Error(Context, InvalidAction)` instead, and in both cases the event log reads "VM call trapped: UnreachableCodeReached", which names neither the key nor the field (test host, soroban-sdk 30.0.0).
+
 ### Approach 2: Use `try_from_val` as a fallback
 
 Another approach is to use `try_from_val` expecting to catch a deserialization error and recover:
@@ -351,6 +357,6 @@ if let Ok(v2) = DataV2::try_from_val(&env, &raw) {
 
 With `soroban-sdk` 28 or later, `try_from_val` returns `Err(ConversionError)` when a field that is not an `Option` is missing, so the fallback does run for such a type. For the types in this guide it never runs: a `DataV1` entry converts to `DataV2` with `c` set to `None`.
 
-The fallback also only detects missing fields. In the other direction, a `DataV2` entry converts to `DataV1` without an error, and the value of `c` is lost. A field that keeps its name and type but changes its meaning converts without an error too.
+The fallback also only detects missing fields. In the other direction, a `DataV2` entry converts to `DataV1` without an error, and the value of `c` is lost. A field that keeps its name and type but changes its meaning converts without an error too. The SDK's [notes on migrating to soroban-sdk 28](https://docs.rs/soroban-sdk/30.0.0/soroban_sdk/_migrating/index.html) ask developers to "review any code that relied on unpacking failing to detect a mismatch", which is what this fallback does.
 
-The root issue is that a contract cannot reliably determine which type an existing storage entry was written as just by reading it. That information must be stored explicitly.
+The root issue is that a contract can't reliably determine which type an existing storage entry was written as just by reading it. A `DataV1` entry read as `DataV2` gives `c: None`, the same value as a `DataV2` entry written with `c: None`. That information must be stored explicitly.

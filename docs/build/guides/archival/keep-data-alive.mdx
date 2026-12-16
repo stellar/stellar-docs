@@ -1,0 +1,509 @@
+---
+title: "Keep your contract's data alive"
+sidebarTitle: "Keep data alive"
+description: "Run a scheduled job that extends a contract's instance, its code and its users' entries with stellar contract extend, so they stay live."
+---
+
+Every contract entry on Stellar has a [lifetime](/docs/learn/fundamentals/contract-development/storage/state-archival) counted in ledgers, the network's blocks. When it ends, a persistent or instance entry is archived and a temporary entry is deleted. Reading or writing an entry does not extend its lifetime; only an extension does.
+
+This guide builds a job that keeps a vault's data alive: a shell script that extends its instance, its code and each user's deposit record with `stellar contract extend`.
+
+<Info>
+
+**Written for Protocol 30.** The test host examples ran on soroban-sdk 30.0.0. The testnet runs used Protocol 30, stellar-cli 30.0.1 and Stellar RPC 30.0.1, a vault built with soroban-sdk 29.0.1, and an earlier version of the script. The script as printed ran only with `--dry-run` and against an offline stand-in for the CLI.
+
+Lifetimes, limits and fee rates are network settings, which validators change by voting on a ledger upgrade; [Resource Limits & Fees](/docs/networks/resource-limits-fees) lists mainnet's limits and lifetimes. To read the current values, including the fee rates, run this with a mainnet RPC URL from one of the [RPC providers](/docs/data/apis/rpc/providers):
+
+```bash
+stellar network settings --internal \
+  --output json-formatted \
+  --rpc-url <mainnet-rpc-url> \
+  --network-passphrase "Public Global Stellar Network ; September 2015"
+```
+
+</Info>
+
+## What has to stay alive {#what-to-extend}
+
+Three kinds of entry keep the vault working. Its instance is one entry, with one lifetime, holding the admin, the fee and every other instance value. Its code is an entry of its own, keyed by the hash of its WebAssembly (Wasm), and every contract deployed from that Wasm uses the one entry. Each user's `Deposit` record is a persistent entry of its own.
+
+An archived entry is [restored by the next contract call](/docs/learn/fundamentals/contract-development/storage/state-archival#contract-data-automatic-restoration) whose transaction includes it in its restore list, and that transaction's fee payer pays rent for at least the [minimum lifetime](/docs/learn/fundamentals/contract-development/storage/state-archival#minimum-ttl) of a restored entry. An extension does not restore it.
+
+The [three ways to extend](#ways-to-extend) reach these entries differently:
+
+| Entry | How each way of extending reaches it |
+| --- | --- |
+| The instance: the admin, the fee, every instance value, in one entry | **On access:** `env.storage().instance().extend_ttl(threshold, extend_to)` in any function, which also extends the code<br />**A function anyone can call:** another contract calls `env.deployer().extend_ttl(contract, threshold, extend_to)`, with no authorization (soroban-env-host 30.0.1, read in source)<br />**Scheduled job:** `stellar contract extend --id <contract>` with no key |
+| The code: one entry per Wasm, shared by every contract deployed from it | **On access:** extended with the instance by the same `extend_ttl` call<br />**A function anyone can call:** `env.deployer().extend_ttl` extends it with the instance<br />**Scheduled job:** a command of its own, `stellar contract extend --wasm-hash <hash>`; extending the instance leaves it alone |
+| Each user's `Deposit` record, in persistent storage | **On access:** `extend_ttl` on the record's key, only when that user calls<br />**A function anyone can call:** `extend_deposit(user)`, with no `require_auth`; the caller pays<br />**Scheduled job:** `--key-xdr` for each key in the team's key file, several keys to a command |
+| Temporary entries | **Not extended.** Their lifetime follows a deadline, and they are left to lapse |
+
+## Three ways to extend {#ways-to-extend}
+
+Any account can extend any entry's lifetime, with no authorization from the contract. Each extension pays [rent](/docs/learn/fundamentals/fees-resource-limits-metering#rent) for the ledgers it adds, and a fixed fee of 1,271 stroops (0.0001271 XLM) per entry, at mainnet ledger 65,799,107.
+
+**On access.** The contract calls `extend_ttl(threshold, extend_to)` in the functions that touch an entry, which extends it when its remaining lifetime is at or below the threshold. The [default lifetime policies](/docs/build/guides/storage/storage-strategies#default-policies) give the numbers, and the caller's transaction pays.
+
+**A function anyone can call.** `extend_deposit(user)` extends one record and has no `require_auth`, so any account can call it and pays the extension.
+
+```rust
+/// The job extends a record once this much of the longest lifetime has passed.
+pub const GAP: u32 = 30 * 17_280; // 30 days of about five-second ledgers
+// ...
+    /// Anyone can call this; whoever calls it pays the extension.
+    pub fn extend_deposit(e: Env, user: Address) -> Result<(), Error> {
+        let key = DataKey::Deposit(user);
+        if !e.storage().persistent().has(&key) {
+            return Err(Error::NoDeposit);
+        }
+        let max = e.storage().max_ttl();
+        e.storage()
+            .persistent()
+            .extend_ttl(&key, max.saturating_sub(GAP), max);
+        Ok(())
+    }
+```
+
+Called with no authorization at all, it extends the record to the longest lifetime, and a second call at once extends nothing (test host, soroban-sdk 30.0.0, mainnet's [lifetime settings](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl)):
+
+```text wrap
+extend_deposit with no authorization: Ok(Ok(())); authorizations required: 0; record lifetime 3110399
+...
+a second call at once: Ok(Ok(())); record lifetime 3110399; persistent_entry_rent_bumps 0
+```
+
+**A scheduled job.** `stellar contract extend` builds one transaction that holds one extension operation, signed and paid for by the account named in `--source-account`.
+
+## Keeping the list of keys {#key-file}
+
+A contract has no way to list its own keys, and no Stellar RPC method lists them, so the job reads them from a file the team keeps.
+
+Emit an event that carries the key's parts when an entry is created, and add each new key to the file from those events. The vault's `deposit` publishes a `Deposit` event whose topics are the event's name and the user:
+
+```rust
+#[contractevent]
+pub struct Deposit {
+    #[topic]
+    pub user: Address,
+    pub amount: i128,
+}
+// ...
+        Deposit { user, amount }.publish(&e);
+```
+
+Read the events with [`getEvents`](/docs/data/apis/rpc/api-reference/methods/getEvents) every day, well inside your RPC server's retention window (`getHealth` reports it; the public servers keep 120,960 ledgers, about 7 days), or take them from an [indexer](/docs/data/indexers). To check the file, `stellar snapshot create --address <contract>` copies a contract's data entries and its Wasm from a history archive, at a checkpoint ledger (one every 64 ledgers), including entries whose lifetime has ended but which have not been evicted yet; on mainnet it downloads the whole live state, several gigabytes compressed. It does not record an entry's lifetime (it writes every entry as live until ledger 4,294,967,295) and leaves out entries that were archived and evicted (stellar-cli 30.0.1, read in source). The [fork testing guide](/docs/build/guides/testing/fork-testing) shows it.
+
+Each line of the file is a key as a base64-encoded `ScVal`, the form `--key-xdr` takes. `stellar xdr encode --type ScVal` builds it from JSON; this is the `DataKey::Deposit` key of a sample address:
+
+```bash
+stellar xdr encode --type ScVal '{"vec":[{"symbol":"Deposit"},{"address":"GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"}]}'
+```
+
+```text wrap
+AAAAEAAAAAEAAAACAAAADwAAAAdEZXBvc2l0AAAAABIAAAAAAAAAAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB
+```
+
+The line matches the SDK's own encoding of the key (soroban-sdk 30.0.0). A command names one contract (`--id`) and one durability (`--durability`, persistent by default), so one file holds one contract's keys of one durability.
+
+## Before you start {#before-you-start}
+
+- stellar-cli 30.0.1 ([install the Stellar CLI](/docs/tools/cli/install-cli)).
+- A funded account for the job, from `stellar keys generate <name>`.
+- The vault's contract ID and its key file. For a production job set `EXPECTED_KEYS` from an independent inventory of unique active keys. The script rejects duplicate lines. A count can detect truncation but can't prove membership. Use `EXPECTED_KEYS=0` only for a verified empty list.
+- A mainnet RPC URL and the network passphrase, since stellar-cli 30.0.1 has no default mainnet RPC address.
+
+## Steps {#steps}
+
+The script below runs these steps, with two differences: it does not restore an archived entry (it reports it and exits with status 1), and after it extends, it reads each entry back where step 5 checks the simulated footprint. Each command takes `--rpc-url` and `--network-passphrase`, left out here. The [CLI manual](/docs/tools/cli/stellar-cli#stellar-contract-extend) lists every option of `stellar contract extend`. The [SDK extension guide](/docs/build/guides/archival/extend-persistent-entry) builds the same operation from code.
+
+<Steps>
+
+  <Step title="Read the network's maximum lifetime">
+
+    Read [`max_entry_ttl`](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl) on every run. The target is `max_entry_ttl` minus one, 3,110,399 ledgers on mainnet, since the network refuses any target above it. The threshold is the target minus 30 days of ledgers (518,400), which gives 2,591,999 ledgers on mainnet.
+
+    ```bash
+    stellar network settings --output json
+    ```
+
+  </Step>
+  <Step title="Extend the instance">
+
+    Read the instance's `liveUntilLedgerSeq` and `latestLedger` together. The latter has already closed. If the two are equal, even the next ledger is too late to extend that lifetime. [Restore](/docs/build/guides/archival/restore-data) archived persistent entries before extending them. Only when `liveUntilLedgerSeq` is later, subtract `latestLedger` and extend if the difference is at or below the threshold. With no key, `stellar contract extend --id` extends the instance entry alone.
+
+    ```bash
+    stellar ledger entry fetch contract-data --contract "$CONTRACT_ID" \
+      --instance --output json
+    stellar contract extend --id "$CONTRACT_ID" \
+      --ledgers-to-extend "$TARGET" --source-account keeper
+    ```
+
+  </Step>
+  <Step title="Extend the code">
+
+    Read the Wasm hash with `stellar contract info hash --id` on every run, so the job follows an upgrade to new code. Extend the code entry in a command of its own: `--wasm-hash` can't be combined with `--id` or a key.
+
+    ```bash
+    stellar contract info hash --id "$CONTRACT_ID"
+    stellar ledger entry fetch contract-code --wasm-hash "$HASH" \
+      --output json
+    stellar contract extend --wasm-hash "$HASH" \
+      --ledgers-to-extend "$TARGET" --source-account keeper
+    ```
+
+  </Step>
+  <Step title="Pick the keys that need it">
+
+    Read each key's entry the same way. Keep live entries with a positive remaining lifetime at or below the threshold.
+
+    ```bash
+    stellar ledger entry fetch contract-data --contract "$CONTRACT_ID" \
+      --key-xdr "$KEY" --output json
+    ```
+
+  </Step>
+  <Step title="Extend the keys in batches">
+
+    Several `--key-xdr` flags request one target for a batch of keys. Check the simulated footprint, the list of entries the transaction declares. Simulation can omit a key, and an entry can expire before the transaction applies. A batch must fit the [per-transaction limits](/docs/build/guides/fees/resource-limits#limits-table), and the first one a batch of records meets is the footprint's, 400 entries on mainnet, so the script puts at most 400 keys in a transaction. An extension counts no entry's size against the bytes read.
+
+    ```bash
+    stellar contract extend --id "$CONTRACT_ID" \
+      --key-xdr "$KEY1" --key-xdr "$KEY2" \
+      --ledgers-to-extend "$TARGET" --source-account keeper
+    ```
+
+  </Step>
+  <Step title="Choose a schedule for your network">
+
+    On mainnet the example runs weekly. Keep the interval well inside the minimum persistent lifetime and allow for missed runs. On Testnet that minimum was 120,960 ledgers on 19 November 2026, roughly a week at five seconds per ledger. Run more often there, for example daily. Serialize jobs that use the same source account.
+
+  </Step>
+
+</Steps>
+
+```bash
+#!/bin/sh
+# The scheduled job of the guide "Keep your contract's data alive": extends a contract's instance,
+# its code and the persistent entries listed in a key file, each only when its remaining lifetime is
+# at or below the threshold. It reads every entry's lifetime before it extends it, since
+# `stellar contract extend` has no threshold option. After a successful extension it checks
+# each requested key again. A batch result cannot confirm every individual lifetime.
+#
+#   sh extend.sh            reads the lifetimes, then extends what needs it
+#   sh extend.sh --dry-run  lists candidate commands without running them or checking results
+#
+# Settings, from the environment:
+#   CONTRACT_ID         the contract whose entries are extended (required)
+#   KEY_FILE            one key per line, as base64 XDR of an ScVal (`stellar xdr encode --type ScVal`);
+#                       every key is a persistent entry of CONTRACT_ID; empty lines and lines starting
+#                       with # are skipped; any other line must be one base64 string, and the job stops
+#                       before it runs a command when one is not; a base64 string that is not a key
+#                       fails when its entry is read (required)
+#   EXPECTED_KEYS       optional count from an independent inventory. Without it, an empty
+#                       key list is an error. Set it to 0 for an intentionally empty vault.
+#   SOURCE_ACCOUNT      the identity that signs and pays for every extension (required)
+#   RPC_URL             the RPC server (required; the CLI has no default mainnet RPC)
+#   NETWORK_PASSPHRASE  the network passphrase (required)
+#   GAP_LEDGERS         how much of the longest lifetime may pass before an entry is extended
+#                       (default 518400, 30 days of about five-second ledgers)
+#   BATCH_SIZE          keys per extension transaction (default 400, the most keys a transaction's
+#                       footprint holds on mainnet: tx_max_footprint_entries)
+#   STELLAR             the Stellar CLI binary (default: stellar)
+#   MAX_ENTRY_TTL       dry run only: the network's max_entry_ttl to assume, since a dry run reads
+#                       nothing (default 3110400, mainnet's max_entry_ttl)
+#
+# Log commands and their output. Keep credentials out of RPC_URL. The exit code is 2 when a
+# setting is missing or invalid, the file is unreadable, a key is malformed or the inventory
+# count fails or a key appears twice. It is 1 for a command failure, invalid Wasm hash,
+# unavailable or expired lifetime or unverified extension. It is 0 on success.
+# Check history before retiring a missing key.
+set -u
+set -f # no filename expansion: a key is data, never a pattern
+
+DRY=0
+case "${1:-}" in
+  "") ;;
+  --dry-run) DRY=1 ;;
+  *) echo "error: unknown argument: $1" >&2; exit 2 ;;
+esac
+: "${STELLAR:=stellar}"
+: "${GAP_LEDGERS:=518400}"
+: "${BATCH_SIZE:=400}"
+need() { [ -n "$2" ] || { echo "error: $1 is not set" >&2; exit 2; }; }
+need CONTRACT_ID "${CONTRACT_ID:-}"
+need KEY_FILE "${KEY_FILE:-}"
+need SOURCE_ACCOUNT "${SOURCE_ACCOUNT:-}"
+need RPC_URL "${RPC_URL:-}"
+need NETWORK_PASSPHRASE "${NETWORK_PASSPHRASE:-}"
+[ -f "$KEY_FILE" ] && [ -r "$KEY_FILE" ] || { echo "error: cannot read KEY_FILE $KEY_FILE" >&2; exit 2; }
+
+case "$BATCH_SIZE" in
+  ''|*[!0-9]*) echo "error: BATCH_SIZE must be a positive integer" >&2; exit 2 ;;
+esac
+[ "$BATCH_SIZE" -gt 0 ] || { echo "error: BATCH_SIZE must be positive" >&2; exit 2; }
+
+case "$GAP_LEDGERS" in
+  ''|0*|*[!0-9]*) echo "error: GAP_LEDGERS must be a positive decimal without leading zeros" >&2; exit 2 ;;
+esac
+
+# A key is one base64 string. Checking every line first keeps a line from holding anything a shell
+# would act on, and the job passes no text to eval or a shell: a key reaches the CLI as one argument.
+N=0
+KEYS=""
+TOTAL=0
+while IFS= read -r KEY || [ -n "$KEY" ]; do
+  N=$((N + 1))
+  case "$KEY" in '' | '#'*) continue ;; esac
+  case "$KEY" in
+    *[!A-Za-z0-9+/=]*) echo "error: KEY_FILE line $N is not one base64 XDR key" >&2; exit 2 ;;
+  esac
+  KEYS="$KEYS $KEY"
+  TOTAL=$((TOTAL + 1))
+done < "$KEY_FILE" || exit 2
+
+# Count distinct encoded keys. Repeating one can mask another missing entry.
+printf '%s\n' $KEYS | LC_ALL=C awk 'NF && seen[$0]++ { exit 1 }' || {
+  echo "error: duplicate key or inventory check failed" >&2
+  exit 2
+}
+if [ -n "${EXPECTED_KEYS:-}" ]; then
+  [ "$TOTAL" = "$EXPECTED_KEYS" ] || { echo "error: unexpected key count ($TOTAL)" >&2; exit 2; }
+elif [ "$TOTAL" = 0 ]; then
+  echo "error: empty key list. Verify the inventory before setting EXPECTED_KEYS=0" >&2
+  exit 2
+fi
+
+FAILED=0
+
+# Prints a command; runs it unless this is a dry run. Its output is in $OUT. The word @net stands
+# for the network options.
+run() {
+  LABEL="$1 $2"
+  LINE="$STELLAR"
+  I=$#
+  while [ "$I" -gt 0 ]; do
+    A="$1"
+    shift
+    I=$((I - 1))
+    if [ "$A" = "@net" ]; then
+      set -- "$@" --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE"
+      LINE="$LINE --rpc-url $RPC_URL --network-passphrase \"$NETWORK_PASSPHRASE\""
+    else
+      set -- "$@" "$A"
+      LINE="$LINE $A"
+    fi
+  done
+  echo "$LINE"
+  OUT=""
+  [ "$DRY" = 1 ] && return 0
+  if ! OUT=$("$STELLAR" "$@"); then
+    echo "$OUT"
+    echo "FAILED: $STELLAR $LABEL"
+    FAILED=1
+    return 1
+  fi
+  # A code entry's JSON holds the whole Wasm; the log keeps the first 400 characters of a line.
+  printf '%s\n' "$OUT" | cut -c1-400
+}
+
+# The first number after "name": in a line of JSON.
+field() {
+  printf '%s' "$1" | grep -o "\"$2\": *[0-9]*" | head -1 | grep -o '[0-9]*$'
+}
+
+# latestLedger is already closed. Only a later live-until ledger leaves time to submit.
+read_lifetime() {
+  live=$(field "$OUT" liveUntilLedgerSeq)
+  latest=$(field "$OUT" latestLedger)
+  if [ -z "$live" ] || [ -z "$latest" ]; then
+    echo "  $1: lifetime unavailable. Check the key, durability, network and history."
+    FAILED=1
+    return 1
+  fi
+  if [ "$live" -le "$latest" ]; then
+    echo "  $1: last live ledger already passed or closed. Check for restoration."
+    FAILED=1
+    return 1
+  fi
+  remaining=$((live - latest))
+}
+
+needs_extension() {
+  MINIMUM=0
+  [ "$DRY" = 1 ] && { echo "  $1: dry run, lifetime not read; listed for extension"; return 0; }
+  read_lifetime "$1" || return 1
+  # Application cannot precede this read. Keep a lower bound for the readback.
+  MINIMUM=$((latest + TARGET))
+  if [ "$remaining" -le "$THRESHOLD" ]; then
+    echo "  $1: $remaining ledgers left, at or below $THRESHOLD; extending"
+    return 0
+  fi
+  echo "  $1: $remaining ledgers left; not extended"
+  return 1
+}
+
+verify_extension() { # label, minimum live-until, fetch arguments
+  [ "$DRY" = 1 ] && return 0
+  label=$1
+  minimum=$2
+  shift 2
+  run ledger entry fetch "$@" @net --output json || return 1
+  read_lifetime "$label" || return 1
+  if [ "$live" -lt "$minimum" ]; then
+    echo "  $label: extension not verified. Live until $live, expected at least $minimum."
+    FAILED=1
+    return 1
+  fi
+  echo "  $label: verified live until $live"
+}
+
+# 1. The target: the longest lifetime the network accepts, max_entry_ttl - 1.
+run network settings @net --output json || exit 1
+if [ "$DRY" = 1 ]; then MAX="${MAX_ENTRY_TTL:-3110400}"; else MAX=$(field "$OUT" max_entry_ttl); fi
+[ -n "$MAX" ] || { echo "error: no max_entry_ttl in the network settings" >&2; exit 1; }
+case "$MAX" in
+  ''|0*|*[!0-9]*) echo "error: invalid max_entry_ttl" >&2; exit 2 ;;
+esac
+TARGET=$((MAX - 1))
+[ "$GAP_LEDGERS" -lt "$TARGET" ] || { echo "error: GAP_LEDGERS must be below the target" >&2; exit 2; }
+THRESHOLD=$((TARGET - GAP_LEDGERS))
+echo "max_entry_ttl $MAX; target $TARGET ledgers; threshold $THRESHOLD ledgers"
+
+# 2. The instance.
+run ledger entry fetch contract-data --contract "$CONTRACT_ID" --instance @net --output json &&
+  needs_extension instance &&
+  run contract extend --id "$CONTRACT_ID" --ledgers-to-extend "$TARGET" \
+    --source-account "$SOURCE_ACCOUNT" @net &&
+  verify_extension instance "$MINIMUM" contract-data --contract "$CONTRACT_ID" --instance
+
+# 3. The code, by the hash of the Wasm the contract runs now, read on every run.
+# A failed read stops the job: its error text must not become the next command's --wasm-hash.
+run contract info hash --id "$CONTRACT_ID" @net || exit 1
+if [ "$DRY" = 1 ]; then
+  HASH="<wasm-hash>"
+else
+  HASH=$(printf '%s\n' "$OUT" | grep -E '^[[:xdigit:]]{64}$')
+  [ "${#HASH}" = 64 ] || { echo "error: expected one Wasm hash" >&2; exit 1; }
+fi
+run ledger entry fetch contract-code --wasm-hash "$HASH" @net --output json &&
+  needs_extension code &&
+  run contract extend --wasm-hash "$HASH" --ledgers-to-extend "$TARGET" \
+    --source-account "$SOURCE_ACCOUNT" @net &&
+  verify_extension code "$MINIMUM" contract-code --wasm-hash "$HASH"
+
+# 4. Each key of the file, read one by one.
+DUE=""
+COUNT=0
+for KEY in $KEYS; do
+  COUNT=$((COUNT + 1))
+  run ledger entry fetch contract-data --contract "$CONTRACT_ID" --key-xdr "$KEY" @net --output json &&
+    needs_extension "key $COUNT" &&
+    DUE="$DUE $KEY:$MINIMUM"
+done
+
+# 5. The keys due, BATCH_SIZE to a transaction, all to the same target.
+set -- $DUE
+echo "$# of $COUNT keys due"
+while [ $# -gt 0 ]; do
+  ARGS=""
+  BATCH=""
+  n=0
+  while [ $# -gt 0 ] && [ "$n" -lt "$BATCH_SIZE" ]; do
+    # The separator is outside the base64 alphabet.
+    ARGS="$ARGS --key-xdr ${1%:*}"
+    BATCH="$BATCH $1"
+    shift
+    n=$((n + 1))
+  done
+  if run contract extend --id "$CONTRACT_ID" $ARGS --ledgers-to-extend "$TARGET" \
+      --source-account "$SOURCE_ACCOUNT" @net; then
+    for pair in $BATCH; do
+      verify_extension "${pair%:*}" "${pair##*:}" contract-data \
+        --contract "$CONTRACT_ID" --key-xdr "${pair%:*}"
+    done
+  fi
+done
+
+[ "$FAILED" = 0 ] || echo "the run had failures. Check each entry and reconcile before retrying."
+exit "$FAILED"
+```
+
+### One record over a year {#record-lifetime}
+
+On mainnet a new record lives about 120 days, below the job's 150-day threshold, so the job extends it at its first run and every 35 days after that. The table follows one record with one run missed, in a unit test on the SDK's test host with mainnet's lifetime settings (soroban-sdk 30.0.0); `extend_ttl` stands in for the job, since the test host has no extension operation. A day is 17,280 ledgers, and a lifetime is rounded to the nearest day.
+
+| Day | Event and remaining lifetime |
+| --- | --- |
+| 0 | The user deposits, its last call. The record lives 2,073,599 ledgers, 120 days |
+| 7 | First run: 113 days left, below the 150-day threshold. Extended to 3,110,399 ledgers, 180 days |
+| 14 to 35 | Runs leave it: more than 150 days left |
+| 42 | Run missed. 145 days left |
+| 49 | Run: 138 days left. Extended to 180 days |
+| 84, then every 35 days to 399 | Run: 145 days left. Extended to 180 days |
+| 400 | 179 days left. The record was never archived: reading it restores nothing |
+
+After its first extension, the record never had less than 138 days left at a run. A stopped job therefore leaves months before a record lapses.
+
+### What the job costs {#job-cost}
+
+The costs below were computed with soroban-env-host 30.0.1's fee functions and mainnet's settings at ledger 65,799,107, read on 2026-12-03 under Protocol 30, for an entry created at the minimum lifetime with no run missed, and for sizes measured on the example vault (its instance holds an admin and a fee). The rent rate, which the network computes from the size of all contract state, is 1,000 stroops per KB, its lowest, while that state is under 2 GB (1.57 GB at that ledger). The rent size of the example vault's code entry, 120,744 bytes for 3,932 bytes of Wasm, was measured on the test host, whose cost parameters give the same size as mainnet's Protocol 30 parameters at ledger 65,799,107. The figures count rent and fixed fees, and leave out inclusion fees and other resource fees.
+
+| Entry | Cost of the first year |
+| --- | --- |
+| A `Deposit` record of an account, 148 bytes | **Threshold policy:** 11 extensions, 0.0871154 XLM; lives 172 days past the year<br />**Every weekly run:** 52 extensions, 0.0937654 XLM; lives 179 days past the year |
+| The instance, 212 bytes | **Threshold policy:** 11 extensions, 0.1241819 XLM<br />**Every weekly run:** 52 extensions, 0.1314582 XLM |
+| The code, 120,744 bytes of rent size | **Threshold policy:** 11 extensions, 23.3116981 XLM<br />**Every weekly run:** 52 extensions, 23.7082092 XLM |
+
+Under the threshold policy the code entry costs as much as about 270 records, so it is most of the cost of a smaller vault; every contract deployed from the same Wasm shares it. Against extending on every run, the threshold saves 41 fixed fees a year per entry, 52,111 stroops, and leaves 7 fewer days of lifetime at the year's end.
+
+## Check that it works {#check}
+
+Before you schedule the script, run it with `--dry-run`: it prints every command and runs none. With a sample contract ID, the example's three sample keys and `BATCH_SIZE=2`, it prints:
+
+```text wrap
+$ sh extend.sh --dry-run
+stellar network settings --rpc-url https://rpc.example.org --network-passphrase "Public Global Stellar Network ; September 2015" --output json
+max_entry_ttl 3110400; target 3110399 ledgers; threshold 2591999 ledgers
+stellar ledger entry fetch contract-data --contract CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR --instance --rpc-url https://rpc.example.org --network-passphrase "Public Global Stellar Network ; September 2015" --output json
+  instance: dry run, lifetime not read; listed for extension
+stellar contract extend --id CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR --ledgers-to-extend 3110399 --source-account keeper --rpc-url https://rpc.example.org --network-passphrase "Public Global Stellar Network ; September 2015"
+stellar contract info hash --id CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR --rpc-url https://rpc.example.org --network-passphrase "Public Global Stellar Network ; September 2015"
+...
+3 of 3 keys due
+stellar contract extend --id CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR --key-xdr AAAAEAAAAAEAAAACAAAADwAAAAdEZXBvc2l0AAAAABIAAAAAAAAAAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB --key-xdr AAAAEAAAAAEAAAACAAAADwAAAAdEZXBvc2l0AAAAABIAAAAAAAAAAAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC --ledgers-to-extend 3110399 --source-account keeper --rpc-url https://rpc.example.org --network-passphrase "Public Global Stellar Network ; September 2015"
+stellar contract extend --id CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR --key-xdr AAAAEAAAAAEAAAACAAAADwAAAAdEZXBvc2l0AAAAABIAAAAAAAAAAAMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD --ledgers-to-extend 3110399 --source-account keeper --rpc-url https://rpc.example.org --network-passphrase "Public Global Stellar Network ; September 2015"
+```
+
+After each successful extension the job fetches every requested entry again. It checks for a live-until ledger at least as high as the ledger read before extension plus the target. This is a lower bound because submission takes time. A missing, expired or short result makes the run fail.
+
+`stellar contract extend` prints "New ttl ledger: N" for one entry only. It uses the first changed TTL in the transaction metadata or, if nothing changed, the first entry RPC returns, if any. That may differ from the first key you requested. Check the instance and the code separately, since each operation extends only the entries it lists.
+
+## What can go wrong {#troubleshooting}
+
+The CLI's texts below were read in the source of stellar-cli 30.0.1, the simulation's in Stellar RPC 30.0.1, and the network's behavior in stellar-core 30.0.0.
+
+| You see | Cause and fix |
+| --- | --- |
+| `Ledgers to extend ({requested}) exceeds network maximum ({max})` | The target is above the network's `max_entry_ttl`. Pass `max_entry_ttl` minus one |
+| `transaction submission failed: TxFailed`, with `ExtendFootprintTtl(Malformed)`, for a target equal to `max_entry_ttl` | The CLI's check and simulation let this target through, and the network refuses any target above `max_entry_ttl` minus one. Pass `max_entry_ttl` minus one |
+| `the simulation read more than 400 ledger entries` | The batch holds more keys than a transaction's footprint. Lower `BATCH_SIZE` |
+| `lifetime unavailable` or `last live ledger already passed or closed` | Check the network, key, durability and history. Restore archived persistent data with `stellar contract restore`. Remove a key from the job only after confirming its deletion. |
+| `liveUntilLedgerSeq` of 0 | The entry is no longer live. Restore archived persistent data, instance or code. Expired temporary data is gone. |
+| An expired-entry simulation error, an omitted key or `extension not verified` | Simulation can reject an expired entry or omit a key (from source). At application the network skips archived and missing entries. Fetch each lifetime again before deciding whether to restore or retry. |
+| `Ledger entry not found` | A wrong key, wrong durability or deleted entry can produce this message even after a transaction succeeded and paid a fee. Check the transaction result before retrying. |
+| `No changes detected, transaction was a no-op.` | No TTL changed. Entries can already meet the target, be missing or be archived. An included transaction still pays a fee. |
+| An error parsing `--wasm-hash` given a file path | The option takes the hex hash of the Wasm, although its help text reads "Path to Wasm file of contract code to extend" |
+
+## Runbook {#runbook}
+
+The list follows from the steps above.
+
+1. Use an account for the job alone, and alert when its balance falls below a few months of the job's cost: when it runs out, extensions stop.
+2. Add each new key to the key file from the contract's events every day, well inside the RPC's retention window, or from an indexer.
+3. Read the target and the Wasm hash on every run, and extend an entry only at or below the target minus 30 days.
+4. Schedule weekly on mainnet and more often on Testnet. Use a public URL or a local proxy so credentials stay out of the job log.
+5. Alert on a non-zero exit. Check the network and key against history before restoring an archived entry or retiring a deleted one.
+6. Check the readback for every extension, including the code and instance. Investigate any missing result or short lifetime.
+7. Each month, compare the key file with a snapshot from `stellar snapshot create --address`.
+
+The [lifetime testing guide](/docs/build/guides/archival/test-ttl-extension#expired-entry) moves a test's ledger past an entry's lifetime.

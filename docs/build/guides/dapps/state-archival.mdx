@@ -22,13 +22,17 @@ Managing state archival is crucial for Stellar dapps for several reasons:
 
 This method involves invoking the [`extend_ttl()` method](https://docs.rs/soroban-sdk/latest/soroban_sdk/storage/struct.Instance.html#method.extend_ttl) from your smart contract to extend the TTL of the contract instance and its associated data. This method is useful when you want to keep the data accessible for a longer period. To use this method, your contract must not be archived at the time of calling.
 
-`extend_ttl()` has two important parameters (T,N):
+An entry's TTL, as the SDK defines it, is the number of ledgers between the current ledger and the last ledger in which the entry can still be accessed. `extend_ttl()` has two important parameters (T,N):
 
 - T is threshold, a number of ledgers counted from the current ledger.
 - N is the new TTL, also a number of ledgers counted from the current ledger. Neither one is a ledger height.
 - Current TTL must be less than or equal to T for the extension to happen. Otherwise, the call is a no-op.
 - If T is greater than N, the call fails.
-- When the extension happens, the TTL becomes N. If N is above the network's maximum TTL, a persistent or instance entry gets the maximum, and the call fails for a temporary entry.
+- When the extension happens, the TTL becomes N. If N is above the network's maximum TTL, a persistent or instance entry gets the maximum, which is one ledger less than the `max_entry_ttl` setting, and the call fails for a temporary entry.
+
+The network's minimum and maximum TTLs are listed under [Entry lifetimes](/docs/networks/resource-limits-fees#lifetimes).
+
+Passing ledger sequence numbers instead of numbers of ledgers is a mistake the compiler does not catch: with Mainnet's lifetime settings on the SDK's test host, `extend_ttl(&key, sequence + 1000, sequence + 5000)` extends a persistent entry to the maximum TTL on every call, and fails for a temporary entry with `Error(Storage, InvalidAction)`. A `try_` client of the contract returns `Error(Context, InvalidAction)` for the same call.
 
 Let's see a sample of how we can implement this in a smart contract:
 
@@ -91,7 +95,7 @@ The above contract shows how to extend the TTL of a `Persistent`, `Instance`, an
 
 When we create DApps, we do not typically create buttons to extend the TTL of data entries. Instead, we can create a function that extends the TTL of the data entries when the DApp is used.
 
-For example, we can increase the TTL of a temporary data entry called `highestBid` in a bidding DApp when a new bid is placed. This will ensure that the bid data remains accessible for as long as it is needed.
+For example, a bidding DApp can extend the TTL of a persistent data entry called `HighestBid` each time a higher bid is placed. The call below acts only when 1,000 ledgers or fewer are left, and then extends the entry to 5,000. The highest bid is read again when the auction settles, so it goes in persistent storage: a temporary entry is deleted when its TTL runs out, and an extension that keeps it alive can't be relied on.
 
 ```rust
 #![no_std]
@@ -107,18 +111,27 @@ pub struct BiddingContract;
 
 #[contractimpl]
 impl BiddingContract {
-    /// Creates a contract entry in every kind of storage.
-    pub fn setup(env: Env) {
-        env.storage().temporary().set(&DataKey::HighestBid, &0);
-    }
-
     /// Place a bid and extend the TTL of the highest bid data entry.
     pub fn place_bid(env: Env, bid: u64) {
-        let highest_bid: u64 = env.storage().temporary().get(&DataKey::HighestBid).unwrap_or(0);
+        let highest_bid: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HighestBid)
+            .unwrap_or(0);
         if bid > highest_bid {
-            env.storage().temporary().set(&DataKey::HighestBid, &bid);
-            env.storage().temporary().extend_ttl(&DataKey::HighestBid, 1000, 5000);
+            env.storage().persistent().set(&DataKey::HighestBid, &bid);
+            env.storage()
+                .persistent()
+                .extend_ttl(&DataKey::HighestBid, 1000, 5000);
         }
+    }
+
+    /// Read the highest bid, for example when the auction settles.
+    pub fn highest_bid(env: Env) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::HighestBid)
+            .unwrap_or(0)
     }
 }
 ```
@@ -282,9 +295,9 @@ async function submitOrRestoreAndRetry(contractId, method, ...args) {
 }
 ```
 
-This function now uses Varial for signing transactions. It first checks if Varial is connected and authorized, then proceeds with the transaction. If the simulation returns a `restorePreamble` (rare since Protocol 23), it creates a separate restoration transaction, signs it with Varial, submits it, and waits for it to succeed before retrying the original transaction.
+This function now uses Varial for signing transactions. It first checks if Varial is connected and authorized, then proceeds with the transaction. If the simulation returns a `restorePreamble` (rare since Protocol 23), it creates a separate restoration transaction from the account read again, signs it with Varial, submits it, and waits for it to succeed before retrying the original transaction. The wait ends after 30 attempts, about a second apart, and the function then throws an error.
 
-#### Step 3: Use the helper function in your dapp
+#### Step 3: Use the helper function in your dapp {#step-3-use-the-helper-function-in-your-dapp}
 
 You can now use this function to make contract calls that automatically handle restoration:
 
@@ -301,7 +314,7 @@ async function performContractAction(contractId, method, ...args) {
 }
 ```
 
-#### Step 4: Handling contract instance restoration
+#### Step 4: Handling contract instance restoration {#step-4-handling-contract-instance-restoration}
 
 For restoring an entire contract instance, you might need a separate function:
 
