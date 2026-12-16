@@ -3,7 +3,7 @@ name: dapp
 description: Stellar dApp / frontend development. Covers the JavaScript stellar-sdk (browser + Node.js), Varial wallet, Stellar Wallets Kit (multi-wallet), WalletConnect and WalletConnect Pay, Wallet Standard, smart accounts with passkeys, transaction building / signing / submission, smart contract invocation from the client, simulation, and error handling. Use when building a React/Next.js/Node.js app that talks to Stellar — classic operations or smart contracts. Blux is also an option.
 user-invocable: true
 argument-hint: "[dapp task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/5a40eb3a335400f576f764c0b8b2b93045e158e4/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/0ea1407f8e9ce645e53f35101784125f65e52b15/skills
 ---
 
 # Stellar dApp / Frontend
@@ -454,6 +454,13 @@ async function submitSorobanTransaction(signedXdr: string) {
       hash: response.hash,
       result: getResponse.returnValue,
     };
+  }
+
+  // NOT_FOUND: polling gave up, but the transaction may still be applied.
+  // Keep polling this hash until the transaction's time bounds pass. Don't
+  // rebuild before then, or both transactions could go through.
+  if (getResponse.status === "NOT_FOUND") {
+    throw new Error(`Result unknown, keep polling: ${response.hash}`);
   }
 
   throw new Error(`Transaction failed: ${getResponse.status}`);
