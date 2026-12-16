@@ -1,10 +1,9 @@
 ---
 title: Migrate contract storage data when upgrading data structures
-hide_table_of_contents: true
 description: Use the version marker pattern to safely read and migrate stored data when a contract upgrade changes a data structure
 ---
 
-When a contract is upgraded and a stored data structure gains new fields, the data already written to the ledger still uses the old layout. Naively reading those old entries with the new type causes the host to trap. This guide introduces the version marker pattern as the correct solution, covers lazy versus eager migration strategies and how to test them, and explains why the "intuitive" approach fails.
+When a contract is upgraded and a stored data structure gains new fields, the data already written to the ledger still uses the old layout. What happens when you read those old entries with the new type depends on the new fields. With `soroban-sdk` 28 or later, a missing field reads as `None` when its type is `Option`, and the read fails when a missing field has any other type. This guide introduces two patterns that record which version an entry was written with, covers lazy versus eager migration strategies and how to test them, and explains when the "intuitive" approaches fail.
 
 ## Versioned Enum Pattern
 
@@ -18,7 +17,7 @@ pub struct DataV1 { a: i64, b: i64 }
 pub struct DataV2 { a: i64, b: i64, c: Option<i64> }
 ```
 
-The recommended approach in this circumstance is to implement a versioned enum that can hold either a `V1` or `V2` data struct.
+If an `Option` field is the only change, as here, you can also read old entries directly with the new type (see [Approach 1](#approach-1-read-old-entries-directly-with-the-new-type)). For a new field of any other type, or for a field whose type or meaning changes, the recommended approach is to implement a versioned enum that can hold either a `V1` or `V2` data struct. The steps are the same in both cases, so this guide uses the simple struct above.
 
 ```rust
 #[contracttype]
@@ -29,9 +28,15 @@ pub enum Data {
 
 #[contracttype]
 pub enum DataKey {
-    Data(u64),
+    Data(u32),
 }
 ```
+
+<Warning>
+
+The enum reads an old entry only if the old contract stored it as the enum, for example as `Data::V1(...)`. An entry that was stored as a plain `DataV1` struct does not decode as `Data`. To use this pattern, store the enum from the first version of the contract. If the contract already has plain struct entries, use the [version marker pattern](#version-marker-pattern) instead.
+
+</Warning>
 
 ### Migration Logic
 
@@ -140,9 +145,9 @@ pub enum DataKey {
 }
 ```
 
-Each logical record occupies two storage slots. Because the version is stored per-record rather than globally, each entry is independently versioned. There is no all-or-nothing upgrade requirement.
+Each logical record uses two ledger entries. Because the version is stored per-record rather than globally, each record is independently versioned. There is no all-or-nothing upgrade requirement.
 
-### Reading with version awareness
+### Reading with version awareness {#reading-with-version-awareness-1}
 
 Before decoding a storage entry, read its version marker. Use `unwrap_or(1)` to handle entries that were written before versioning was introduced. The absence of a version key is itself a signal that the entry is version 1:
 
@@ -162,7 +167,7 @@ fn read_data(env: &Env, id: u32) -> DataV2 {
 }
 ```
 
-### Writing always uses the current version
+### Writing always uses the current version {#writing-always-uses-the-current-version-1}
 
 Every write stamps the entry with the current version number. An entry that was originally `DataV1` will carry a `DataVersion` marker of `2` the next time it is written back:
 
@@ -211,17 +216,17 @@ Eager migration is rarely practical for large datasets on Soroban. Each rewrite 
 
 Eager migration is occasionally appropriate when the total number of records is small and known in advance (for example, a fixed registry of a few dozen entries), or when you need to permanently drop old version branches from the read path.
 
-:::caution
+<Warning>
 
-Never remove a version branch from `read_data` while old entries of that version can still exist on the ledger. Doing so will cause any remaining old entries to trap when accessed.
+Never remove a version branch from `read_data` while old entries of that version can still exist on the ledger. Without it, the contract reads any remaining old entry with the wrong type: the read traps if the new type has a field that the old entry cannot fill, and otherwise returns data that the contract can misinterpret.
 
-:::
+</Warning>
 
-### Testing migrations
+### Testing migrations {#testing-migrations-1}
 
 Testing data migration requires simulating state written by an old contract version and verifying that the new contract reads it correctly.
 
-The Soroban test environment allows you to set storage state directly. Use this to write `DataV1` entries (without a `DataVersion` key) and verify that `read_data` up-converts them correctly:
+The Soroban test environment allows you to set storage state directly. Use this to write `DataV1` entries (without a `DataVersion` key) and verify that `read_data` up-converts them correctly. `read_data` and `write_data` are plain functions that use the contract's storage, so the tests call them inside `env.as_contract`:
 
 ```rust
 #[cfg(test)]
@@ -242,7 +247,7 @@ fn test_reads_v1_entry_as_v2() {
         env.storage().persistent().set(&DataKey::Data(id), &v1_data);
     });
 
-    let result = read_data(&env, id);
+    let result = env.as_contract(&contract_id, || read_data(&env, id));
 
     assert_eq!(result.a, 10);
     assert_eq!(result.b, 20);
@@ -257,9 +262,9 @@ fn test_reads_v2_entry_correctly() {
     let client = ContractClient::new(&env, &contract_id);
 
     let v2_data = DataV2 { a: 1, b: 2, c: Some(3) };
-    write_data(&env, id, &v2_data);
+    env.as_contract(&contract_id, || write_data(&env, id, &v2_data));
 
-    let result = read_data(&env, id);
+    let result = env.as_contract(&contract_id, || read_data(&env, id));
 
     assert_eq!(result.a, 1);
     assert_eq!(result.b, 2);
@@ -280,21 +285,21 @@ fn test_write_upgrades_v1_entry_to_v2() {
     });
 
     // Read it - lazy migration produces a DataV2 in memory.
-    let migrated = read_data(&env, id);
+    let migrated = env.as_contract(&contract_id, || read_data(&env, id));
     assert_eq!(migrated.c, None);
 
     // Write it back - this stamps the entry as version 2.
-    write_data(&env, id, &migrated);
+    env.as_contract(&contract_id, || write_data(&env, id, &migrated));
 
-    env.as_contract(&contract_id, || {
-        let stored_version: u32 = env.storage().persistent()
+    let stored_version: u32 = env.as_contract(&contract_id, || {
+        env.storage().persistent()
             .get(&DataKey::DataVersion(id))
-            .unwrap();
+            .unwrap()
     });
     assert_eq!(stored_version, 2);
 
     // Subsequent reads should take the v2 branch.
-    let result = read_data(&env, id);
+    let result = env.as_contract(&contract_id, || read_data(&env, id));
     assert_eq!(result.a, 5);
     assert_eq!(result.b, 6);
     assert_eq!(result.c, None);
@@ -307,29 +312,27 @@ The three test cases cover the three states a record can be in after an upgrade:
 - A `DataV2` entry written by the new contract
 - A `DataV1` entry that is read and then written back (the lazy migration round-trip)
 
-## Why intuitive approaches fail
+## When intuitive approaches fail {#why-intuitive-approaches-fail}
 
 The techniques presented here may not immediately seem necessary. The "apparent" obvious solutions may be to programmatically handle the discrepancies in data types, rather than modify any of the underlying data structures, or adjust how the storage entries are read or written.
 
-:::warning
+<Warning>
 
-We've outlined a couple of the more "obvious" approaches to this problem, to illustrate _why_ these anti-patterns are not ideal. Please do not use the following code snippets as examples to be emulated. Rather, read the context of them, and learn why to avoid them.
+We've outlined a couple of the more "obvious" approaches to this problem, to illustrate when they work and when they fail. Please do not copy the following code snippets without their context: each one is safe only for some changes to a data structure.
 
-:::
+</Warning>
 
 ### Approach 1: Read old entries directly with the new type
 
-You may think the most natural approach is to read the stored bytes directly as `DataV2` and expect `c` to default to `None`:
+You may think the most natural approach is to read the stored entry directly as `DataV2` and expect `c` to default to `None`:
 
 ```rust
-let key = DataKey::DataV2(1u32);
-// Reading a DataV1 entry with the DataV2 type.
-// A developer might expect c = None for old entries - but this traps.
+let key = DataKey::Data(1u32);
+// Reading a DataV1 entry with the DataV2 type: c is None.
 let data: DataV2 = env.storage().persistent().get(&key).unwrap();
-// Error(Object, UnexpectedSize)
 ```
 
-This traps with `Error(Object, UnexpectedSize)`. The Soroban host validates the field count of the XDR-encoded value against the type definition before returning anything to the contract. Because `DataV1` has two fields and `DataV2` has three, the host rejects the entry before the SDK can handle it.
+With `soroban-sdk` 28 or later, this works, because `c` is an `Option`. It fails as soon as the new type has a field of any other type that the old entry does not have, for example `d: bool`: the conversion returns a `ConversionError`, and `get` traps.
 
 ### Approach 2: Use `try_from_val` as a fallback
 
@@ -340,12 +343,14 @@ let raw: Val = env.storage().persistent().get(&key).unwrap();
 if let Ok(v2) = DataV2::try_from_val(&env, &raw) {
     v2
 } else {
-    // This branch is never reached - the host traps before returning Err.
+    // For an added `Option` field, this branch is never reached.
     let v1 = DataV1::try_from_val(&env, &raw).unwrap();
     DataV2 { a: v1.a, b: v1.b, c: None }
 }
 ```
 
-This also traps at the host level. The field count validation happens in the host environment during deserialization - it does not produce a Rust `Err` that the SDK can intercept. There is no way to catch or recover from the mismatch at the contract level.
+With `soroban-sdk` 28 or later, `try_from_val` returns `Err(ConversionError)` when a field that is not an `Option` is missing, so the fallback does run for such a type. For the types in this guide it never runs: a `DataV1` entry converts to `DataV2` with `c` set to `None`.
 
-The root issue is that a contract cannot determine which type an existing storage entry was written as just by reading it. That information must be stored explicitly.
+The fallback also only detects missing fields. In the other direction, a `DataV2` entry converts to `DataV1` without an error, and the value of `c` is lost. A field that keeps its name and type but changes its meaning converts without an error too.
+
+The root issue is that a contract cannot reliably determine which type an existing storage entry was written as just by reading it. That information must be stored explicitly.
