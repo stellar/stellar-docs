@@ -117,6 +117,7 @@ interface ButtonProps {
   children: React.ReactNode;
   disabled?: boolean;
   className?: string;
+  type?: "button" | "submit" | "reset";
 }
 
 const Button: React.FC<ButtonProps> = ({
@@ -124,9 +125,11 @@ const Button: React.FC<ButtonProps> = ({
   children,
   disabled = false,
   className = "",
+  type = "button",
 }) => {
   return (
     <button
+      type={type}
       onClick={onClick}
       disabled={disabled}
       className={`px-4 py-2 font-bold text-white bg-blue-500 rounded hover:bg-blue-700 focus:outline-none focus:shadow-outline ${
@@ -182,6 +185,7 @@ interface InputProps {
   value: string;
   onChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
   className?: string;
+  required?: boolean;
 }
 
 const Input: React.FC<InputProps> = ({
@@ -190,12 +194,14 @@ const Input: React.FC<InputProps> = ({
   value,
   onChange,
   className = "",
+  required = false,
 }) => {
   return (
     <input
       type={type}
       placeholder={placeholder}
       value={value}
+      required={required}
       onChange={onChange}
       className={`shadow appearance-none border rounded w-full py-2 px-3 text-gray-700 leading-tight focus:outline-none focus:shadow-outline ${className}`}
     />
@@ -347,7 +353,7 @@ This setup provides a solid foundation for building the user interface of our St
 
 Before we start integrating smart contract functionality into our Stellar dapp, let's understand the basic concepts of Soroban contracts.
 
-Soroban is a smart contract platform built on the Stellar network. It allows developers to write and deploy smart contracts that run on the Stellar blockchain. Soroban contracts are written in Rust and compiled to [XDR (External Data Representation)](/docs/learn/fundamentals/data-format/xdr) for execution on the Stellar network.
+Soroban is a smart contract platform built on the Stellar network. It allows developers to write and deploy smart contracts that run on the Stellar blockchain. Soroban contracts are written in Rust and compiled to WebAssembly (Wasm) for execution on the Stellar network.
 
 ### Data Types
 
@@ -359,13 +365,13 @@ Values that are passed to contracts and returned from contracts are serialized u
 
 ### Fees
 
-Gas fees like they are called in the ethereum network are charged differently here. When submitting different types of transactions, the type of fees paid are different. When submitting a transaction to the network that interacts with the network, an inclusion fee is paid together with the resource fee for the operation. The inclusion fee is a bid for a place in the ledger: the network minimum is 100 stroops per operation, and a bid at the minimum gets outbid when the network is busy. The resource fee is a fee that is paid for the resources used by the operation and is calculated based on the resources used by the operation and the network's current resource price.
+When submitting different types of transactions, the type of fees paid are different. When submitting a transaction to the network that interacts with the network, an inclusion fee is paid together with the resource fee for the operation. The inclusion fee is a bid for a place in the ledger: the network minimum is 100 stroops per operation, and a bid at the minimum gets outbid when the network is busy. The resource fee is a fee that is paid for the resources used by the operation and is calculated based on the resources used by the operation and the network's current resource price.
 
 Calculating these fees can be cumbersome but the Stellar SDK provides a way to calculate these fees using the `server.prepareTransaction` method which simulates the transaction, gets the appropriate fees and appends the correct fee settings to the transaction.
 
 ### ABI or Spec
 
-The ABI or spec is a json file that contains the contract's interface. It defines the functions that can be called on the contract, their parameters, and return types. The ABI is used by clients to interact with the contract and execute its functions. The ABI is generated from the contract's source code and is used to compile the contract into XDR for execution on the Stellar network.
+The ABI or spec is the contract's interface. It defines the functions that can be called on the contract, their parameters, and return types. The ABI is used by clients to interact with the contract and execute its functions. The Soroban Rust SDK writes it into the contract's Wasm file when the contract is compiled.
 
 You can output a contract's ABI as JSON with the [`stellar contract info interface`](/docs/tools/cli/stellar-cli#stellar-contract-info-interface) command and `--output json`, then use it to interact with the contract.
 
@@ -436,7 +442,7 @@ export default function Home() {
   const [publicKey, setPublicKey] = useState<string | null>(null);
 
   useEffect(() => {
-    const checkFreighter = async () => {
+    const checkVarial = async () => {
       try {
         const { isConnected: connected } = await isConnected();
         if (connected) {
@@ -448,7 +454,7 @@ export default function Home() {
       }
     };
 
-    checkFreighter();
+    checkVarial();
   }, []);
 
   const handleConnectWallet = async () => {
@@ -496,12 +502,49 @@ export default function Home() {
         networkPassphrase: StellarSdk.Networks.TESTNET,
       });
 
-      const transactionResult = await server.sendTransaction(
+      // The wallet doesn't throw when the user declines: it returns an error
+      if (signedTransaction.error) {
+        throw new Error(signedTransaction.error.message);
+      }
+
+      const sendResponse = await server.sendTransaction(
         StellarSdk.TransactionBuilder.fromXDR(
           signedTransaction.signedTxXdr,
           StellarSdk.Networks.TESTNET,
         ),
       );
+
+      // PENDING and DUPLICATE mean the network has the transaction.
+      // TRY_AGAIN_LATER and ERROR mean the network did not accept it.
+      if (
+        sendResponse.status === "TRY_AGAIN_LATER" ||
+        sendResponse.status === "ERROR"
+      ) {
+        throw new Error(`Transaction not accepted: ${sendResponse.status}`);
+      }
+
+      // Wait until the transaction is in a ledger, for up to 30 attempts
+      const transactionResult = await server.pollTransaction(
+        sendResponse.hash,
+        { attempts: 30 },
+      );
+
+      // NOT_FOUND after the last attempt means the result is unknown,
+      // not that the transaction failed
+      if (
+        transactionResult.status ===
+        StellarRpc.Api.GetTransactionStatus.NOT_FOUND
+      ) {
+        throw new Error("Not confirmed yet. Check again before resending.");
+      }
+
+      if (
+        transactionResult.status !== StellarRpc.Api.GetTransactionStatus.SUCCESS
+      ) {
+        throw new Error(
+          `Transaction did not succeed: ${transactionResult.status}`,
+        );
+      }
 
       console.log("Transaction successful:", transactionResult);
       alert("Payment sent successfully!");
@@ -534,7 +577,7 @@ export default function Home() {
 
 In the updated `app/page` component, we added a `useEffect` hook to check if the Varial wallet is connected and retrieve the public key. We also added a `handleConnectWallet` function to connect the wallet if it's not already connected.
 
-The `handleSendPayment` function now interacts with the Stellar network to send a payment. It retrieves the source account details, creates a payment transaction, signs the transaction using the Varial wallet, and sends the transaction to the Stellar network. If the transaction is successful, it displays an alert to the user.
+The `handleSendPayment` function now interacts with the Stellar network to send a payment. It retrieves the source account details, creates a payment transaction, signs the transaction using the Varial wallet, and sends the transaction to the Stellar network. It then waits for the result, because `sendTransaction` only submits the transaction. If the transaction is successful, it displays an alert to the user.
 
 Notice how we imported the `isConnected`, `setAllowed`, `getAddress`, and `signTransaction` functions from the `@stellar/varial-sdk` library. These functions are used to interact with the Varial wallet extension and sign transactions securely.
 
@@ -548,7 +591,7 @@ Hurray! You have successfully integrated your Stellar dapp with the Stellar netw
 
 In the above example, we sent a simple payment transaction using the `StellarSdk.Operation.payment` operation. However, Stellar also supports many other operations, one of which is `invokeHostFunction` operation which is used to interact with smart contracts on the Stellar network.
 
-We will be working with a deployed version of the [counter smart contract](https://github.com/stellar/soroban-examples/tree/main/events) on the Stellar Testnet. The smart contract has a single function `increment` which increments a counter value stored on the Stellar network.
+We will be working with the [counter smart contract](https://github.com/stellar/soroban-examples/tree/main/events) on the Stellar Testnet. The smart contract has a single function `increment` which increments a counter value stored on the Stellar network. Build and deploy your own copy, the same way [Deploy to Testnet](/docs/build/smart-contracts/getting-started/deploy-to-testnet) does for another contract, and use its contract ID as `CONTRACT_ID` below.
 
 Create a new file `app/counter/page.tsx`:
 
@@ -574,7 +617,7 @@ import {
 import { ConnectButton } from "@/components/ConnectButton";
 
 // Replace with your actual contract ID and network details
-const CONTRACT_ID = "CBWNXQRGC7WFYGDXUANDAZSRF2E5NPPA3NP6UZSPHYBVU3K46PSNWQOO";
+const CONTRACT_ID = "C...";
 const NETWORK_PASSPHRASE = Networks.TESTNET;
 const SOROBAN_URL = "https://soroban-testnet.stellar.org:443";
 
@@ -633,6 +676,11 @@ export default function CounterPage() {
           networkPassphrase: NETWORK_PASSPHRASE,
         },
       );
+
+      // The wallet doesn't throw when the user declines: it returns an error
+      if (signedXdr.error) {
+        throw new Error(signedXdr.error.message);
+      }
 
       const signedTx = TransactionBuilder.fromXDR(
         signedXdr.signedTxXdr,
@@ -761,7 +809,7 @@ Congratulations! You have successfully interacted with a smart contract on the S
 
 ### Reading events from the Stellar network
 
-Events on Stellar are values emitted from contracts grouped by topics. These events are emitted when a contract is called and can be read by any client that is interested in the contract. Events are stored in the Stellar ledger and can be read by any client that is interested in the contract.
+Events on Stellar are values emitted from contracts grouped by topics. These events are emitted when a contract is called and can be read by any client that is interested in the contract. Stellar RPC keeps events for a limited retention window.
 
 In addition to sending transactions and interacting with smart contracts, you can also read events from the Stellar network using the Stellar SDK. This allows you to monitor account changes, transaction status, and other network events in real-time.
 
@@ -792,25 +840,34 @@ const getInitialCount = async () => {
     const topic2 = xdr.ScVal.scvSymbol("increment").toXDR("base64");
 
     const latestLedger = await server.getLatestLedger();
-    const events = await server.getEvents({
+    const filters: StellarRpc.Api.EventFilter[] = [
+      {
+        type: "contract",
+        contractIds: [CONTRACT_ID],
+        topics: [[topic1, topic2]],
+      },
+    ];
+    const limit = 100;
+
+    // Events come back oldest first, so read every page and keep the last event
+    let page = await server.getEvents({
       startLedger: latestLedger.sequence - 2000,
-      filters: [
-        {
-          type: "contract",
-          contractIds: [CONTRACT_ID],
-          topics: [[topic1, topic2]],
-        },
-      ],
-      limit: 20,
+      filters,
+      limit,
     });
-    setCount(events.events.map((e) => scValToNative(e.value)).pop() || null);
+    let latest = page.events.at(-1);
+    while (page.events.length === limit) {
+      page = await server.getEvents({ cursor: page.cursor, filters, limit });
+      latest = page.events.at(-1) ?? latest;
+    }
+    setCount(latest ? scValToNative(latest.value) : null);
   } catch (error) {
     console.error(error);
   }
 };
 ```
 
-In the above code, we use an RPC method called `getEvents` to query events from the Stellar network. We pass in the contract ID, topics, and other filters like the ledger to start searching from to 2000 ledgers away to get the events we are interested in. We then extract the counter value from the events and update the state accordingly.
+In the above code, we use an RPC method called `getEvents` to query events from the Stellar network. We pass in the contract ID, topics, and other filters like the ledger to start searching from to 2000 ledgers away to get the events we are interested in. The events come back oldest first, so we follow the `cursor` until a page is not full, then take the counter value from the last event and update the state accordingly. If nobody called `increment` in those 2000 ledgers (a few hours), the count stays "Unknown".
 
 However, we had to convert the topics `COUNTER` and `increment` to `symbol` using the `xdr.ScVal.scvSymbol` and then convert them to XDR before we can use them in the `getEvents` method. This is because the topics are stored in the form of `symbol` and transmitted over XDR format to the network like we discussed earlier. Similarly, the value of the new count is sent over the network as XDR. The SDK decodes it to an `ScVal`, and `scValToNative` converts that to a number.
 
