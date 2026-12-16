@@ -1,0 +1,167 @@
+---
+title: Pay out from a contract
+description: "Pay tokens from a Stellar smart contract when some recipients cannot receive them: the states that fail a transfer, amounts recorded to claim, and fallbacks."
+---
+
+A contract that sends tokens to an address can fail because of the recipient's state: no trustline, a deauthorized trustline, an account that was never created. One failed transfer fails the whole call, so when a contract pays many recipients in one call, one recipient who can't receive stops every payout. This guide lists the states that fail a transfer and shows designs that keep one recipient from blocking the others. Its example is a vault that pays a reward in `astroDollar`, a classic asset, to each of its depositors.
+
+## Recipients that can't receive {#recipient-states}
+
+A contract moves a classic asset through the asset's [Stellar Asset Contract](/docs/tokens/stellar-asset-contract). An account holds an issued asset in a [trustline](/docs/learn/fundamentals/stellar-data-structures/accounts#trustlines), which tracks the account's balance of that asset, and holds XLM in its account entry. Each row below is one transfer, run on the SDK's test host (soroban-sdk 30.0.0, soroban-env-host 30.0.1), with the ledger's base reserve set to 5,000,000 stroops by `env.ledger().set_base_reserve`: a new account's minimum balance is twice the base reserve, which is 0 in the SDK's test ledger, and the two XLM rows come from the set value. A failure gives the error code the host returns, then the message of its diagnostic event:
+
+| Asset and recipient | Result |
+| --- | --- |
+| An issued asset to an account with no trustline for it | `Error(Contract, #13)`, `trustline entry is missing for account` |
+| An issued asset to an account that was never created | `Error(Contract, #13)`, `trustline entry is missing for account`: the same code as a missing trustline |
+| An issued asset to an account whose trustline the issuer deauthorized | `Error(Contract, #11)`, `balance is deauthorized`; the same transfer passes after the admin calls `set_authorized(recipient, true)` |
+| An issued asset that would raise a trustline's balance past its limit | `Error(Contract, #10)`, `resulting balance is not within the allowed range` |
+| An issued asset to a contract address | Passes with no trustline |
+| An issued asset to a contract address, when the issuer requires authorization | `Error(Contract, #11)`, `balance is deauthorized`, until the admin calls `set_authorized(recipient, true)` |
+| An issued asset to its issuer | Passes and burns the amount: the vault's balance falls and only a `burn` event is emitted |
+| XLM to an account that does not exist, a positive amount below twice the [base reserve](/docs/learn/fundamentals/lumens#base-reserves) | `Error(Contract, #14)`, `transfer amount is below minimum balance for new account`; the account is not created |
+| XLM to an account that does not exist, at least twice the base reserve | Passes, and creates the account with the amount as its balance |
+
+The [Stellar Asset Contract's error table](/docs/tokens/stellar-asset-contract#contract-errors) lists the codes 2 to 15 with the functions that raise each.
+
+## One failed transfer stops every payout {#whole-call}
+
+The vault's `pay_rewards` transfers the reward to each depositor in turn. When the second depositor has no trustline, the call fails with `#13`, and the first depositor's payout and the vault's own `paid` counter roll back with it. The test prints the result of the `try_` call, then, on one line, the first line of the plain call's panic and the message of the host's diagnostic event:
+
+```text wrap
+test test::failed_payout_fails_the_whole_call ... pay_rewards, second depositor has no trustline
+  try_ result: Err(Ok(Error(Contract, #13)))
+  plain call: HostError: Error(Contract, #13), "trustline entry is missing for account"
+first depositor's balance 0, vault's balance unchanged: true, paid counter 0
+```
+
+Any recipient can be in one of the failing states at the time of the payout, and the paying contract does not control it. The two designs below keep each recipient's failure to that recipient.
+
+## Record each amount for the recipient to claim {#record-and-claim}
+
+Record the amount each recipient is owed, and let each recipient call a `claim` function that pays it. A recipient who can't receive then fails only their own claim, and can claim again once their state is fixed. A contract can't create a claimable balance, the network's own record of an amount to claim, so the record is an entry in the contract's storage. The entry is persistent, and while an amount waits for its claim someone has to extend the entry's [lifetime](/docs/learn/fundamentals/contract-development/storage/state-archival).
+
+In the example, `claim` requires the recipient's authorization, then reads the recorded amount, removes the record and transfers the amount. The code comment calls it a pull, since the recipient pulls the amount from the vault.
+
+```rust
+/// Pull: pays the amount recorded for `user` in `token`, and clears the record.
+pub fn claim(env: Env, user: Address, token: Address) -> i128 {
+    user.require_auth();
+    Self::pay_owed(&env, &user, &token)
+}
+// ...
+fn pay_owed(env: &Env, user: &Address, token: &Address) -> i128 {
+    let key = DataKey::Owed(token.clone(), user.clone());
+    let amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    if amount == 0 {
+        panic_with_error!(env, VaultError::NothingToClaim);
+    }
+    env.storage().persistent().remove(&key);
+    let vault = env.current_contract_address();
+    TokenClient::new(env, token).transfer(&vault, user, &amount);
+    amount
+}
+```
+
+When the transfer fails, the removal of the record rolls back with it, so the amount stays recorded. A claim by a depositor with no trustline fails with `#13` and leaves the amount recorded; after the depositor adds a trustline, the same claim pays it, and the plain call's line is built as in the previous output:
+
+```text wrap
+test test::claim_fails_until_the_trustline_exists ... claim, depositor still has no trustline
+  try_ result: Err(Ok(Error(Contract, #13)))
+  plain call: HostError: Error(Contract, #13), "trustline entry is missing for account"
+still recorded: 25000000
+claim after the depositor adds a trustline: Ok(Ok(25000000))
+balance 25000000, still recorded 0
+```
+
+A claim for a depositor signed by another account fails with `Error(Auth, InvalidAction)`, `Unauthorized function call for address` (through a `try_` call, `Error(Context, InvalidAction)`). The transfer goes to the recorded recipient whoever calls, so the requirement does not protect the funds: it makes the recipient the one who decides when the claim runs, and nobody else can retry it for them. A recipient that is a contract is authorized by a call its own code makes to `claim` or by its `__check_auth` function, so an amount recorded for a contract with neither can't be paid.
+
+## Try each transfer and record the failures {#try-and-record}
+
+To pay most recipients in one call, try each transfer and record the amount only for the transfers that fail with a contract error; the recipients recorded then claim as above. Call the token through the client's `try_` method: `try_transfer` returns a failure as a value, and the vault's call goes on. The Stellar Asset Contract's error code reaches the vault unchanged, so the vault can tell a missing trustline (`#13`) from a deauthorized one (`#11`). `#10` and `#11` can also describe the vault's own balance, when it is too low or not authorized, and the vault then records the amount for every depositor; [Use a token from a contract](/docs/build/guides/tokens/stellar-asset-contract#failing-transfers) says the same. The code comment calls this design a push with a fallback: the vault pushes each transfer and falls back to a record.
+
+```rust
+/// Push with a fallback: a transfer that fails with a contract error is recorded for `claim`,
+/// with its error code. Any other error that the call returns stops the call with
+/// `TokenAborted`.
+pub fn pay_rewards_or_record(env: Env, token: Address, amount: i128) -> Vec<Failed> {
+    Self::admin(&env).require_auth();
+    Self::require_positive(&env, amount);
+    let vault = env.current_contract_address();
+    let client = TokenClient::new(&env, &token);
+    let mut failed = Vec::new(&env);
+    for depositor in Self::depositors(env.clone()).iter() {
+        match client.try_transfer(&vault, &depositor, &amount) {
+            Ok(_) => Self::count_payout(&env),
+            Err(Ok(error)) if error.is_type(ScErrorType::Contract) => {
+                let key = DataKey::Owed(token.clone(), depositor.clone());
+                let owed: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+                env.storage().persistent().set(&key, &(owed + amount));
+                failed.push_back(Failed {
+                    depositor,
+                    code: error.get_code(),
+                });
+            }
+            Err(_) => panic_with_error!(&env, VaultError::TokenAborted),
+        }
+    }
+    failed
+}
+```
+
+With three depositors, one able to receive, one with no trustline and one deauthorized, the call passes, pays the first and records the other two:
+
+```text wrap
+test test::fallback_records_each_failed_payout_with_its_code ... pay_rewards_or_record returned:
+  depositor with no trustline: code 13
+  depositor with deauthorized trustline: code 11
+paid 1; first depositor's balance 25000000; recorded: no trustline 25000000, deauthorized 25000000
+```
+
+Through a token's client, every error that the call returns arrives as `Err(Ok(error))`: a contract error as `Error(Contract, #<code>)`, and any other host error, such as a missing authorization or a panic in the token's code, as `Error(Context, InvalidAction)`. The `Err(Err(_))` case never occurs with this client; the `match` must still cover it because of the method's return type. The example records a failure only when `error.is_type(ScErrorType::Contract)` is true, and stops the call with `TokenAborted` for every other error it receives. The function refuses an amount of 0 or less with `InvalidAmount` before the loop. A token that panics is not recorded: its `try_transfer` returns `Err(Ok(Error(Context, InvalidAction)))`, and the vault's call fails with `TokenAborted` (`Error(Contract, #2)`), nothing recorded. Treat that value as an unknown failure, never as a specific cause, since several different faults give it.
+
+A `try_` call does not catch every failure: running out of the transaction's CPU instructions or memory is not returned, and the whole transaction fails, so nothing it recorded is kept. A test of this under `env.mock_all_auths()`, with a `require_auth` before the budget runs out, shows the records kept: a behaviour of the test host, which a network does not share.
+
+## Check that an account exists before paying XLM {#address-exists}
+
+`Address::exists()` returns whether an address exists in the ledger; for an account address, whether its account entry exists. Called in the vault's context, it returns `false` for an account before any payment and `true` once a payment of XLM has created it, the payment being 1 XLM, twice the base reserve the test set:
+
+```text wrap
+test test::address_exists_tells_whether_an_account_exists ... exists() before any payment: false
+exists() after 1 XLM created the account: true
+```
+
+A contract can't read the base reserve. Before paying XLM to an account that `exists()` reports missing, either try the transfer and record the amount for a claim when it fails with `#14`, or compare the amount with a minimum that the contract stores and its admin can update: a smaller positive amount fails with `#14`, and an amount of at least twice the base reserve creates the account. For an issued asset, an account that exists can still lack the trustline, so `exists()` does not tell whether the transfer passes. [Verify Trustlines](/docs/build/guides/basics/verify-trustlines#check-from-a-contract) checks the trustline from inside a contract.
+
+## Add the trustline in the claim {#claim-with-trustline}
+
+A recipient with no trustline can add it in the claim itself: the Stellar Asset Contract's `trust` creates the trustline for an account inside a contract call. `trust` is available from the protocol version that adopted [CAP-73](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/core/cap-0073.md), listed on [Software Versions](/docs/networks/software-versions). The example's `claim_with_trustline` calls it before paying:
+
+```rust
+pub fn claim_with_trustline(env: Env, user: Address, token: Address) -> i128 {
+    user.require_auth();
+    StellarAssetClient::new(&env, &token).trust(&user);
+    Self::pay_owed(&env, &user, &token)
+}
+```
+
+What the claim needs, and what happens without it:
+
+| Condition | Without it |
+| --- | --- |
+| The recipient's authorization covers `trust` as well as the claim, since `trust` calls `require_auth` on the recipient | The call fails with `Error(Auth, InvalidAction)`, `Unauthorized function call for address` (through a `try_` call, `Error(Context, InvalidAction)`), and no trustline is created. A contract can't add a trustline for a recipient who does not sign |
+| The recipient's account holds one base reserve more than its current [minimum balance](/docs/learn/fundamentals/lumens#minimum-balance), for the new trustline | The call fails with `Error(Contract, #14)`, `account has insufficient reserve for new trustline` |
+| The issuer does not require authorization | `trust` creates the trustline unauthorized, so the claim fails with `#11` and the new trustline rolls back with the call |
+
+Under an issuer that requires authorization, the recipient calls `trust` alone, the issuer authorizes the trustline with `set_authorized`, and then the claim passes.
+
+## Payout loops and the limits {#loops-and-limits}
+
+Each transfer through the Stellar Asset Contract writes the recipient's balance and emits an event. A loop of one transfer per recipient therefore grows the call's written entries and the size of its events with each recipient, and the call fails once one of them passes its per-transaction limit. In a test with the limits the SDK's test host applies, such a loop met the limit on the size of events before the limit on written entries. Trying each transfer does not keep the loop within the limits.
+
+Size a payout loop against the per-transaction limits, or record each amount for a claim, which puts each transfer in its recipient's own transaction.
+
+On the test host, a long loop under an unchanged `Env::default()` can fail with `Error(Budget, ExceededLimit)` while the call is within the network's limits, because the host's second budget, which pays for its own diagnostics, has run out. In a test of 60 transfers, the call failed and its writes rolled back. `env.host().set_shadow_budget_limits(u64::MAX, u64::MAX)` lifts that budget, so the test meets the network's limits.
+
+## Related pages {#related}
+
+- [Use a token from a contract](/docs/build/guides/tokens/stellar-asset-contract): calling a token, and testing with accounts and trustlines.
