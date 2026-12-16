@@ -1,9 +1,44 @@
 ---
-title: Invoke a contract function in a transaction using SDKs
-description: Use the Stellar SDK to create, simulate, and assemble a transaction.
+title: Call a contract from a client
+description: Build, simulate, sign, and send a transaction that calls a contract function, then read its return value or its error.
 ---
 
-This is a simple example using the Stellar SDK to create, simulate, and then assemble a Stellar transaction which invokes an `increment` function of the [auth example contract](../../smart-contracts/example-contracts/auth).
+A client calls a contract function by sending a transaction that invokes it. This guide takes one call through each step with an SDK. It then shows how to read a value without sending a transaction, what happens when a call fails, and how the JavaScript SDK's [contract client](#contract-client) does the steps for you.
+
+## The steps of a contract call {#steps}
+
+| Step | What happens |
+| --- | --- |
+| Build | You build a transaction with one operation, which invokes the contract function. The transaction's [source account](/docs/learn/fundamentals/transactions/operations-and-transactions#source-account) pays the fee. |
+| Simulate | [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) runs the call without changing the ledger. It returns the function's return value, the resources and [ledger entries](/docs/build/guides/transactions/simulateTransaction-Deep-Dive#understanding-the-footprint) that the call uses, the [resource fee](/docs/learn/fundamentals/fees-resource-limits-metering#resource-fee), and the [authorization entries](/docs/learn/fundamentals/contract-development/contract-interactions/stellar-transaction#authorization-data) that the call needs. |
+| Attach | You add the simulation's results to the transaction. Most SDKs have a "prepare" function that simulates and attaches in one step. |
+| Sign | The source account signs the transaction. If the call needs the authorization of another address, that address [signs its own entry](#authorization-entries). |
+| Send | [`sendTransaction`](/docs/data/apis/rpc/api-reference/methods/sendTransaction) passes the transaction to the network and returns before the transaction is in a ledger. |
+| Wait | You poll [`getTransaction`](/docs/data/apis/rpc/api-reference/methods/getTransaction) until it returns `SUCCESS` or `FAILED`. |
+| Read | You read the function's return value from the transaction's metadata. |
+
+A call that only reads data [stops after the simulation](#read).
+
+## Deploy the example contract {#deploy}
+
+The examples call the `increment(user, value)` function of the [auth example contract](/docs/build/smart-contracts/example-contracts/auth). The function requires the authorization of `user`, adds `value` to that user's counter, and returns the new count.
+
+In the example's directory, build and deploy the contract with the [Stellar CLI](/docs/tools/cli/stellar-cli). If you don't have an `alice` identity yet, create one with `stellar keys generate alice --network testnet --fund`.
+
+```bash
+stellar contract build
+stellar contract deploy --wasm target/wasm32v1-none/release/soroban_auth_contract.wasm --source-account alice --network testnet
+```
+
+The command prints a contract ID. Use it in place of `C...` in the examples.
+
+The examples read the secret key of a funded testnet account from the `STELLAR_SECRET` environment variable. The Rust example creates and funds its own account instead.
+
+```bash
+export STELLAR_SECRET=$(stellar keys secret alice)
+```
+
+## Call the function {#call}
 
 <Tabs>
 <Tab title="JavaScript">
@@ -14,114 +49,94 @@ Please go to [the project homepage](https://github.com/stellar/js-stellar-sdk) o
 
 </Tip>
 
-First, upload the bytes of [the example contract](/docs/build/smart-contracts/example-contracts/auth) onto the blockchain using [Stellar CLI](/docs/tools/cli/stellar-cli). This is called "install" because, from the perspective of the blockchain itself, this contract has been installed. If you don't have an `alice` identity yet, create one with `stellar keys generate alice --network testnet --fund`.
+Save the code as an `.mjs` file, and run it with Node.js.
 
-```bash
-stellar contract build
-stellar contract upload --wasm target/wasm32v1-none/release/soroban_auth_contract.wasm --source-account alice --network testnet
-```
+```js
+import {
+  Address,
+  Contract,
+  Keypair,
+  Networks,
+  TransactionBuilder,
+  nativeToScVal,
+  rpc,
+  scValToNative,
+  xdr,
+} from "@stellar/stellar-sdk";
 
-This will return a hash; save that, you'll use it soon. For this example, we will use `bc7d436bab44815c03956b344dc814fac3ef60e9aca34c3a0dfe358fcef7527f`.
+const server = new rpc.Server("https://soroban-testnet.stellar.org");
+const networkPassphrase = Networks.TESTNET;
 
-No contract has yet been deployed with this hash. In Soroban, you can have many Smart Contracts which all reference the same Wasm hash, defining their behavior. We'll do that from the following JavaScript code itself.
+// The contract ID of your deployed instance of the `auth` example contract.
+const contractId = "C...";
+// The source account will be used to sign and send the transaction.
+const sourceKeypair = Keypair.fromSecret(process.env.STELLAR_SECRET);
 
-```ts
-import { Keypair } from "@stellar/stellar-sdk"
-import { Client, basicNodeSigner } from "@stellar/stellar-sdk/contract"
-import { Server } from "@stellar/stellar-sdk/rpc"
+// Transactions require a valid sequence number (which varies from one account to another).
+// We fetch this sequence number from the RPC server.
+const source = await server.getAccount(sourceKeypair.publicKey());
 
-// As mentioned, we are using Testnet for this example
-const rpcUrl = "https://soroban-testnet.stellar.org"
-const networkPassphrase = "Test SDF Network ; September 2015"
-const wasmHash = "bc7d436bab44815c03956b344dc814fac3ef60e9aca34c3a0dfe358fcef7527f"
+// Bid what recent transactions paid, capped at what you're willing to spend.
+// prepareTransaction adds the resource fee on top of this inclusion fee.
+const { sorobanInclusionFee } = await server.getFeeStats();
+const MAX_FEE = 100_000; // stroops per operation (0.01 XLM): pick your own cap
+const fee = String(Math.min(Number(sorobanInclusionFee.p90), MAX_FEE));
 
-/**
- * Generate a random keypair and fund it
- */
-async function generateFundedKeypair() {
-  const keypair = Keypair.random();
-  const server = new Server(rpcUrl);
-  await server.requestAirdrop(keypair.publicKey());
-  return keypair
+const builtTransaction = new TransactionBuilder(source, {
+  fee,
+  networkPassphrase,
+})
+  // The invocation of the `increment` function of our contract is added to the transaction.
+  .addOperation(
+    new Contract(contractId).call(
+      "increment",
+      new Address(sourceKeypair.publicKey()).toScVal(),
+      nativeToScVal(5, { type: "u32" }),
+    ),
+  )
+  // This transaction will be valid for the next 30 seconds
+  .setTimeout(30)
+  .build();
+
+// We use the RPC server to "prepare" the transaction. This simulates the
+// transaction, then adds the soroban data, the resource fee, and the
+// authorization entries to it. It throws an error if the simulation fails.
+const transaction = await server.prepareTransaction(builtTransaction);
+
+// Sign the transaction with the source account's keypair.
+transaction.sign(sourceKeypair);
+
+// Keep the hash before sending, so that you can look up the transaction even if
+// the response to `sendTransaction` gets lost.
+const hash = xdr.encodeBytes(transaction.hash(), "hex");
+console.log("Transaction hash:", hash);
+
+// Submit the transaction to the RPC server, which submits it to the network.
+const sendResponse = await server.sendTransaction(transaction);
+// PENDING and DUPLICATE mean the network has the transaction.
+// TRY_AGAIN_LATER and ERROR mean the network did not accept it.
+if (
+  sendResponse.status === "TRY_AGAIN_LATER" ||
+  sendResponse.status === "ERROR"
+) {
+  throw new Error(`Transaction not accepted: ${sendResponse.status}`);
 }
 
-(async () => {
-  // The source account will be used to sign and send the transaction.
-  const sourceKeypair = await generateFundedKeypair()
+// Poll `getTransaction` once a second, for up to 30 attempts
+const getResponse = await server.pollTransaction(hash);
 
-  // If you are using a browser, you can pass in `signTransaction` from your
-  // Wallet extension such as Varial. If you're using Node, you can use
-  // `signTransaction` from `basicNodeSigner`.
-  const { signTransaction } = basicNodeSigner(sourceKeypair, networkPassphrase)
-
-  // This constructs and simulates a deploy transaction. Once we sign and send
-  // this below, it will create a brand new smart contract instance that
-  // references the wasm we uploaded with the CLI.
-  const deployTx = await Client.deploy(
-    null, // if the contract has a `__constructor` function, its arguments go here
-    {
-      networkPassphrase,
-      rpcUrl,
-      wasmHash,
-      publicKey: sourceKeypair.publicKey(),
-      signTransaction,
-    }
-  )
-  // Like other `Client` methods, `deploy` returns an `AssembledTransaction`,
-  // which wraps logic for signing, sending, and awaiting completion of the
-  // transaction. Once that all completes, the `result` of this transaction
-  // will contain the final `Client` instance, which we can use to invoke
-  // methods on the new contract. Here we are using JS destructuring to get the
-  // `result` key from the object returned by `signAndSend`, and put it in a
-  // local variable called `client`.
-  const { result: client } = await deployTx.signAndSend()
-
-  ...
-```
-
-<Tip>
-
-**Client from existing Contract**
-
-If you don't need to deploy a contract, and instead already know a deployed contract's ID, you can instantiate a Client for it directly. This uses similar arguments to the ones to `Client.deploy` above, with the addition of `contractId`:
-
-```diff
--const deployTx = await Client.deploy(
--  null,
--  {
-+const client = await Client.from({
-+  contractId: "C123abc…",
-   networkPassphrase,
-   rpcUrl,
-   wasmHash,
-   publicKey: sourceKeypair.publicKey(),
-   signTransaction,
- })
-```
-
-</Tip>
-
-Now that we instantiated a `client`, we can use it to call methods on the contract. Picking up where we left off:
-
-```ts
-  ...
-
-  // This will construct and simulate an `increment` transaction. Since the
-  // `auth` contract requires that this transaction be signed, we will need to
-  // call `signAndSend` on it, like we did with `deployTx` above.
-  const incrementTx = await client.increment({
-    user: sourceKeypair.publicKey(), // who needs to sign
-    value: 1, // how much to increment by
-  })
-
-  // For calls that don't need to be signed, you can get the `result` of their
-  // simulation right away, on a call like `client.increment()` above.
-  const { result } = await incrementTx.signAndSend()
-
-  // Now you can do whatever you need to with the `result`, which in this case
-  // contains the new value of the incrementor/counter.
-  console.log("New incremented value:", result)
-})();
+if (getResponse.status === "SUCCESS") {
+  // The SDK reads the return value from the transaction's metadata
+  console.log("Transaction result:", scValToNative(getResponse.returnValue));
+} else if (getResponse.status === "FAILED") {
+  throw new Error(
+    `Transaction failed: ${JSON.stringify(getResponse.resultXdr)}`,
+  );
+} else {
+  // NOT_FOUND after the last attempt means the result is unknown,
+  // not that the transaction failed
+  throw new Error("Not confirmed yet. Check again before resending.");
+}
 ```
 
 </Tab>
@@ -135,8 +150,6 @@ Please go to [the project homepage](https://github.com/StellarCN/py-stellar-base
 In addition, Python provides a lot of example code, which you can find [here](https://github.com/StellarCN/py-stellar-base/tree/main/examples).
 
 </Tip>
-
-First, deploy [the example contract](/docs/build/smart-contracts/example-contracts/auth) with the [Stellar CLI](/docs/tools/cli/stellar-cli), and set `contract_id` below to the contract ID that the command prints. The code reads the secret key of a funded testnet account from the `STELLAR_SECRET` environment variable.
 
 ```py
 import os
@@ -198,12 +211,22 @@ tx.sign(source_keypair)
 # Let's see the base64-encoded XDR of the transaction we just built.
 print(f"Signed prepared transaction XDR: {tx.to_xdr()}")
 
+# Keep the hash before sending, so that you can look up the transaction even if
+# the response to `send_transaction` gets lost.
+tx_hash = tx.hash_hex()
+print(f"Transaction hash: {tx_hash}")
+
 # Submit the transaction to the Stellar-RPC server. The RPC server will
 # then submit the transaction into the network for us. Then we will have to
 # wait, polling `get_transaction` until the transaction completes.
 send_transaction_data = soroban_server.send_transaction(tx)
 print(f"Sent transaction: {send_transaction_data}")
-if send_transaction_data.status != SendTransactionStatus.PENDING:
+# PENDING and DUPLICATE mean the network has the transaction.
+# TRY_AGAIN_LATER and ERROR mean the network did not accept it.
+if send_transaction_data.status not in (
+    SendTransactionStatus.PENDING,
+    SendTransactionStatus.DUPLICATE,
+):
     print(send_transaction_data.error_result_xdr)
     raise Exception("Send transaction failed")
 
@@ -213,7 +236,7 @@ max_time = tx.transaction.preconditions.time_bounds.max_time
 while True:
     print("Waiting for transaction to be confirmed...")
     # Poll `get_transaction` until the status is not "NOT_FOUND"
-    get_transaction_data = soroban_server.get_transaction(send_transaction_data.hash)
+    get_transaction_data = soroban_server.get_transaction(tx_hash)
     if get_transaction_data.status != GetTransactionStatus.NOT_FOUND:
         break
     # A ledger closed after max_time, so the transaction can never go into a ledger.
@@ -246,8 +269,6 @@ else:
 Please go to [the project homepage](https://github.com/stellar/go-stellar-sdk) of Go SDK to learn how to install it.
 
 </Tip>
-
-First, deploy [the example contract](/docs/build/smart-contracts/example-contracts/auth) with the [Stellar CLI](/docs/tools/cli/stellar-cli), and set `contractAddress` below to the contract ID that the command prints. The code reads the secret key of a funded testnet account from the `STELLAR_SECRET` environment variable.
 
 ```go
 package main
@@ -344,6 +365,12 @@ func main() {
   check(err)
   fmt.Println("Signed prepared transaction XDR:", envelope)
 
+  // Keep the hash before sending, so that you can look up the transaction even
+  // if the response to `SendTransaction` gets lost.
+  hash, err := tx.HashHex(networkPassphrase)
+  check(err)
+  fmt.Println("Transaction hash:", hash)
+
   // Submit the transaction to the Stellar-RPC server. The RPC server will
   // then submit the transaction into the network for us. Then we will have to
   // wait, polling `GetTransaction` until the transaction completes.
@@ -360,7 +387,7 @@ func main() {
   var getTransactionResponse protocol.GetTransactionResponse
   for range 30 {
     fmt.Println("Waiting for transaction to be confirmed...")
-    getTransactionResponse, err = rpcClient.GetTransaction(ctx, protocol.GetTransactionRequest{Hash: sendResponse.Hash})
+    getTransactionResponse, err = rpcClient.GetTransaction(ctx, protocol.GetTransactionRequest{Hash: hash})
     check(err)
     if getTransactionResponse.Status != protocol.TransactionStatusNotFound {
       break
@@ -464,8 +491,6 @@ Please go to [the project homepage](https://github.com/lightsail-network/java-st
 
 </Tip>
 
-First, deploy [the example contract](/docs/build/smart-contracts/example-contracts/auth) with the [Stellar CLI](/docs/tools/cli/stellar-cli), and set `contractAddress` below to the contract ID that the command prints. The code reads the secret key of a funded testnet account from the `STELLAR_SECRET` environment variable.
-
 ```java
 import org.stellar.sdk.KeyPair;
 import org.stellar.sdk.Network;
@@ -544,12 +569,20 @@ public class Example {
         // Let's see the base64-encoded XDR of the transaction we just built.
         System.out.println("Signed prepared transaction XDR: " + transaction.toEnvelopeXdrBase64());
 
+        // Keep the hash before sending, so that you can look up the transaction even
+        // if the response to `sendTransaction` gets lost.
+        String hash = transaction.hashHex();
+        System.out.println("Transaction hash: " + hash);
+
         // Submit the transaction to the Stellar-RPC server. The RPC server will then
         // submit the transaction into the network for us. Then we will have to wait,
         // polling `getTransaction` until the transaction completes.
         SendTransactionResponse response = sorobanServer.sendTransaction(transaction);
-        if (!SendTransactionResponse.SendTransactionStatus.PENDING.equals(response.getStatus())) {
-            throw new RuntimeException("Sending transaction failed");
+        // PENDING and DUPLICATE mean the network has the transaction.
+        // TRY_AGAIN_LATER and ERROR mean the network did not accept it.
+        if (!SendTransactionResponse.SendTransactionStatus.PENDING.equals(response.getStatus())
+                && !SendTransactionResponse.SendTransactionStatus.DUPLICATE.equals(response.getStatus())) {
+            throw new RuntimeException("Sending transaction failed: " + response.getStatus());
         }
 
         // The transaction can go into a ledger only until its time bound.
@@ -560,7 +593,7 @@ public class Example {
         while (true) {
             System.out.println("Waiting for transaction confirmation...");
             // See if the transaction is complete
-            getTransactionResponse = sorobanServer.getTransaction(response.getHash());
+            getTransactionResponse = sorobanServer.getTransaction(hash);
             if (!GetTransactionResponse.GetTransactionStatus.NOT_FOUND.equals(getTransactionResponse.getStatus())) {
                 break;
             }
@@ -593,20 +626,11 @@ public class Example {
 
 <Tip>
 
-Please go to [the project homepage](https://github.com/rahul-soshte/rs-soroban-client) of Rust Soroban Client Library to learn how to install it.
+This example uses the Rust Soroban Client Library, which the community maintains. Please go to [the project homepage](https://github.com/rahul-soshte/rs-soroban-client) to learn how to install it.
 
 Other examples can be found in the [`examples/`](https://github.com/rahul-soshte/rs-soroban-client/tree/main/examples) folder of the repository.
 
 </Tip>
-
-First, deploy [the example contract](/docs/build/smart-contracts/example-contracts/auth) onto the blockchain using [Stellar CLI](/docs/tools/cli/stellar-cli). If you don't have an `alice` identity yet, create one with `stellar keys generate alice --network testnet --fund`.
-
-```bash
-stellar contract build
-stellar contract deploy --wasm ./target/wasm32v1-none/release/soroban_auth_contract.wasm --source-account alice --network testnet
-```
-
-This will return a contract ID. Set `contract_addr` to it in the following example.
 
 ```rust
 use std::time::Duration;
@@ -640,6 +664,8 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let contract = Contracts::new(contract_addr).unwrap();
     let tx = TransactionBuilder::new(&mut source_account, Networks::testnet(), None)
         .fee(1000u32)
+        // This transaction will be valid for the next 30 seconds
+        .set_timeout(30)?
         .add_operation(contract.call(
             "increment",
             Some(vec![
@@ -663,12 +689,16 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Sign the transaction with the source account
     ptx.sign(&signers);
 
+    // Keep the hash before sending, so that you can look up the transaction even
+    // if the response to `send_transaction` gets lost
+    let hash: String = ptx.hash().iter().map(|b| format!("{b:02x}")).collect();
+    println!(">> Tx hash: {hash}");
+
     println!("> Calling increment on contract {contract_addr}",);
     let response = server.send_transaction(ptx).await?;
+    println!(">> Status: {:?}", response.status);
 
-    let hash = &response.hash;
-    println!(">> Tx hash: {hash}");
-    let counter: u32 = match server.wait_transaction(hash, Duration::from_secs(15)).await {
+    let counter: u32 = match server.wait_transaction(&hash, Duration::from_secs(30)).await {
         Ok(tx_result) if tx_result.status == TransactionStatus::Success => {
             // On success we can extract the returned value
             let (_meta, ret_val) = tx_result.to_result_meta().expect("No result meta");
@@ -677,8 +707,11 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .try_into()
                 .expect("Return value is not u32")
         }
+        Ok(tx_result) if tx_result.status == TransactionStatus::Failed => {
+            return Err(format!("Transaction {hash} failed").into());
+        }
         _ => {
-            return Err("Failed to call increment".into());
+            return Err(format!("Transaction {hash} not confirmed yet. Check again before resending.").into());
         }
     };
     println!(">> Counter: {counter}",);
@@ -690,3 +723,116 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 </Tab>
 </Tabs>
+
+The first run prints the value that the example passes: `3` in Rust, and `5` in the other languages. The counter belongs to the user, so each later run with the same account adds to it.
+
+If the example stops before it knows the result, look up the hash before you send a new transaction. [Submit a transaction to Stellar RPC](/docs/build/guides/transactions/submit-transaction-wait) explains each status that `sendTransaction` returns, and when it is safe to send a new transaction.
+
+## Read a value without sending a transaction {#read}
+
+A function that only reads data returns its value in the simulation. Stop there: you do not sign or send anything, and you do not pay a fee.
+
+[Using an SDK](/docs/build/guides/transactions/simulateTransaction-Deep-Dive#using-an-sdk) in the `simulateTransaction` guide has complete examples in JavaScript, Python, Go, and Java. Each one calls `symbol` on a token contract and decodes the value that it returns.
+
+## When another address signs {#authorization-entries}
+
+In the examples above, `user` is also the transaction's source account. The signature on the transaction therefore authorizes the call too.
+
+If another account is the source, for example a service that pays the fees for its users, the simulation returns an authorization entry with the user's address. The user signs that entry before the service sends the transaction. [Auth-entry signing](/docs/build/guides/transactions/signing-soroban-invocations#method-2-auth-entry-signing) shows how, with code for both sides.
+
+## When a call fails {#failed-calls}
+
+### The simulation fails {#contract-errors}
+
+If the contract returns an error, or the call cannot run, the simulation returns an error and no results. The "prepare" functions in the examples stop there. Nothing is sent, and you do not pay a fee.
+
+For example, a `transfer` of more than the sender's balance on a [Stellar Asset Contract](/docs/tokens/stellar-asset-contract) gives this error:
+
+```text
+HostError: Error(Contract, #10)
+```
+
+`Error(Contract, #10)` is error number 10 of the contract that failed. Each contract defines its own numbers. For a Stellar Asset Contract, they are in [Contract Errors](/docs/tokens/stellar-asset-contract#contract-errors), where 10 is `BalanceError`. For other contracts, look for the enum marked `#[contracterror]` in the code, as in the [errors example](/docs/build/smart-contracts/example-contracts/errors).
+
+### The transaction fails after you send it {#failed-after-sending}
+
+The simulation uses the ledger as it is at that moment. The call can still fail when the network applies the transaction:
+
+| Cause | Operation result code |
+| --- | --- |
+| Another transaction changed the state that the call reads, so the contract returns an error, or the call needs a ledger entry that the simulation did not record. | `INVOKE_HOST_FUNCTION_TRAPPED` |
+| The call uses more resources than the transaction declares. | `INVOKE_HOST_FUNCTION_RESOURCE_LIMIT_EXCEEDED` |
+
+In both cases `getTransaction` returns `FAILED`, and the source account still pays a fee. [Read a failed result](/docs/build/guides/transactions/submit-transaction-wait#read-a-failed-result) has the code that prints the result code and the contract's error.
+
+## Use the JavaScript contract client {#contract-client}
+
+The JavaScript SDK can do most of these steps for you. `Client.from` reads the contract's interface from the network and adds a method to the client for each function. Calling a method builds and simulates the transaction. `signAndSend` then signs it, sends it, and waits for the result.
+
+```js
+import { Keypair, Networks } from "@stellar/stellar-sdk";
+import { Client, basicNodeSigner } from "@stellar/stellar-sdk/contract";
+
+const rpcUrl = "https://soroban-testnet.stellar.org";
+const networkPassphrase = Networks.TESTNET;
+const sourceKeypair = Keypair.fromSecret(process.env.STELLAR_SECRET);
+
+// If you are using a browser, you can pass in `signTransaction` from your
+// wallet extension such as Varial. If you're using Node, you can use
+// `signTransaction` from `basicNodeSigner`.
+const { signTransaction } = basicNodeSigner(sourceKeypair, networkPassphrase);
+
+const client = await Client.from({
+  contractId: "C...", // your deployed instance of the `auth` example contract
+  networkPassphrase,
+  rpcUrl,
+  publicKey: sourceKeypair.publicKey(),
+  signTransaction,
+});
+
+// This builds and simulates an `increment` transaction.
+const incrementTx = await client.increment({
+  user: sourceKeypair.publicKey(), // who needs to sign
+  value: 5, // how much to increment by
+});
+
+// This signs the transaction, sends it, and waits for the result.
+const { result } = await incrementTx.signAndSend();
+
+// The `result` is the new value of the counter.
+console.log("New incremented value:", result);
+```
+
+The client bids the network's minimum inclusion fee unless you set `fee`. To bid more, pass it with the method's arguments: `client.increment({ user, value }, { fee })`.
+
+A method that only reads data needs no signature. Take the value from the `result` of the method call, and do not call `signAndSend`: it throws an error for a read.
+
+If the simulation fails with an error from the contract's `#[contracterror]` enum, `result` is an `Err`. `result.unwrapErr().message` is the doc comment of that error in the contract's code, or an empty string if there is none.
+
+### Deploy an instance from JavaScript {#client-deploy}
+
+`Client.deploy` deploys a new instance of a contract whose Wasm is already on the network. First upload the Wasm, which prints its hash:
+
+```bash
+stellar contract upload --wasm target/wasm32v1-none/release/soroban_auth_contract.wasm --source-account alice --network testnet
+```
+
+Then deploy an instance that uses that hash, with the same setup as above. The `result` is a client for the new contract.
+
+```js
+const deployTx = await Client.deploy(
+  null, // if the contract has a `__constructor` function, its arguments go here
+  {
+    networkPassphrase,
+    rpcUrl,
+    // Replace this with the hash that the upload command printed
+    wasmHash:
+      "bc7d436bab44815c03956b344dc814fac3ef60e9aca34c3a0dfe358fcef7527f",
+    publicKey: sourceKeypair.publicKey(),
+    signTransaction,
+  },
+);
+const { result: newClient } = await deployTx.signAndSend();
+```
+
+For the same steps without the contract client, and in other languages, see [Upload and deploy a smart contract with code](/docs/build/guides/transactions/install-deploy-contract-with-code).
