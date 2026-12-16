@@ -1,13 +1,13 @@
 ---
 title: Delegate Auth
 og:title: "A custom account contract that delegates __check_auth to registered signer contracts."
-og:description: "Learn how to implement modular account auth delegation using CAP-71: get_delegated_signers and delegate_auth in soroban-sdk v27."
+og:description: "Learn how to implement modular account auth delegation using CAP-71 (Protocol 27): get_delegated_signers and delegate_auth in soroban-sdk v27."
 description: A custom account contract that uses CAP-71 auth delegation to forward __check_auth to registered delegate signers.
 ---
 
 This example shows **auth delegation**: a `ModularAccount` contract performs no signature verification itself. Instead, it stores a set of registered signer addresses and, when `__check_auth` is called, forwards the authorization context to whichever of those signers the user attached to the transaction. Each delegate runs its own `__check_auth` independently.
 
-Auth delegation was introduced in Protocol 27 via [CAP-71](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0071.md), and `soroban-sdk` supports it from v27. For a single-key account see the [Simple Account example](/docs/build/smart-contracts/example-contracts/simple-account), and for a multi-sig account with spend-limit policies see the [Complex Account example](/docs/build/smart-contracts/example-contracts/complex-account).
+Auth delegation was introduced in [Protocol 27](/docs/networks/software-versions) via [CAP-71](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0071.md), and `soroban-sdk` supports it from v27. For a single-key account see the [Simple Account example](/docs/build/smart-contracts/example-contracts/simple-account), and for a multi-sig account with spend-limit policies see the [Complex Account example](/docs/build/smart-contracts/example-contracts/complex-account).
 
 <Danger>
 
@@ -16,7 +16,7 @@ Implementing a contract account requires a very good understanding of authentica
 </Danger>
 <Warning>
 
-Simulation works for contract accounts and returns the authorization entry the account must sign, but that entry has no delegates, and the default recording mode doesn't run `__check_auth`. The client adds the delegates to the entry, has each one sign it, then simulates again so the transaction's resources include the account's `__check_auth` and the delegates' checks. [Signing Soroban invocations](/docs/build/guides/transactions/signing-soroban-invocations#method-2-auth-entry-signing) covers signing an entry and simulating again, but not adding delegates.
+Simulation works for contract accounts and returns the authorization entry the account must sign, but that entry has no delegates, and the default recording mode doesn't run `__check_auth`. The client adds the delegates to the entry, has each one sign it, then simulates again so the transaction's resources include the account's `__check_auth` and the delegates' checks. [Signing Soroban invocations](/docs/build/guides/transactions/signing-soroban-invocations#method-2-auth-entry-signing) covers signing an entry and simulating again, but not adding delegates. [Build the Entry from a Client](#build-the-entry-from-a-client) shows how to add the delegates.
 
 </Warning>
 
@@ -168,7 +168,7 @@ Each allowed delegate address is persisted individually at deployment. A product
 type Signature = ();
 ```
 
-`ModularAccount` verifies no signature of its own — it relies entirely on its delegates. Setting `Signature = ()` tells the Soroban host that no signature data needs to be passed to `__check_auth`. The user's wallet still builds a full `SorobanAddressCredentialsWithDelegates` auth entry (see the test), but the account-level signature field is empty.
+`ModularAccount` verifies no signature of its own — it relies entirely on its delegates. Setting `Signature = ()` tells the Soroban host that no signature data needs to be passed to `__check_auth`. The user's wallet still builds a full `SorobanAddressCredentialsWithDelegates` auth entry (see the test and [Build the Entry from a Client](#build-the-entry-from-a-client)), but the account-level signature field is empty.
 
 ### `__check_auth`: get → verify → forward {#\_\_check_auth-get--verify--forward}
 
@@ -194,6 +194,17 @@ Two methods on `env.custom_account()` drive delegation. Both may only be called 
 
 - **`get_delegated_signers() -> Vec<Address>`** returns the delegate addresses the user attached to the transaction's auth entry. These are unsanitized user input — the contract must verify each one is registered before forwarding.
 - **`delegate_auth(&address)`** forwards the current `__check_auth` authorization context to `address`. If the delegate is a contract, the host calls its `__check_auth`. Unlike `require_auth`, this does not require a separate auth entry for the delegate in the transaction. Delegation is nestable: a delegate may further delegate.
+
+Every delegate signs the same payload: the hash of the entry's preimage, which carries the account's address. `delegate_auth` checks a delegate that is a Stellar account against that payload with the signature the entry holds for it, and calls a delegate that is a contract with the payload, that signature and the account's authorization contexts. A contract delegate therefore receives the contexts of the account's authorization, not its own: one that keeps a running total in `__check_auth` also counts the calls authorized for every account that delegates to it. In a test, the `__check_auth` of a delegate contract received the context of a call to another contract, authorized for the modular account.
+
+The host enforces these rules on the delegates. Each raises `Error(Auth, InvalidInput)` with the message in the table. The first two are checked when the host loads the entry, and the entry is refused with that error. The last two are broken inside `__check_auth`, so a `try_` call returns `Error(Context, InvalidAction)` and, by the host's code, a plain call fails with `Error(Auth, InvalidAction)`, and the `InvalidInput` error and its message appear only in the diagnostic events:
+
+| Rule | Error message when broken |
+| --- | --- |
+| The entry lists the delegates in ascending order of address. The host checks this when it loads the entry. | `delegated signer addresses are not in sorted order` |
+| The entry lists each address once. The host checks this when it loads the entry. | `delegated signers contain duplicate address` |
+| `__check_auth` calls `delegate_auth` once per address in one check. | `delegate_account_auth has already been called for address, but it may only be called once` |
+| `__check_auth` calls `delegate_auth` only for an address the entry lists. | `delegated signer has not provided a signature`; when the entry's credentials are not the kind that carries delegates: `no delegated signers were provided, but delegate_account_auth was called for address` |
 
 The example first rejects an empty delegate list — since the account verifies no signature of its own, forwarding to nobody would leave it effectively unauthenticated. It then makes two passes: first it validates all delegates, then it forwards to each. This ensures that an invalid delegate causes the whole check to fail before any forwarding occurs.
 
@@ -239,13 +250,80 @@ After the call, the test asserts two things:
 1. `env.auths()` shows only the account authorizing `protected` — delegating to `DelegateAccount` is not recorded as a separate top-level authorization.
 2. `DelegateAccount`'s `ApprovedContexts` storage contains the same contract context, confirming the delegation actually reached it.
 
-Two further tests cover the rejection paths: `test_unknown_delegate_is_rejected` attaches a delegate the account never registered, and `test_empty_delegates_is_rejected` attaches none at all. In both, `Protected::protected` fails. The caller only sees a generic error, because the account's own error code does not propagate to the return value. A `try_` call, as in these tests, returns `Error(Context, InvalidAction)`. A plain call panics with `Error(Auth, InvalidAction)`. To assert the account rejected the call for its own reason, the tests read the host's diagnostic events with `env.host().get_diagnostic_events()` and match the recorded `Error(Contract, #n)` — `UnknownDelegate` and `InsufficientDelegates` respectively.
+Two further tests cover the rejection paths: `test_unknown_delegate_is_rejected` attaches a delegate the account never registered, and `test_empty_delegates_is_rejected` attaches none at all. In both, `Protected::protected` fails. The caller only sees a generic error, because the account's own error code does not propagate to the return value. A `try_` call, as in these tests, returns `Error(Context, InvalidAction)`. A plain call panics with `Error(Auth, InvalidAction)`. The host turns a failed `__check_auth` into `Error(Auth, InvalidAction)` when the failure is an error a contract could recover from (running out of budget is not one, and that error reaches the caller as it is). To assert the account rejected the call for its own reason, the tests read the host's diagnostic events with `env.host().get_diagnostic_events()` and match the recorded `Error(Contract, #n)` — `UnknownDelegate` and `InsufficientDelegates` respectively.
 
 <Note>
 
 Testing delegated auth via `env.try_invoke_contract_check_auth` is not supported. Use `env.set_auths` with `SorobanAddressCredentialsWithDelegates` and a wrapper contract call instead, as shown in the test.
 
 </Note>
+
+## Build the Entry from a Client {#build-the-entry-from-a-client}
+
+The test builds the entry by hand. A client starts from simulation, which returns the account's entry with address credentials and no delegates, since the delegates are the client's choice. The client then:
+
+1. wraps the entry with `buildWithDelegatesEntry`, naming the delegates; the SDK sorts them by address;
+2. has each delegate sign the entry with `authorizeEntry`, passing the delegate's address so that the signature goes to its own place in the entry;
+3. puts the signed entry in the operation and simulates again, so that the host runs `__check_auth` and the delegates' checks and returns the resources they use.
+
+```js
+import {
+  Operation,
+  TransactionBuilder,
+  authorizeEntry,
+  buildWithDelegatesEntry,
+  rpc,
+} from "@stellar/stellar-sdk";
+
+// `tx` calls a contract that requires the modular account's authorization.
+// `delegates` are the keypairs of registered signers that approve the call.
+export async function signWithDelegates(
+  server,
+  tx,
+  delegates,
+  networkPassphrase,
+) {
+  // 1. Simulate. The account's entry comes back without delegates.
+  const sim = await server.simulateTransaction(tx);
+  if (!rpc.Api.isSimulationSuccess(sim)) throw new Error(sim.error);
+  const [entry] = sim.result.auth;
+  const validUntil = sim.latestLedger + 100;
+
+  // 2. Wrap the entry and name the delegates. The SDK sorts them by address.
+  let signed = buildWithDelegatesEntry({
+    entry,
+    validUntilLedgerSeq: validUntil,
+    delegates: delegates.map((kp) => ({ address: kp.publicKey() })),
+  });
+
+  // 3. Each delegate signs the same payload; the signature goes to its own node.
+  for (const kp of delegates) {
+    signed = await authorizeEntry(
+      signed,
+      kp,
+      validUntil,
+      networkPassphrase,
+      kp.publicKey(),
+    );
+  }
+
+  // 4. Put the signed entry in the operation and simulate again.
+  const op = tx.operations[0];
+  const withAuth = TransactionBuilder.cloneFrom(tx)
+    .clearOperations()
+    .addOperation(
+      Operation.invokeHostFunction({ func: op.func, auth: [signed] }),
+    )
+    .build();
+  const sim2 = await server.simulateTransaction(withAuth);
+  if (!rpc.Api.isSimulationSuccess(sim2)) throw new Error(sim2.error);
+  return rpc.assembleTransaction(withAuth, sim2).build();
+}
+```
+
+The function returns the assembled transaction, which the fee payer signs and sends. A signer whose key is not in the client signs the payload that `buildAuthorizationEntryPreimage` returns for the wrapped entry: the hash of that preimage. The block ran on testnet with `@stellar/stellar-sdk` 17.4.0 against this example deployed with two Stellar accounts as its delegates, for a native XLM transfer out of the account; with a delegate the account never registered, the second simulation fails with `Error(Auth, InvalidAction)`.
+
+For a delegate that is a contract, pass `authorizeEntry` a callback in place of the keypair, with the contract's address as the last argument. The callback receives the preimage and the payload, and returns `{ signatureScVal }`: the value the delegate's `__check_auth` takes as its signature, which the SDK writes into the delegate's place as it is. On testnet, with a contract delegate whose `__check_auth` verifies its owner's ed25519 signature of the payload as `BytesN<64>`, the transfer passed with that signature as bytes; with the delegate's signature left void, or made by another key, the second simulation failed with `Error(Auth, InvalidAction)`.
 
 ## Build the Contract
 
@@ -263,5 +341,6 @@ target/wasm32v1-none/release/soroban_modular_account_contract.wasm
 
 - [Simple Account example](./simple-account) — the minimal single-key baseline.
 - [Complex Account example](./complex-account) — multisig and spend-limit policies.
+- [ML-DSA Account example](/docs/build/smart-contracts/example-contracts/ml-dsa-account) — a single-key account with a post-quantum ML-DSA-65 key.
 - [CAP-71 specification](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0071.md) — the protocol change that introduced auth delegation.
 - [`CustomAccount` API docs](https://docs.rs/soroban-sdk/latest/soroban_sdk/custom_account/struct.CustomAccount.html) — reference for `get_delegated_signers` and `delegate_auth`.

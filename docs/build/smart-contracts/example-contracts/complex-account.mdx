@@ -59,7 +59,7 @@ Account contracts implement a special function `__check_auth` that takes the sig
 
 This example contract uses ed25519 keys for signature verification and supports multiple equally weighted signers. It also implements a policy that allows setting per-token limits on transfers. The token can be spent beyond the limit only if every signature is provided.
 
-For example, the user may initialize this contract with 2 keys and introduce 100 USDC spend limit. This way they can use a single key to sign their contract invocations and be sure that no single authorization they sign spends more than 100 USDC. The limit isn't a total for the transaction: one transaction can carry several authorizations from the account, and each one starts from the full limit.
+For example, the user may initialize this contract with 2 keys and introduce 100 USDC spend limit. This way they can use a single key to sign their contract invocations and be sure that no single authorization they sign spends more than 100 USDC. The limit isn't a total for the transaction: one transaction can carry several authorizations from the account, and each one starts from the full limit, as [What the spend limit covers](#what-the-spend-limit-covers) explains.
 
 ### Initialization
 
@@ -99,7 +99,7 @@ This account contract needs to work with the public keys explicitly. Here we ini
 
 We use constructor in order to ensure that the contract instance is created and initialized atomically (without constructor there is a risk that someone frontruns the initialization of the contract and sets their own public keys).
 
-### Policy modification
+### Policy modification {#policy-modification}
 
 ```rust
 #[contractimpl]
@@ -126,6 +126,8 @@ impl AccountContract {
 ```
 
 This function allows users to set and modify the per-token spend limit described above. The neat trick here is that `require_auth` can be used for the `current_contract_address()`, i.e. the account contract may be used to verify authorization for its own administrative functions. This way there is no need to write duplicate authorization and authentication logic.
+
+This works because of the one exception to the host's refusal of re-entry: the host's own call to the `__check_auth` of the contract account that is running at that moment. `add_limit` is running when it calls `require_auth` on its own address, so the host may call back into the same contract's `__check_auth`; any other call into a contract already on the call stack fails.
 
 ### `__check_auth`
 
@@ -219,9 +221,11 @@ impl CustomAccountInterface for AccountContract {
 
 `__check_auth` is a special function that account contracts implement. It will be called by the Soroban environment every time `require_auth` or `require_auth_for_args` is called for the address of the account contract.
 
+`__check_auth` runs inside every transaction the account authorizes, and its work counts toward that transaction's resources and fee. On the SDK's test host (soroban-env-host 30.0.1), a token transfer of 10 units, with this account registered from its Wasm and a limit set, took 238,005 CPU instructions with the authorization mocked, about 1.47 million when this account checked one signature, and about 2.22 million when it checked two; these two counts come from one run, and they change with the keys and the credential type. Keep the work in `__check_auth` to what the policy needs.
+
 Here it is implemented in two steps. First, authentication is performed using the signature payload and a vector of signatures. Second, authorization policy is enforced using the `auth_context` vector. This vector contains all the contract calls that are being authorized by the provided signatures.
 
-`__check_auth` is a reserved function and can only be called by the Soroban environment in response to a call to `require_auth`. Any direct call to `__check_auth` will fail. This makes it safe to write to the account contract storage from `__check_auth`, as it's guaranteed to not be called in unexpected context. For example, an account could write a running total of its spending from `__check_auth` without worrying that a bad actor will exhaust the limit by calling `__check_auth` directly. This example doesn't do that: it tracks the remaining limit only within one `__check_auth` call.
+`__check_auth` is a reserved function and can only be called by the Soroban environment in response to a call to `require_auth`. Any direct call to `__check_auth` will fail. This makes it safe to write to the account contract storage from `__check_auth`, as it's guaranteed to not be called in unexpected context. For example, an account could write a running total of its spending from `__check_auth` without worrying that a bad actor will exhaust the limit by calling `__check_auth` directly. This example doesn't do that: it tracks the remaining limit only within one `__check_auth` call, as [What the spend limit covers](#what-the-spend-limit-covers) shows.
 
 ### Authentication
 
@@ -257,6 +261,8 @@ fn authenticate(
 ```
 
 Authentication here simply checks that the provided signatures are valid given the payload and also that they belong to the signers of this account contract.
+
+The client builds that signature: it hashes the preimage of the authorization entry, signs the hash with each key, and puts the signatures, sorted by public key, in the entry's credentials as a `Vec<AccSignature>`. [Signing Soroban invocations](/docs/build/guides/transactions/signing-soroban-invocations#auth-entry-structure) covers the entry and its preimage.
 
 ### Authorization policy
 
@@ -347,6 +353,28 @@ fn verify_authorization_policy(
 ```
 
 Then we check for the standard token function names and verify that for these function we don't exceed the spending limits.
+
+### What the spend limit covers {#what-the-spend-limit-covers}
+
+The limit applies to each authorization on its own. `spend_left_per_token` is created empty in every `__check_auth` call and never written to storage, so the token calls covered by one authorization share the limit, and the next authorization starts again from the full limit that `add_limit` stored.
+
+In tests on the SDK's test host, with a limit of 1,000 and authorization entries signed by one of two keys:
+
+- one authorization covering transfers of 600 and 600 is refused with `NotEnoughSigners`, and one covering 600 and 400 passes;
+- two transfers of 600, each in its own transaction and authorization, both pass, so the one key moves 1,200;
+- one call that makes two transfers of 600 with two authorizations passes, so one transaction moves 1,200;
+- a transfer of 1,001 is refused.
+
+```text
+transfer 600 signed by one of two signers: Ok(Ok(()))
+transfer 600 again, signed by the same signer: Ok(Ok(()))
+recipient balance: 1200
+transfer 1001 signed by one signer: Err(Ok(Error(Context, InvalidAction)))
+```
+
+To cap what a key spends over time, write the amount spent to storage from `__check_auth`, keyed by the period it belongs to, and check new spending against it: the host calls `__check_auth` only to verify an authorization, so no caller can change that total directly. [Advanced contract account patterns](/docs/build/guides/contract-accounts/advanced-patterns#spend-limits) describes the pattern. Count only the calls made for this account: when another account delegates to this one, the host also calls this account's `__check_auth`, with the contexts of the other account's authorization ([Delegate Auth](/docs/build/smart-contracts/example-contracts/delegate-auth) shows it), and the example's policy does not check that the `from` argument of a transfer is its own address.
+
+The policy reads the amount as the third argument (`args.get(2)`), which fits `transfer(from, to, amount)` and `approve(from, spender, amount, live_until_ledger)`. The token interface's `burn(from, amount)` has two arguments, so for a token with a limit, a `burn` signed by fewer than all signers traps in `__check_auth` whatever the amount: in the tests, a `burn` of 10 signed by one key failed, and the same `burn` signed by both keys passed. A policy that covers `burn` reads its amount as the second argument.
 
 ### Tests
 

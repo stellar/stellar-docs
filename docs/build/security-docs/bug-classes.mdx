@@ -1,0 +1,131 @@
+---
+title: Bug Classes of a Stellar Smart Contract
+sidebarTitle: Bug Classes
+description: "The bug classes a review of a Stellar smart contract checks, from a missing require_auth to an expired entry, each with its cause, its fix and the page that states the rule."
+---
+
+This page lists the bug classes to look for when you review a Stellar smart contract. Each row gives the class, its cause on Stellar, the fix, and a page that states the rule, where one does. The first table lists what the host rules out, so a review spends no time on those classes; the [review checklist](#review-checklist) at the end turns the rows into questions.
+
+<Info>
+
+**Error texts and test results on this page: soroban-sdk 30.0.0, soroban-env-host 30.0.1 and stellar-cli 30.0.1, on the SDK's test host, checked on 2026-12-03.**
+
+</Info>
+
+## What the host rules out {#host-guarantees}
+
+The Soroban host, the software that runs contracts, enforces these rules for every contract.
+
+| Rule | What it means for a review | Rule stated in |
+| --- | --- | --- |
+| A call into a contract already on the call stack is refused | The host checks every contract call against the call stack and refuses a call back into a contract already on it, at any depth, with `Error(Context, InvalidAction)`, "Contract re-entry is not allowed" (soroban-env-host 29.0.1 and 30.0.1, `src/host/frame.rs`). No contract can opt in. The one exception is a call the host makes: when a contract that is a contract account calls `require_auth` on its own address, the host runs that contract's `__check_auth` while the contract is still running (soroban-env-host 29.0.1 and 30.0.1, `src/builtin_contracts/account_contract.rs`). Calls across several contracts of one protocol are a class of their own ([below](#calls)). | [Policy modification](/docs/build/smart-contracts/example-contracts/complex-account#policy-modification) |
+| A failed call fails its caller and is undone | A call that fails, made without `try_`, fails the calling contract too, and every write made earlier in the call, a token transfer included, is rolled back. A `try_` call returns a `Result` the caller must handle. Running out of CPU instructions or memory is never returned to a `try_` caller: the whole transaction fails. | [Handling responses](/docs/build/guides/conventions/cross-contract#handling-responses) |
+| The host checks authorization entries | For an authorization entry signed for an address, the host consumes the entry's nonce so it can't be used twice, refuses the entry after its expiration ledger, and checks the signature over a payload that includes the network: the host verifies the signature of a Stellar account itself, and for a contract account it runs that account's `__check_auth`, which decides what a valid signature is. | [Authorization](/docs/learn/fundamentals/contract-development/authorization), "`require_auth` implementation details" |
+| A contract's storage belongs to that contract | A call always runs the called contract's code against the called contract's own storage, and a contract reads and writes only the entries under its own address. No host function or SDK call removes a contract instance. | [Access Control](/docs/learn/fundamentals/contract-development/storage/persisting-data#access-control) |
+
+## Authorization {#authorization}
+
+A function takes the address that acts as an argument, or reads it from storage, and each check is a `require_auth()` call you write. [Authorization](/docs/learn/fundamentals/contract-development/authorization) explains the model.
+
+| Class | Cause on Stellar | Fix | Rule stated in |
+| --- | --- | --- | --- |
+| A missing check on an address argument | A function that moves funds for an address it takes as an argument, without `require_auth()` on that address, runs for any caller with no signature at all. | Call `require_auth()` on the address whose funds or entries the function changes. | [Authorization](/docs/learn/fundamentals/contract-development/authorization), "When to `require_auth`" |
+| A missing owner check | An owner check is a call the function makes: it reads the stored owner and calls `require_auth()` on it, and a call authorized by anyone else then fails with `Error(Auth, InvalidAction)` (test host, soroban-sdk 30.0.0). | Read the owner from storage and call `require_auth()` on it in every owner-only function. | [Authorization](/docs/learn/fundamentals/contract-development/authorization), "Contract storage" |
+| A helper exported by mistake | Every `pub fn` in a `#[contractimpl]` block is an entry point, and so is each default method of a trait implemented with `#[contractimpl(contracttrait)]`. | Keep internal functions private, or outside the `#[contractimpl]` block. | [`contractimpl`](https://docs.rs/soroban-sdk/30.0.0/soroban_sdk/attr.contractimpl.html) and [`contracttrait`](https://docs.rs/soroban-sdk/30.0.0/soroban_sdk/attr.contracttrait.html) |
+| A user's token authorization used outside its call | An authorization entry is not tied to the transaction that carries it: whoever holds it can submit it until its expiration ledger. When the function that pulls a user's tokens does not call `require_auth()` on the user, the user's entry covers the token `transfer` alone and also authorizes that `transfer` called directly. | Call `require_auth()` on the user in the function that pulls the tokens, so the `transfer` sits under the call the user signs. | [Authorization](/docs/learn/fundamentals/contract-development/authorization), "When to `require_auth`" |
+| Arguments the signer did not sign | With `require_auth_for_args`, whoever submits the signer's entry chooses every argument the values leave out. | Pass every argument the signer cares about. | [`require_auth_for_args()`](/docs/build/guides/testing/test-contract-auth#require-auth-for-args) |
+| The same address checked twice | A second `require_auth` on the same `Address` object in one invocation fails in recording mode, which `mock_all_auths()` and default simulation use, with `Error(Auth, ExistingValue)`. | Keep the check in the entry point and call internal functions that do not check again. Removing the entry point's check instead leaves the function open to anyone once the helper stops checking. | [Duplicate Addresses](/docs/learn/fundamentals/contract-development/authorization#duplicate-addresses) |
+| An amount fixed when the user signs | The user signs the token amount that simulation computed, so a state change before the transaction applies makes the token `transfer` fail with `Error(Auth, InvalidAction)`. | Take the amount as an argument the user signs. Where the amount can't be known when the user signs, take a maximum, then either transfer that maximum and return the difference, or pull the amount with `transfer_from` against an allowance the user approved beforehand. A maximum the contract only checks still fails, since the signed `transfer` fixes the amount. | [Amounts the contract computes](/docs/build/guides/auth/contract-authorization#computed-amounts) |
+| A contract's own tokens pulled by its callee | The token sees the callee as its caller, so the pull fails with `Error(Auth, InvalidAction)` unless the contract calls `authorize_as_current_contract` first, and that covers the next call only. | Call `authorize_as_current_contract` before each such call, in a function that first checks who calls it. | [A contract whose callee acts for it](/docs/build/guides/auth/contract-authorization#callee-acts) |
+| A contract account's code run mid-call | The first `require_auth` for a contract account runs that account's `__check_auth`, code you do not control. | Call `require_auth` for each address before the first write. | [Contract Account](/docs/learn/fundamentals/contract-development/authorization#contract-account) |
+| A signature the contract verifies itself | The host's nonce and expiration ledger cover authorization entries only, so for a signature the contract checks with a cryptographic function, replay protection is the contract's. `secp256k1_recover` refuses a signature whose `s` is in the upper half of the curve order, and fails the call on a signature it can't recover. | Bind each signature to a nonce, an expiry, the network, the contract, and the function and arguments it authorizes. |  |
+| A test that passes with no check | Under `mock_all_auths()`, a function with no `require_auth` passes the same test as the fixed one. | Assert `env.auths()` after each call. | [What `mock_all_auths()` does not check](/docs/build/guides/testing/test-contract-auth#mock-all-auths) |
+
+## Initialization and upgrades {#upgrades}
+
+A contract replaces its own code in place, through an entry point it exports, and keeps its address and its stored entries.
+
+| Class | Cause on Stellar | Fix | Rule stated in |
+| --- | --- | --- | --- |
+| An `initialize` anyone can call first | A separate `initialize` with no authorization check, called after deployment, lets whoever calls it first choose the admin. | Set the admin in `__constructor`, which runs when the contract is created, in the same deployment. | [Initialization](/docs/build/smart-contracts/example-contracts/complex-account#initialization) |
+| An unprotected upgrade | The `upgrade` entry point replaces the contract's code with `update_current_contract`; without a check, anyone can replace it. | Call `require_auth()` on a stored admin in `upgrade`. | [How it works](/docs/build/guides/conventions/upgrading-contracts#how-it-works) |
+| A migration anyone can run, or run twice | Without a check of its own, a `migrate` function runs for anyone, and it runs again on a second call. | Check the admin in `migrate` as `upgrade` does, and refuse a second run by a schema version the contract stores. |  |
+| An upgrade that changes the stored layout | Nothing checks the stored layout on upgrade. New code reading a stored `#[contracttype]` struct reads an added `Option` field as `None`, and fails the read for an added field of another type, unless that type accepts a void value as `()` does. | Record the version each entry was written with, and read every entry with version awareness, so new code converts an entry in the old layout when it reads it. A versioned enum works only for entries stored as that enum from the first version; a contract whose entries are plain structs uses a version marker. | [Migrate contract storage data when upgrading data structures](/docs/build/guides/storage/migrate-contract-storage) |
+| An upgrade that removes the upgrade path | The `upgrade` entry point is part of the code it replaces, so a new version without one can't replace its code again. | Keep an `upgrade` entry point in every new version, unless the contract is meant never to change again. |  |
+| Code controlled by another contract | Since Protocol 28, a contract can run the Wasm that an executable reference points to; the reference's owner controls the code of every contract that uses it, and the entry that holds the reference can never be deleted. | Deploy on an executable reference only when you would trust its owner as the contract's admin. | [The data flow of a contract system](/docs/build/security-docs/threat-modeling/threat-modeling-how-to#contract-data-flow) |
+
+## Arithmetic {#arithmetic}
+
+A contract computes with Rust's integer types, and token amounts are `i128`.
+
+| Class | Cause on Stellar | Fix | Rule stated in |
+| --- | --- | --- | --- |
+| Overflow | `stellar contract build` refuses a release profile without `overflow-checks = true`, and with the checks on, an overflow fails the call. | Build with `stellar contract build`, and keep `overflow-checks = true` in the release profile and in every other place that can set it, such as a package profile or `.cargo/config.toml`. Convert between integer types with `try_from`, since a cast with `as` wraps. | [Overflow](/docs/learn/fundamentals/contract-development/types/integer-arithmetic#overflow) |
+| A product that overflows | Two `i128` amounts multiplied can overflow before the division brings the result back into range, and the call fails. | Widen to `U256` inside the calculation, and keep the amount `i128` in storage and in the interface. | [Multiply, then divide](/docs/learn/fundamentals/contract-development/types/integer-arithmetic#multiply-then-divide) |
+| Rounding and precision loss | Integer division rounds toward zero, and dividing before multiplying returns a smaller value where the result rounds down. | Multiply before dividing, and choose which way each result rounds. | [Division and rounding](/docs/learn/fundamentals/contract-development/types/integer-arithmetic#division) |
+| A scale constant with the wrong decimals | A Stellar asset amount has seven decimal places, and the Stellar Asset Contract's `decimals()` returns 7 for every classic asset, XLM included. | Read each token's `decimals()` instead of assuming one value. | [Amounts](/docs/build/guides/tokens/stellar-asset-contract#amounts) |
+
+## Storage and lifetimes {#storage}
+
+Each entry a contract stores has a lifetime that ends unless someone extends it.
+
+| Class | Cause on Stellar | Fix | Rule stated in |
+| --- | --- | --- | --- |
+| A secret stored by a contract | All contract data is public: RPC's `getLedgerEntries` returns any contract data entry. | Keep secrets off the ledger. | [`getLedgerEntries`](/docs/data/apis/rpc/api-reference/methods/getLedgerEntries) |
+| Two key enums that write one entry | A variant of a `#[contracttype]` enum is encoded as its name and its fields, with no enum name, so two key enums with a variant of the same name and the same field types, such as `Owner` or `Balance(Address)`, write the same entry. | Keep one key enum per contract, or give each variant a name no other key enum uses. | [Enum (Unit and Tuple Variants)](/docs/learn/fundamentals/contract-development/types/custom-types#enum-unit-and-tuple-variants) |
+| Data that lapses | When its lifetime ends, a temporary entry is deleted and a persistent or instance entry is archived until a transaction restores it, at that transaction's fee payer's cost. Reading or writing an entry does not extend its lifetime. | Extend the lifetime of every entry the contract needs. | [What has to stay alive](/docs/build/guides/archival/keep-data-alive#what-to-extend) |
+| A missing entry read as a default | An expired temporary entry reads as absent, so a replay guard that reads a missing mark as "unused" accepts the same nonce again once the mark expires. | Keep a mark that must outlast what it guards in persistent storage, or in temporary storage with a lifetime that reaches the expiry of what it guards. | [What a missing entry means](/docs/build/guides/storage/storage-strategies#missing-entry) |
+| A lifetime used as a deadline | Any account can extend any entry's lifetime, with no authorization. | Store the deadline in the entry's value and check it. | [Three ways to extend](/docs/build/guides/archival/keep-data-alive#ways-to-extend) |
+
+## Calls between contracts {#calls}
+
+A call to a contract you did not write runs code you do not control.
+
+| Class | Cause on Stellar | Fix | Rule stated in |
+| --- | --- | --- | --- |
+| State read half-written across contracts | While a contract is in the middle of a call, any contract not on the call stack still runs, another contract of the same protocol included, and can read what the first contract already wrote elsewhere, such as a token balance. In a test, a pool paid out 400 of its 1,000 tokens and called a contract the user named before burning the shares; during that call a second contract of the protocol computed a price of 600, where the pool's price was 1,000 before and after. | Finish every write, in this contract and in the others, before you call a contract you do not control. |  |
+| A failed `try_` call read as one cause | Under `try_`, every recoverable host error inside the callee arrives as one value: `Error(Context, InvalidAction)`, or `InvokeError::Abort` for a callee with an error enum. | Treat either as an unknown failure, never as a specific cause. | [Recoverable and Non-Recoverable Errors](/docs/learn/fundamentals/contract-development/contract-interactions/overview#recoverable-and-non-recoverable-errors) |
+
+## Resource limits {#limits}
+
+Every transaction runs under limits that the network sets, each metered on its own: CPU instructions, memory, entries and bytes read and written, transaction size, and events and return value. [Per-transaction limits](/docs/networks/resource-limits-fees#transaction-limits) gives the current values.
+
+| Class | Cause on Stellar | Fix | Rule stated in |
+| --- | --- | --- | --- |
+| A loop over data that anyone can grow | A loop over a growing list reaches a per-transaction limit, and can reach the limit on entries written, bytes written or event size before the CPU limit; the call then fails. A contract can't read how much of a limit is left. | Cap the size of every list a caller can grow when an item is added, or store the list across several entries and process it in pages of a fixed size, one page per call. Reject an argument that is too large. | [Patterns that hit a limit](/docs/build/guides/fees/resource-limits#limit-patterns) |
+| Deep call chains | Each contract on the call stack holds its own Wasm memory against the transaction's memory limit, and the host refuses a call past its call depth limit with `Error(Context, ExceededLimit)`. | Test the deepest call path the contract allows. | [Call depth and memory](/docs/build/guides/fees/resource-limits#call-depth) |
+
+## Tokens and payouts {#tokens}
+
+A contract moves tokens by calling the token's contract, and a failed `transfer` fails the contract that called it.
+
+| Class | Cause on Stellar | Fix | Rule stated in |
+| --- | --- | --- | --- |
+| A payout that blocks every other payout | A transfer of an issued asset to an account without a [trustline](/docs/learn/fundamentals/stellar-data-structures/accounts#trustlines) for it, or to an account that does not exist, fails with `Error(Contract, #13)`, and the whole call fails, earlier payouts included. | Record each amount and let each recipient claim it. | [One failed transfer stops every payout](/docs/build/guides/tokens/pay-out-from-a-contract#whole-call) |
+| A token balance used as a record | Anyone can transfer tokens to a contract's address; its balance rises and none of its functions runs. | Keep internal accounting of what the contract's own functions received. | [Receive tokens](/docs/build/guides/tokens/stellar-asset-contract#receive) |
+| An allowance changed while it is in use | `approve` replaces the current allowance, so the spender can spend the current allowance before the new one is set, and so spend more than intended. | Set the allowance to 0 and confirm none of it was spent before setting a new amount. | [Allowances](/docs/tokens/token-interface#allowances) |
+
+## Ordering, time and randomness {#ordering}
+
+A transaction's place in a ledger, the ledger's time and the host's pseudo-random numbers are all outside a contract's control.
+
+| Class | Cause on Stellar | Fix | Rule stated in |
+| --- | --- | --- | --- |
+| A price-dependent call placed after another | No sender chooses its transaction's place in a ledger. When a ledger is full, a higher inclusion fee wins a place in it, though never an earlier place in the order in which the ledger's transactions apply. | Take a bound, such as a minimum amount out, and a deadline from the caller. | [Transaction Lifecycle](/docs/learn/fundamentals/transactions/transaction-lifecycle) |
+| A check that expects time to move | Contracts see time in whole seconds, and from Protocol 30 two consecutive ledgers can show a contract the same timestamp. | Never assume a ledger's timestamp is greater than the previous ledger's: two ledgers can share one. | [CAP-88](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/core/cap-0088.md#L231-L233) |
+| Randomness an attacker can predict | The SDK calls the pseudo-random generator `env.prng()` "not suitable for security-sensitive work". | Keep `env.prng()` out of any outcome someone can profit from predicting. | [`Env::prng`](https://docs.rs/soroban-sdk/30.0.0/soroban_sdk/struct.Env.html#method.prng) |
+
+## Review checklist {#review-checklist}
+
+Answer each question for the contract under review; a "no" is a finding unless the question says otherwise, and the section each question names gives the cause and the fix.
+
+- **Exports:** is every `pub fn` in a `#[contractimpl]` block meant to be an entry point ([authorization](#authorization))?
+- **Authorization:** does every entry point, and each of the contract's tests, hold up against the rows under [authorization](#authorization)?
+- **Upgrades:** does an authorization check restrict who may set the admin, upgrade and migrate? Does every new version keep an `upgrade` entry point, unless the contract is meant never to change again, and after an upgrade that changes the stored layout, does the contract read every entry with version awareness ([initialization and upgrades](#upgrades))? Would you trust the owner of each executable reference the contract runs as its admin?
+- **Arithmetic:** is the contract built with `stellar contract build` and `overflow-checks = true`, does each product of two amounts widen to `U256`, and does each division come after the multiplication ([arithmetic](#arithmetic))? Does each conversion between tokens read their `decimals()`?
+- **Keys:** does the contract use one key enum, or variant names that no other key enum shares ([storage and lifetimes](#storage))?
+- **Lifetimes:** is every entry the contract needs extended, does each mark that guards against replay outlast what it guards, in persistent storage or in temporary storage with a lifetime that reaches the signature's expiry, and does every deadline sit in a stored value ([storage and lifetimes](#storage))? Does the contract keep secrets off the ledger?
+- **Calls to other contracts:** does every write finish before a call into a contract you do not control, and is each failed `try_` call treated as an unknown failure ([calls between contracts](#calls))?
+- **Loops and depth:** is every list a caller can grow capped, or stored across several entries and processed in pages of a fixed size, is every argument that sets a loop's length bounded, and is the deepest call path tested ([resource limits](#limits))?
+- **Tokens:** does a payout to many recipients record amounts to claim, and does the contract keep its own accounting in place of its token balance ([tokens and payouts](#tokens))?
+- **Ordering and time:** does each call whose result depends on a price take a bound and a deadline from the caller, does no check assume a ledger's timestamp is greater than the previous ledger's, and is `env.prng()` kept out of outcomes worth predicting ([ordering, time and randomness](#ordering))?
