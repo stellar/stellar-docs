@@ -64,8 +64,6 @@ If you have questions, feel free to ask in the [Stellar Developer Discord](https
 
 [![Open in Codespaces](https://github.com/codespaces/badge.svg)][open-in-github-codespaces]
 
-[![Open in Codeanywhere](https://codeanywhere.com/img/open-in-codeanywhere-btn.svg)][open-in-code-anywhere]
-
 ### Prerequisites
 
 To work on the documentation, you'll need:
@@ -222,4 +220,3 @@ documentation][mintlify-code] for titles, line highlighting, and other options.
 [tutorial]: https://www.markdowntutorial.com/
 [guide]: https://www.markdownguide.org/
 [open-in-github-codespaces]: https://github.com/codespaces/new?repo=stellar/stellar-docs&editor=web
-[open-in-code-anywhere]: https://app.codeanywhere.com/#https://github.com/stellar/stellar-docs

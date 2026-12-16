@@ -3,7 +3,7 @@ name: zk-proofs
 description: Zero-knowledge proofs and privacy patterns on Stellar. Covers Groth16 verification in smart contracts via BLS12-381 host functions (CAP-59), the BN254 + Poseidon host functions (CAP-74/75), and concrete toolchain walkthroughs for Circom, Noir, and RISC Zero. Use when building privacy-preserving applications, ZK-verifier contracts, or wiring a proving toolchain to Stellar.
 user-invocable: true
 argument-hint: "[zk task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/9098e8ba24de3299cda24b21bb5cb80aa1cb5d2b/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/92434af940354a671979c17f89471ee24432dfab/skills
 ---
 
 # Zero-Knowledge Proofs & Privacy
@@ -238,7 +238,7 @@ For Merkle-tree commitments (privacy pools, allowlists): CAP-0075 (Protocol 25+)
 
 - Unit: input domain validation, replay protection, event correctness, malformed/tampered proof rejection (negative paths are the important ones)
 - Integration: full prove → submit → verify → state-transition flow against a local network
-- Operational: resource costs for realistic proof sizes via simulation (`--send=no`) — pairing checks are expensive; budget before committing to per-transaction verification
+- Operational: resource costs for realistic proof sizes via simulation ([command](/.well-known/agent-skills/smart-contracts/skill.md#resource-profiling); `--send=no` prints only the return value and events) — pairing checks are expensive; budget before committing to per-transaction verification
 
 ## References
 

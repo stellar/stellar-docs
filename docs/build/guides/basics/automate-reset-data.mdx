@@ -31,7 +31,7 @@ Automating blockchain state on Stellar's Testnet and Futurenet can streamline de
 ### Prerequisites:
 
 - [Node.js](https://nodejs.org/en) and `npm` installed.
-- Stellar SDK for [JavaScript](https://www.npmjs.com/package/@stellar/stellar-sdk) and `fs` installed
+- Stellar SDK for [JavaScript](https://www.npmjs.com/package/@stellar/stellar-sdk) installed
 - For the Python example: the [Python SDK](https://pypi.org/project/stellar-sdk/) and `requests` installed. It defines its own `submit_tx` helper.
 - For the Go example: [Go](https://go.dev/doc/install) 1.25 or later and the [Go SDK](https://github.com/stellar/go-stellar-sdk). It defines its own `submitTx` and `prepareTransaction` helpers.
 - For the Java example: Java 17 or later and the [Java SDK](https://github.com/lightsail-network/java-stellar-sdk) (`network.lightsail:stellar-sdk:6.0.0`). It defines its own `submitTx` helper.
@@ -48,10 +48,12 @@ import {
   TransactionBuilder,
   Operation,
   Address,
-  StrKey,
+  Asset,
   Contract,
   LiquidityPoolAsset,
   LiquidityPoolFeeV18,
+  nativeToScVal,
+  scValToNative,
 } from "@stellar/stellar-sdk";
 import { Server, Api } from "@stellar/stellar-sdk/rpc";
 import fs from "fs";
@@ -95,7 +97,11 @@ async function createAccount(networkURL, SecretKey) {
   } else {
     try {
       const pair = Keypair.fromSecret(SecretKey);
-      console.log("Account Restored:", pair);
+      // A network reset deletes the account, so fund it again using Friendbot.
+      // Friendbot returns an error if the account is already funded, which is
+      // safe to ignore here.
+      await fetch(`${networkURL}?addr=${encodeURIComponent(pair.publicKey())}`);
+      console.log("Account Restored:", pair.publicKey());
       return pair;
     } catch (error) {
       console.error("Error restoring account:", error);
@@ -126,8 +132,8 @@ async function issueAsset(issuerKeys, receivingKeys, customAsset) {
       .setTimeout(100)
       .build();
     transaction.sign(receivingKeys);
-    const status = await submitTx(transaction);
-    if (status !== Api.GetTransactionStatus.SUCCESS) {
+    let status = await submitTx(transaction);
+    if (status.status !== Api.GetTransactionStatus.SUCCESS) {
       throw status;
     }
     console.log(`Receiver Trusting ${customAsset.code} Asset......`);
@@ -149,8 +155,8 @@ async function issueAsset(issuerKeys, receivingKeys, customAsset) {
       .setTimeout(100)
       .build();
     transaction.sign(issuerKeys);
-    const status = await submitTx(transaction);
-    if (status !== Api.GetTransactionStatus.SUCCESS) {
+    status = await submitTx(transaction);
+    if (status.status !== Api.GetTransactionStatus.SUCCESS) {
       throw status;
     }
     console.log(
@@ -203,7 +209,7 @@ async function createLiquidityPool(accountKeypair, nativeAsset, customAsset) {
       .build();
     transaction.sign(accountKeypair);
     const status = await submitTx(transaction);
-    if (status !== Api.GetTransactionStatus.SUCCESS) {
+    if (status.status !== Api.GetTransactionStatus.SUCCESS) {
       throw status;
     }
     console.log(
@@ -239,10 +245,10 @@ async function deployAndInvokeContract(deployer, contractWasmFilePath) {
 
     console.log("Submitting WASM upload transaction...");
     let status = await submitTx(uploadTx);
-    if (status !== Api.GetTransactionStatus.SUCCESS) {
+    if (status.status !== Api.GetTransactionStatus.SUCCESS) {
       throw status;
     }
-    const wasmHash = status.returnValue.bytes();
+    const wasmHash = scValToNative(status.returnValue);
 
     const deployerAddress = new Address(deployer.publicKey());
 
@@ -265,14 +271,12 @@ async function deployAndInvokeContract(deployer, contractWasmFilePath) {
     );
     createContractTx.sign(deployer);
     status = await submitTx(createContractTx);
-    if (status !== Api.GetTransactionStatus.SUCCESS) {
+    if (status.status !== Api.GetTransactionStatus.SUCCESS) {
       throw status;
     }
     console.log(`Contract Deployed...`);
 
-    const contractAddr = Address.fromScAddress(
-      returnContractResponse.returnValue.address(),
-    );
+    const contractAddr = Address.fromScAddress(status.returnValue.address);
     const contractId = contractAddr.toString();
     const contract = new Contract(contractId);
 
@@ -412,6 +416,10 @@ def create_account(network_url, secret_key=None):
         print("Account created:", response.json())
         return pair
     pair = Keypair.from_secret(secret_key)
+    # A network reset deletes the account, so fund it again using Friendbot.
+    # Friendbot returns an error if the account is already funded, which is
+    # safe to ignore here.
+    requests.get(network_url, params={"addr": pair.public_key})
     print("Account Restored:", pair.public_key)
     return pair
 
@@ -750,6 +758,14 @@ func createAccount(networkURL, secretKey string) (*keypair.Full, error) {
     if err != nil {
       return nil, err
     }
+    // A network reset deletes the account, so fund it again using Friendbot.
+    // Friendbot returns an error if the account is already funded, which is
+    // safe to ignore here.
+    response, err := http.Get(networkURL + "?addr=" + url.QueryEscape(pair.Address()))
+    if err != nil {
+      return nil, err
+    }
+    response.Body.Close()
     fmt.Println("Account Restored:", pair.Address())
     return pair, nil
   }
@@ -1161,21 +1177,23 @@ public final class AutomateResetData {
 
   // Create an Account
   private static KeyPair createAccount(String networkURL, String secretKey) throws Exception {
-    if (secretKey != null && !secretKey.isEmpty()) {
-      KeyPair pair = KeyPair.fromSecretSeed(secretKey);
-      System.out.println("Account Restored: " + pair.getAccountId());
-      return pair;
-    }
-    // Generate a keypair
-    KeyPair pair = KeyPair.random();
-    // Fund the new account using Friendbot
+    boolean restore = secretKey != null && !secretKey.isEmpty();
+    // Restore the keypair, or generate a new one
+    KeyPair pair = restore ? KeyPair.fromSecretSeed(secretKey) : KeyPair.random();
+    // Fund the account using Friendbot. A network reset deletes a restored
+    // account too. Friendbot returns an error if the account is already funded,
+    // which is safe to ignore here.
     HttpRequest request = HttpRequest.newBuilder(
         URI.create(networkURL + "?addr=" + URLEncoder.encode(pair.getAccountId(), StandardCharsets.UTF_8)))
       .GET()
       .build();
     HttpResponse<String> response =
       HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
-    System.out.println("Account created: " + response.body());
+    if (restore) {
+      System.out.println("Account Restored: " + pair.getAccountId());
+    } else {
+      System.out.println("Account created: " + response.body());
+    }
     return pair;
   }
 
@@ -1338,9 +1356,9 @@ public final class AutomateResetData {
 
 The code defines several asynchronous functions:
 
-1. `createAccount(networkURL)`:
+1. `createAccount(networkURL, secretKey)`:
 
-Generates a new Stellar keypair (public and secret keys). Uses FriendBot to fund the new account on the test network. Returns the created keypair.
+Generates a new Stellar keypair (public and secret keys), or restores one if you pass a secret key. Uses Friendbot to fund the account on the test network, because a reset deletes a restored account too. Returns the keypair.
 
 2. `issueAsset(issuerKeys, receivingKeys, customAsset)`:
 
@@ -1358,9 +1376,7 @@ Uploads the contract's WebAssembly (Wasm) code, creates and deploys the contract
 
 Initializes the Stellar server connection, Creates two accounts, Issues a custom asset, Creates a liquidity pool, Deploys a smart contract and returns the contract ID and function values.
 
-**Helper functions**
-
-`sleep(ms)`: A utility function to introduce delays in asynchronous operations.
+**Helper function**
 
 `submitTx(tx)`: a retry-enabled transaction submission function `submitTx` outlined in [another guide](/docs/build/guides/transactions/submit-transaction-wait)
 
