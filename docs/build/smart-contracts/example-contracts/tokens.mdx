@@ -533,11 +533,36 @@ pub fn mint(e: Env, to: Address, amount: i128) {
 
 This same convention is used to separate from the "main" contract code the metadata for the token, the storage type definitions, etc.
 
+### Allowances Expire
+
+`approve(from, spender, amount, live_until_ledger)` lets `spender` move up to `amount` of `from`'s balance with `transfer_from` or `burn_from`, through the ledger `live_until_ledger`. The example keeps the allowance in temporary storage, and `read_allowance` in `allowance.rs` returns 0 once the current ledger is past `live_until_ledger`, so a `transfer_from` after that ledger fails. An `approve` with an amount above 0 and a `live_until_ledger` that has already passed fails as well. No allowance lasts forever: each one has its last ledger, at most the network's [maximum TTL](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl) from now, and the holder approves again to extend it.
+
+```text
+ledger 0: approve(alice, bob, 500, live_until_ledger 100)
+ledger 100: allowance 500
+ledger 101: allowance 0
+ledger 101: transfer_from(bob, alice, bob, 100): Err(Ok(Error(Context, InvalidAction)))
+```
+
+### Balances and Their Lifetime
+
+Each balance is a persistent storage entry with the key `DataKey::Balance(address)`. `read_balance` and `write_balance` in `balance.rs` call `extend_ttl` on that entry with `BALANCE_LIFETIME_THRESHOLD` and `BALANCE_BUMP_AMOUNT`, which `storage_types.rs` sets to 29 and 30 days of ledgers, at the example's `DAY_IN_LEDGERS` of 17,280. So each `balance`, `transfer`, `transfer_from`, `mint`, `burn` or `burn_from` that touches an entry whose remaining lifetime is 29 days or less extends it to 30 days; above 29 days, the lifetime is left as it is. `mint`, `set_admin` and every token function other than `decimals`, `name` and `symbol` also extend the contract instance, with a threshold of 6 days and an extension of 7. An address with no balance entry reads 0, and `balance` writes no entry for it. [State Archival](/docs/learn/fundamentals/contract-development/storage/state-archival) covers what happens to an entry whose lifetime runs out.
+
+The output below comes from a test with the SDK's default settings, where a new entry's lifetime is short. On Mainnet a new persistent entry starts with about 120 days, so these calls extend nothing until 29 days or less are left. A `balance` call that is only simulated, as the CLI does by default, extends nothing.
+
+```text
+ledger 0: after mint, the balance entry's TTL is 518400
+ledger 1000: before balance(), TTL 517400
+ledger 1000: after balance(), TTL 517400 (above the threshold of 29 days, 501120 ledgers: not extended)
+ledger 34560: before balance(), TTL 483840
+ledger 34560: after balance(), TTL 518400 (below the threshold: extended to 30 days, 518400 ledgers)
+```
+
 ### Standardized Interface, Customized Behavior
 
 This example contract follows the standardized [Token Interface], which the [Stellar Asset Contract] (SAC) also implements. This gives wallets, users, developers, etc. a predictable interface to interact with the token. The example doesn't include all of the SAC's admin functions, such as `clawback` and `set_authorized`. Even though we are implementing the same _interface_ of functions, that doesn't mean we have to implement the same _behavior_ inside those functions. While this example contract doesn't actually modify the behavior of the interface functions, that possibility remains open to the contract developer.
 
-By way of example, perhaps you have an NFT project, and the artist wants to have a small royalty paid every time their token transfers hands:
+By way of example, perhaps you have a token for a creative project, and the artist wants to have a small royalty paid every time their token transfers hands:
 
 ```rust highlight={9-19,24}
 // This is mainly the `transfer` function from `token/src/contract.rs`
@@ -568,6 +593,8 @@ fn transfer(e: Env, from: Address, to_muxed: MuxedAddress, amount: i128) {
     .publish(&e);
 }
 ```
+
+`read_artist` is a function you add, which reads the artist's address from the contract's storage. Each `transfer` event names the address that paid and the address that received, with the amount that address received: `royalty` to the artist and `payment` to `to`, so the two events add up to the amount taken from `from`. With `amount` 1000, the recipient receives 997 and the artist 3. The division rounds down, so with `amount` 1 the recipient receives nothing and the artist receives 1. Set a minimum amount if your token moves in small amounts.
 
 The `transfer` interface is still in use, and is still the same as other tokens, but we've customized the behavior to address a specific need. Another use-case might be a tightly controlled token that requires authentication from an admin before any `transfer`, `allowance`, etc. function could be invoked.
 
@@ -958,6 +985,8 @@ stellar contract deploy `
 
 ### Invoke
 
+Every amount the token takes or returns is an `i128` in its smallest unit, and `decimals` says where the decimal point goes: with `--decimal 7`, `--amount 10000000` is one token. The commands below run after a deploy with `--admin alice --decimal 7`, and use a second identity, `bob`, made with `stellar keys generate bob --fund --network testnet`.
+
 <Tabs>
 <Tab title="macOS/Linux">
 
@@ -967,8 +996,35 @@ stellar contract invoke \
     --source-account alice \
     --network testnet \
     -- \
+    mint \
+    --to alice \
+    --amount 10000000
+
+stellar contract invoke \
+    --id token_example \
+    --source-account alice \
+    --network testnet \
+    -- \
+    transfer \
+    --from alice \
+    --to_muxed bob \
+    --amount 2500000
+
+stellar contract invoke \
+    --id token_example \
+    --source-account alice \
+    --network testnet \
+    -- \
     balance \
-    --id GBZV3NONYSUDVTEHATQO4BCJVFXJO3XQU5K32X3XREVZKSMMOZFO4ZXR
+    --id alice
+
+stellar contract invoke \
+    --id token_example \
+    --source-account alice \
+    --network testnet \
+    -- \
+    balance \
+    --id bob
 ```
 
 </Tab>
@@ -980,11 +1036,48 @@ stellar contract invoke `
     --source-account alice `
     --network testnet `
     -- `
+    mint `
+    --to alice `
+    --amount 10000000
+
+stellar contract invoke `
+    --id token_example `
+    --source-account alice `
+    --network testnet `
+    -- `
+    transfer `
+    --from alice `
+    --to_muxed bob `
+    --amount 2500000
+
+stellar contract invoke `
+    --id token_example `
+    --source-account alice `
+    --network testnet `
+    -- `
     balance `
-    --id GBZV3NONYSUDVTEHATQO4BCJVFXJO3XQU5K32X3XREVZKSMMOZFO4ZXR
+    --id alice
+
+stellar contract invoke `
+    --id token_example `
+    --source-account alice `
+    --network testnet `
+    -- `
+    balance `
+    --id bob
 ```
 
 </Tab>
 </Tabs>
+
+`mint` signed by the admin gives `alice` one token, and the transfer moves a quarter of it, so the two `balance` calls print `"7500000"` and `"2500000"`. The example's `transfer` takes a `MuxedAddress` named `to_muxed`, so its recipient flag is `--to_muxed`, which the CLI also accepts as `--to-muxed`; `--to` fails with `error: unexpected argument '--to' found`. Add `--help` after a function's name, as in `-- transfer --help`, to list its arguments and their types.
+
+These calls fail, with the Stellar CLI 30.0.1 on testnet:
+
+| Call | What the CLI prints | Why |
+| --- | --- | --- |
+| `mint` with `--source-account bob` | `❌ error: Missing signing key for account G…`, with `alice`'s address. Nothing is sent | `mint` calls `require_auth` on the admin, and only `alice`'s key can sign for it |
+| `transfer --from bob --to_muxed alice --amount 5000000`, while `bob` holds 2500000 | `❌ error: transaction simulation failed: HostError: Error(WasmVm, InvalidAction)` | `spend_balance` in `balance.rs` panics with "insufficient balance". The panic's text is not in the error |
+| `transfer` with `--amount -1` | The same error | `check_nonnegative_amount` in `contract.rs` panics on a negative amount |
 
 [`stellar-cli`]: ../../../tools/cli/stellar-cli
