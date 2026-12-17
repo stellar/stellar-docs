@@ -156,7 +156,7 @@ env.as_contract(&contract_id, || {
 });
 ```
 
-Persistent entries are more subtle: when a transaction that is executed on-chain contains a persistent entry that has been archived (i.e., it has its TTL expired) in the footprint, then the entry will be automatically restored. Automatic restoration is mostly transparent, the main side effect is the increased fees. (see [`test_persistent_entry_auto_restored`](https://github.com/stellar/soroban-examples/blob/main/ttl/src/test.rs#L136) test for the full scenario):
+Persistent entries are more subtle: when a transaction that is executed on-chain contains a persistent entry that has been archived (i.e., it has its TTL expired) in the footprint and marks it in its restore list, which simulation fills in, then the entry will be automatically restored. Automatic restoration is mostly transparent, the main side effect is the increased fees. (see [`test_persistent_entry_auto_restored`](https://github.com/stellar/soroban-examples/blob/main/ttl/src/test.rs#L136) test for the full scenario):
 
 ```rust
 // Extend the persistent entry TTL to 5000 ledgers.
@@ -180,3 +180,182 @@ assert_eq!(resources.write_entries, 1);
 ## Testing TTL extension for other contract instances
 
 Sometimes a contract may want to extend TTL of another contracts and/or their Wasm entries (usually that would happen in factory contracts). This logic may be covered in a similar fashion to the example above using `env.deployer().get_contract_instance_ttl(&contract)` to get TTL of any contract's instance, and `env.deployer().get_contract_code_ttl(&contract)` to get TTL of any contract's Wasm entry. You can find an example of using these functions in the SDK [test suite](https://github.com/stellar/rs-soroban-sdk/blob/v23.4.1/soroban-sdk/src/tests/storage_testutils.rs#L76).
+
+## Simulate an expired entry {#expired-entry}
+
+A test that moves the ledger past an entry's TTL catches a contract that relies on the entry outliving it, such as a replay guard whose temporary mark expires and lets the same nonce through again. Moving the ledger past an entry's TTL expires it, and the SDK's test host, where unit tests run, applies the expiry when the entry is next touched. An entry is live through its live-until ledger, the last ledger of its TTL, and expired at the next one.
+
+The examples under [Example](#example) show a temporary entry gone and a persistent entry restored by the next call that touches it. A test that only asserts that a persistent value came back passes whatever the contract's extension logic does. A test that can fail asserts what the contract must still refuse, or still hold, after the TTL ends.
+
+| Storage type | After its TTL ends |
+| --- | --- |
+| Persistent | **In a test:** restored when next touched; the value is unchanged and the TTL starts again at 2,073,599 ledgers with mainnet's settings<br />**On the network:** restored only when the transaction lists it in its restore list, which simulating the transaction fills in; otherwise the transaction fails before the contract runs |
+| Instance | **In a test:** for a contract registered from Wasm, the instance and the contract's code entry are both restored by the next call, each at 2,073,599 ledgers<br />**On the network:** as for persistent entries: the instance must be in the restore list |
+| Temporary | **In a test:** reads as absent: `has` returns `false` and `get` returns `None`<br />**On the network:** deleted; it reads as absent |
+
+`get_ttl` on an expired temporary entry panics with `Error(Storage, MissingValue)` (test host, soroban-sdk 30.0.0). `get_ttl` on an expired persistent entry does not panic: the read restores the entry and returns its new TTL, the minimum persistent TTL less one. Read a TTL before you move the ledger: after the move, a temporary entry's read fails, and a persistent entry's read shows a fresh TTL and no sign that the entry expired.
+
+```text wrap
+test test::get_ttl_on_expired_temporary_entry ... ledger 0: temporary entry written; get_ttl 15, live until ledger 15
+ledger 16, one past its live-until ledger: get_ttl panicked; has false
+panic message: called `Result::unwrap()` on an `Err` value: HostError: Error(Storage, MissingValue)
+...
+```
+
+```text wrap
+test test::get_ttl_on_expired_persistent_entry ... ledger 0: persistent entry written; get_ttl 4095, live until ledger 4095
+ledger 4096, one past its live-until ledger: get_ttl returned 4095, live until ledger 8191; value Some(7)
+```
+
+Both runs keep the test host's default settings, under which a new persistent entry starts with 4,096 ledgers and a temporary one with 16.
+
+### The guard that a test catches {#temporary-guard}
+
+A replay guard that keeps its marks in temporary storage and reads a missing mark as "unused" accepts the same nonce again once the mark expires, as [what a missing entry means](/docs/build/guides/storage/storage-strategies#missing-entry) explains. The test for it sets the minimum temporary TTL to mainnet's 17,280 ledgers, redeems a nonce, reads the mark's TTL with `get_ttl`, moves the ledger one past it, and asserts that the replay is refused.
+
+```rust
+use soroban_sdk::testutils::storage::Temporary as _;
+use soroban_sdk::testutils::Ledger as _;
+use soroban_sdk::Address;
+
+const MAINNET_MIN_TEMPORARY_TTL: u32 = 17_280;
+// ...
+fn setup() -> (Env, Address, ReplayGuardClient<'static>) {
+    let e = Env::default();
+    e.ledger().set_min_temp_entry_ttl(MAINNET_MIN_TEMPORARY_TTL);
+    let id = e.register(wasm().as_slice(), ());
+    let client = ReplayGuardClient::new(&e, &id);
+    (e, id, client)
+}
+
+fn mark_ttl(e: &Env, id: &Address, nonce: u64) -> u32 {
+    e.as_contract(id, || {
+        e.storage().temporary().get_ttl(&DataKey::Used(nonce))
+    })
+}
+
+fn advance(e: &Env, ledgers: u32) {
+    e.ledger().with_mut(|l| l.sequence_number += ledgers);
+}
+// ...
+#[test]
+#[should_panic(expected = "replay accepted after the mark expired")]
+fn replay_refused_test_fails_on_redeem() {
+    let (e, id, c) = setup(); // mainnet's minimum temporary lifetime, 17,280 ledgers
+    assert_eq!(c.try_redeem(&7), Ok(Ok(())));
+    let ttl = mark_ttl(&e, &id, 7); // read before the move: get_ttl panics on an expired temporary entry
+    println!(
+        "ledger {}: nonce 7 redeemed; mark lifetime {ttl}",
+        e.ledger().sequence()
+    );
+
+    advance(&e, ttl + 1);
+    let replay = c.try_redeem(&7);
+    println!("ledger {}: replay {replay:?}", e.ledger().sequence());
+    assert!(
+        replay.is_err(),
+        "replay accepted after the mark expired: {replay:?}"
+    );
+}
+```
+
+Against `redeem`, which reads a missing mark as unused, the assertion fails: the replay is accepted (test host, soroban-sdk 30.0.0). The example keeps the failing test with `should_panic`, so its suite stays green and records the failure; a test in your own suite leaves the attribute out.
+
+```text wrap
+test test::replay_refused_test_fails_on_redeem - should panic ... ledger 0: nonce 7 redeemed; mark lifetime 17279
+ledger 17280: replay Ok(Ok(()))
+...
+replay accepted after the mark expired: Ok(Ok(()))
+```
+
+The same assertion passes against `redeem_until`, which takes the ledger the message expires at, refuses the message after it, and keeps the mark alive until then: the replay is refused with `MessageExpired`.
+
+```text wrap
+test test::replay_refused_test_passes_on_redeem_until ... ledger 0: nonce 7 redeemed, message expires at ledger 51840; mark lifetime 51840
+ledger 51841: replay Err(Ok(MessageExpired))
+```
+
+### Persistent data that survives {#persistent-restore}
+
+The persistent case uses a vault that keeps each user's shares in a persistent `Deposit` record. The test deposits, moves the ledger past the record's TTL, withdraws part of the shares, and asserts the result, the record's TTL after the call, and the restore in the call's resources.
+
+```rust
+#[test]
+fn deposit_survives_expiry() {
+    let (e, id, c) = setup();
+    let user = Address::generate(&e);
+    e.mock_all_auths();
+    let shares = c.deposit(&user, &1_000);
+    let ttl = record_ttl(&e, &id, &user);
+    // Only the record is to expire: the instance and the code are extended past the move.
+    keep_instance_and_code(&e, &id);
+
+    advance(&e, ttl + 1);
+    let out = c.try_withdraw(&user, &500);
+    let res = e.cost_estimate().resources();
+    let after = record_ttl(&e, &id, &user);
+    // ...
+    assert_eq!(out, Ok(Ok(500)));
+    assert_eq!(c.shares(&user), shares - 500);
+    assert_eq!(after, MAINNET_MIN_PERSISTENT_TTL - 1);
+    assert_eq!(res.disk_read_entries, 1);
+    assert_eq!(res.persistent_rent_ledger_bytes % after as i64, 0);
+}
+```
+
+With mainnet's settings (soroban-sdk 30.0.0), the withdraw succeeds and the record comes back with a TTL of 2,073,599 ledgers, the minimum persistent TTL less one:
+
+```text wrap
+test test::deposit_survives_expiry ... ledger 0: deposit 1000, shares 997; record lifetime 2073599
+ledger 2073600, past the record's lifetime: withdraw 500 shares Ok(Ok(500)); shares left 497; record lifetime after the call 2073599
+  resources of the withdraw: disk_read_entries 1, persistent_rent_ledger_bytes 298598256, persistent_entry_rent_bumps 1, write_entries 2
+  rent bought per ledger of the new lifetime: 144 bytes
+```
+
+After the call, `env.cost_estimate().resources()` shows the restore. `disk_read_entries` counts the restored entries, and `persistent_rent_ledger_bytes` the rent bought, in bytes times ledgers: in this run, 298,598,256 is the record's 144 bytes (the record of a contract address) times its new TTL of 2,073,599 ledgers, measured with mainnet's TTL settings under Protocol 30.
+
+Computed with soroban-env-host 30.0.1's fee functions from mainnet's settings at ledger 65,799,107, where the rent rate was 1,000 stroops per KB, the rent of that restore is 0.0241271 XLM, of which 0.0001271 XLM is the fixed fee for the entry; the transaction's other fees are left out. The rent rate and the fixed fee come from network settings; [Rent](/docs/learn/fundamentals/fees-resource-limits-metering#rent) explains how rent is charged, and [Resource Limits & Fees](/docs/networks/resource-limits-fees) shows where to read their current values. The SDK's own estimate, `env.cost_estimate().fee()`, uses rates above mainnet's in soroban-sdk 30.0.0 and is no basis for a budget.
+
+soroban-sdk 30.0.0 has no function that expires a single entry. To expire one entry and keep the others, extend the others past the move first, as the test does with the vault's instance and code. With two depositors and one record extended, only the other record is restored:
+
+```text wrap
+test test::one_record_expires ... ledger 0: alice's record lifetime 3110399 (extended), bob's 2073599
+ledger 2073600: shares(alice) restores 0 entries, alice's lifetime 1036799; shares(bob) restores 1 entries, bob's lifetime 2073599
+```
+
+### TTL settings in tests {#test-settings}
+
+The test host's default TTL settings in soroban-sdk 30.0.0 differ from mainnet's under Protocol 30. The [minimum](/docs/learn/fundamentals/contract-development/storage/state-archival#minimum-ttl) and [maximum](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl) TTLs are defined on the state archival page.
+
+| Setting | Test host and mainnet |
+| --- | --- |
+| Minimum TTL of a new persistent entry | **Test host:** 4,096 ledgers<br />**Mainnet:** 2,073,600 ledgers |
+| Minimum TTL of a new temporary entry | **Test host:** 16 ledgers<br />**Mainnet:** 17,280 ledgers |
+| Maximum TTL of any entry | **Test host:** 6,312,000 ledgers<br />**Mainnet:** 3,110,400 ledgers |
+
+With the default maximum, extending a temporary entry to 3,110,400 ledgers passes in a test; with mainnet's, it fails:
+
+```text wrap
+test test::temporary_extension_under_default_maximum ... test host defaults: max_ttl() 6311999; a temporary entry extend_ttl(3110400, 3110400) gives lifetime 3110400
+mainnet settings: max_ttl() 3110399; the same extension fails; host message: 1: [Diagnostic Event] contract:CBRIAA73VOIKPZYM5G3LGPF3NGCFXLR3IW22MKEYJAB3QBOMTUTRCASK, topics:[error, Error(Storage, InvalidAction)], data:["trying to extend temporary entry past max TTL allowed by network: {} > {}", 3110400, 3110399]
+```
+
+Set the three fields with `env.ledger().with_mut`, as the example above does with its own values:
+
+```rust
+const MAINNET_MIN_PERSISTENT_TTL: u32 = 2_073_600;
+const MAINNET_MIN_TEMPORARY_TTL: u32 = 17_280;
+const MAINNET_MAX_ENTRY_TTL: u32 = 3_110_400;
+// ...
+    e.ledger().with_mut(|l| {
+        l.min_persistent_entry_ttl = MAINNET_MIN_PERSISTENT_TTL;
+        l.min_temp_entry_ttl = MAINNET_MIN_TEMPORARY_TTL;
+        l.max_entry_ttl = MAINNET_MAX_ENTRY_TTL;
+    });
+```
+
+Set them before you register the contract. An entry keeps the TTL it was created with, so a contract registered first keeps its instance and code at the test host's default.
+
+The setter `set_max_entry_ttl(n)` stores `n + 1`, so a test that passes it mainnet's value allows one ledger more than mainnet. The mainnet values are network settings, which validators change by a vote; [Resource Limits & Fees](/docs/networks/resource-limits-fees) shows where to read the current ones.
+
+To keep entries alive after launch, [Keep your contract's data alive](/docs/build/guides/archival/keep-data-alive) builds a scheduled job that extends a contract's instance, its code and its users' entries.
