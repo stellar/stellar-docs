@@ -1,0 +1,262 @@
+---
+title: Porting Solidity math
+sidebarTitle: Solidity math
+description: "Port uint256 math to Stellar smart contracts: choosing integer types, overflow, mulDiv and rounding, WAD values, and checking your port against the original."
+---
+
+There's good news for your arithmetic: a lot of it will look the same on Stellar. Integer division still rounds toward zero, overflow still fails the call, and fixed-point values are still integers with a scale. Two differences will shape most of your port, though. Token amounts are an `i128` instead of a `uint256`, so they're smaller _and_ they can be negative. And the math libraries you'd normally import (OpenZeppelin's `Math`, Solmate, and friends) need a replacement.
+
+This page is meant for looking things up while you port. If you'd like the full story on how integers behave in a Stellar contract, head over to [Integer Arithmetic](/docs/learn/fundamentals/contract-development/types/integer-arithmetic).
+
+<Info>
+
+The code and test results on this page were checked in December 2026 with Protocol 30, soroban-sdk 30.0.0, Solidity 0.8.38, and OpenZeppelin Contracts 5.7.0.
+
+</Info>
+
+## Choosing an integer type {#integer-types}
+
+| In Solidity | On Stellar |
+| --- | --- |
+| `uint256`, holding a token amount | `i128`. It's what the [token interface](/docs/tokens/token-interface) and the [Stellar Asset Contract](/docs/tokens/stellar-asset-contract) use for amounts |
+| `uint256`, holding something that truly needs more than 128 bits | `U256`, from the Soroban SDK |
+| `int256` | `i128` if the values fit, or the SDK's `I256` if they don't |
+| `uint128`, `int128` | `u128`, `i128` |
+| `uint64`, `int64`, `uint32`, `int32` | `u64`, `i64`, `u32`, `i32` |
+| `uint8`, `uint16`, and other small widths | `u32`. A contract function can't take or return a `u8`, for example, and the build will fail if you try |
+
+A few things to keep in mind as you swap types:
+
+- **An `i128` can be negative.** With `uint256`, the type itself guarantees that nobody can deposit -5 tokens. With `i128`, that check is up to you. [Amounts](/docs/learn/fundamentals/contract-development/types/integer-arithmetic#amounts) explains what can go wrong, and which contracts should refuse zero as well.
+- **Look for `type(uint256).max`.** If your code uses it to mean "unlimited" or "everything", it won't fit in an `i128`, and you'll need another way to say that.
+- **`U256` and `I256` use methods, not operators.** You'll write `a.add(&b)` instead of `a + b`. They also cost more to run, so keep amounts in `i128`, and only switch to `U256` for the calculations that need the extra room.
+- **Convert with `try_from`, not `as`.** A cast with `as` silently drops the bits that don't fit, the same way `uint8(x)` does in Solidity. Rust's `u32::try_from(x)` gives you an error instead, like OpenZeppelin's `SafeCast`. Coming back from a `U256`, `to_u128()` returns `None` if the value is too big.
+
+## Overflow, unchecked, and division by zero {#overflow}
+
+Since version 0.8, Solidity checks arithmetic by default. So does a Stellar contract, as long as `overflow-checks = true` is set in your `Cargo.toml` release profile. You're unlikely to forget, since `stellar contract build` refuses to build without it.
+
+| In Solidity | On Stellar |
+| --- | --- |
+| `a + b` reverts on overflow with `Panic(0x11)` | `a + b` fails the call |
+| `unchecked { a + b }` wraps around | `a.wrapping_add(b)` wraps around |
+| `Math.tryAdd(a, b)` returns a success flag and a value | `a.checked_add(b)` returns an `Option` |
+| `Math.saturatingAdd(a, b)` stops at the maximum | `a.saturating_add(b)` stops at the maximum |
+| `a / b` rounds toward zero, and reverts with `Panic(0x12)` if `b` is zero | `a / b` rounds toward zero, and fails the call if `b` is zero |
+| `a % b` takes the sign of `a`, so `-5 % 2` is `-1` | The same for `i128`. `I256` only has `rem_euclid`, which is never negative, so -5 and 2 give you `1` |
+
+If your Solidity code uses `unchecked` to save gas (rather than because it _wants_ to wrap), just use the ordinary operator.
+
+What you won't get is a panic code. The caller sees a generic failure that doesn't tell them whether it was an overflow, a division by zero, or something else entirely. If the caller should know what happened, use a `checked_` method and return an error of your own:
+
+```rust
+total.checked_add(amount).ok_or(VaultError::Overflow)
+```
+
+[Checked, wrapping, and saturating methods](/docs/learn/fundamentals/contract-development/types/integer-arithmetic#checked-methods) has the complete version of that example, and lists what's available for each type.
+
+### Shifts {#shifts}
+
+Shifting too far is one spot where the two really do disagree. On the EVM, shifting a `uint256` by 256 bits or more [quietly gives you zero](https://eips.ethereum.org/EIPS/eip-145). On Stellar, shifting any integer by its full width or more fails the call. If your code depends on getting that zero, use `checked_shl` or `checked_shr`, and treat `None` as zero. (That's for unsigned values. A negative `int256` shifted right that far gives you -1.) Bits that fall off the end during a smaller shift are dropped without an error on both sides.
+
+## mulDiv and rounding {#muldiv}
+
+Multiply before you divide. You already know this one, and you also know the catch: `x * y` can overflow even when `x * y / d` would've fit. In Solidity, `Math.mulDiv` gets around that with a 512-bit intermediate value. On Stellar, a `U256` is all you need, because the product of two positive `i128` amounts always fits inside one.
+
+The SDK doesn't come with a `mulDiv`, but it's short enough to keep in your own contract. [Multiply, then divide](/docs/learn/fundamentals/contract-development/types/integer-arithmetic#multiply-then-divide) has a `mul_div` function you can copy, along with the `Rounding` and `MathError` types it uses. It takes `i128` amounts, does the work in `U256`, and returns an error if the denominator is zero, an input is negative, or the result doesn't fit back into an `i128`.
+
+Here's how OpenZeppelin's ERC-4626 share math looks with that helper:
+
+<CodeGroup>
+
+```solidity Solidity
+function _convertToShares(uint256 assets, Math.Rounding rounding) internal view virtual returns (uint256) {
+    return assets.mulDiv(totalSupply() + 10 ** _decimalsOffset(), totalAssets() + 1, rounding);
+}
+
+function _convertToAssets(uint256 shares, Math.Rounding rounding) internal view virtual returns (uint256) {
+    return shares.mulDiv(totalAssets() + 1, totalSupply() + 10 ** _decimalsOffset(), rounding);
+}
+```
+
+```rust Rust
+fn convert_to_shares(
+    env: &Env,
+    assets: i128,
+    total_assets: i128,
+    total_supply: i128,
+    rounding: Rounding,
+) -> Result<i128, MathError> {
+    mul_div(env, assets, total_supply + 1, total_assets + 1, rounding)
+}
+
+fn convert_to_assets(
+    env: &Env,
+    shares: i128,
+    total_assets: i128,
+    total_supply: i128,
+    rounding: Rounding,
+) -> Result<i128, MathError> {
+    mul_div(env, shares, total_assets + 1, total_supply + 1, rounding)
+}
+```
+
+</CodeGroup>
+
+The Rust version assumes OpenZeppelin's default decimals offset of zero, which is why `10 ** _decimalsOffset()` becomes `1`.
+
+Pay close attention to the rounding direction, because it's easy to lose in a port and hard to spot in a review. In a vault, every rounding should favor the vault, so a user can't come out ahead by repeating tiny deposits and withdrawals:
+
+| ERC-4626 function | Port | Rounding |
+| --- | --- | --- |
+| `convertToShares`, `previewDeposit` | `convert_to_shares` | `Rounding::Floor` |
+| `previewWithdraw` | `convert_to_shares` | `Rounding::Ceil` |
+| `convertToAssets`, `previewRedeem` | `convert_to_assets` | `Rounding::Floor` |
+| `previewMint` | `convert_to_assets` | `Rounding::Ceil` |
+
+<Note>
+
+We ran these functions against 3,372 results from OpenZeppelin's own contract, and they matched wherever the answer fits in an `i128`. (If it doesn't, you get the `ResultTooLarge` error.) There's one exception. If a vault's total assets or total supply is exactly `i128::MAX`, the `+ 1` overflows and the call fails, where Solidity would carry on. We're comfortable with that trade for simpler code, but it's worth knowing about.
+
+</Note>
+
+## Replacing your math library {#libraries}
+
+Rust's built-in integer methods cover more than you might expect, and `mul_div` handles most of the rest.
+
+| In Solidity | On Stellar |
+| --- | --- |
+| OpenZeppelin `Math.mulDiv`, Uniswap `FullMath.mulDiv` | `mul_div` with `Rounding::Floor` |
+| OpenZeppelin `Math.mulDiv` with `Rounding.Ceil`, Uniswap `FullMath.mulDivRoundingUp` | `mul_div` with `Rounding::Ceil` |
+| OpenZeppelin `Math.ceilDiv(a, b)` | `a.div_ceil(b)` for a `u128`. Rust doesn't have a stable version for `i128` yet, so use `mul_div(env, a, 1, b, Rounding::Ceil)` |
+| OpenZeppelin `Math.sqrt`, `Math.log2`, `Math.log10` | `isqrt`, `ilog2`, `ilog10`, which also round down. The logs fail the call for an input of zero, where OpenZeppelin returns zero. `U256` doesn't have any of these |
+| Solmate `mulWadDown`, `mulWadUp` | `mul_div(env, x, y, WAD, rounding)` |
+| Solmate `divWadDown`, `divWadUp` | `mul_div(env, x, WAD, y, rounding)` |
+| PRBMath `UD60x18` `mul` and `div` | The same as Solmate's, with `Rounding::Floor` |
+| Aave v3 `rayMulFloor`, `rayMulCeil`, `rayDivFloor`, `rayDivCeil` | `mul_div`, with a scale of 10^27. (Aave v4 names them `rayMulDown`, `rayMulUp`, `rayDivDown`, and `rayDivUp`.) In v3, `rayMul` and `rayDiv` round half up, which you'd need to add yourself |
+| Solmate's `wadExp` and Uniswap's `TickMath` | Nothing in the SDK. You'll need to port these, and [check them carefully](#parity) |
+
+In the table, `WAD` is an `i128` constant of 10^18.
+
+There's also a math module in [OpenZeppelin's Stellar contracts](/docs/tools/openzeppelin-contracts) (the `stellar-contract-utils` crate). It has `mul_div_floor` and `mul_div_ceil` for `i128`, plus a `Wad` type with logarithms and exponents.
+
+<Warning>
+
+**Check your SDK version first.** As of December 2026, the latest release of that crate (0.8.0) is built for soroban-sdk 28, and a contract that uses soroban-sdk 30 won't compile with it. If you're using `Wad`, reach for `checked_mul` and `checked_div` over the `*` and `/` operators. The operators multiply inside an `i128` before they divide, so even 171 × 1 is enough to make them panic.
+
+</Warning>
+
+## Fixed point, WAD, and decimals {#fixed-point}
+
+Stellar contracts don't support floating point, so you'll represent fractions the same way you do now: as an integer with a fixed scale. Be careful here, because the compiler won't save you. A contract that uses an `f64` builds without complaint, and then the network refuses to accept it.
+
+You can keep using 10^18 as your scale. An `i128` WAD holds whole numbers up to about 1.7 × 10^20, which is plenty for prices and rates. It's a much lower ceiling than you had with `uint256`, though, so check it against the largest totals you expect. And use `mul_div` to multiply or divide them. A plain `a * b / WAD` overflows an `i128` at 171 × 1, because the multiplication happens first.
+
+Token amounts are a different story. ETH and most ERC-20 tokens use 18 decimals, but XLM and other Stellar assets have [7](/docs/learn/fundamentals/stellar-data-structures/assets#amount-precision), so you'd multiply an amount by 10^11 to treat it as a WAD. Contract tokens choose their own, so always ask a token for its `decimals()` instead of assuming. [Decimals and 1e18 constants](/docs/learn/migrate/evm/design/tokens-and-value#decimals) covers where this tends to catch people out.
+
+## Checking your port against the original {#parity}
+
+When you port a formula, you have something most people writing tests can only dream of: a version that already gives the right answers. So, let's use it. We'll have Foundry run the original over a set of inputs, write the results to a file, and then make sure our Rust code agrees with every line.
+
+<Steps>
+
+<Step title="Record what Solidity does">
+
+This script runs OpenZeppelin's `mulDiv` over every combination of seven values, chosen because they're the kind that break things. It writes one line per combination, and records a revert as `revert`.
+
+```solidity title="script/MulDivVectors.s.sol"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Script} from "forge-std/Script.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
+// An external call, so the script can catch a revert.
+contract MulDivHarness {
+    function mulDivCeil(uint256 x, uint256 y, uint256 d) external pure returns (uint256) {
+        return Math.mulDiv(x, y, d, Math.Rounding.Ceil);
+    }
+}
+
+contract MulDivVectors is Script {
+    string constant PATH = "vectors/mul_div_ceil.txt";
+
+    function run() external {
+        MulDivHarness harness = new MulDivHarness();
+        uint256[7] memory edges = [uint256(0), 1, 2, 3, 1e7, 1e18, uint256(uint128(type(int128).max))];
+
+        vm.writeFile(PATH, "");
+        for (uint256 i = 0; i < edges.length; i++) {
+            for (uint256 j = 0; j < edges.length; j++) {
+                for (uint256 k = 0; k < edges.length; k++) {
+                    (uint256 x, uint256 y, uint256 d) = (edges[i], edges[j], edges[k]);
+                    string memory result = "revert";
+                    try harness.mulDivCeil(x, y, d) returns (uint256 r) {
+                        result = vm.toString(r);
+                    } catch {}
+                    vm.writeLine(
+                        PATH, string.concat(vm.toString(x), " ", vm.toString(y), " ", vm.toString(d), " ", result)
+                    );
+                }
+            }
+        }
+    }
+}
+```
+
+Foundry needs permission to write files, so create a `vectors` folder and add this to your `foundry.toml`:
+
+```toml title="foundry.toml"
+fs_permissions = [{ access = "read-write", path = "./vectors" }]
+```
+
+Then run the script. It runs locally, and doesn't send any transactions:
+
+```bash
+forge script script/MulDivVectors.s.sol --tc MulDivVectors
+```
+
+</Step>
+
+<Step title="Compare it with your port">
+
+Copy the `vectors` folder into your Rust crate, next to `src`, and read the file from a test (in `src/test.rs`, with `#[cfg(test)] mod test;` in your `lib.rs`). This one checks the `mul_div` helper from earlier:
+
+```rust title="src/test.rs"
+use super::*;
+
+#[test]
+fn mul_div_matches_solidity() {
+    let env = Env::default();
+    for line in include_str!("../vectors/mul_div_ceil.txt").lines() {
+        let mut fields = line.split(' ');
+        let mut input = || fields.next().unwrap().parse::<i128>().unwrap();
+        let (x, y, d) = (input(), input(), input());
+
+        let expected = match fields.next().unwrap() {
+            "revert" => Err(MathError::DivisionByZero),
+            // Solidity can return more than an i128 holds. Our port returns an error.
+            result => result.parse().map_err(|_| MathError::ResultTooLarge),
+        };
+        assert_eq!(
+            mul_div(&env, x, y, d, Rounding::Ceil),
+            expected,
+            "mulDiv({x}, {y}, {d})"
+        );
+    }
+}
+```
+
+</Step>
+
+<Step title="Break it on purpose">
+
+Change `Rounding::Ceil` to `Rounding::Floor` in the test and run it again. It should fail. (When we tried it, 90 of the 343 lines didn't match.) If it _doesn't_ fail, your inputs aren't covering the cases you care about yet.
+
+</Step>
+
+</Steps>
+
+Two pieces of advice before you point this at your own formulas. First, compare results exactly. It's tempting to allow a difference of 1 "for rounding", but that's precisely the bug you're looking for. Second, add some random inputs to the edge cases, using a fixed seed so you get the same file every time.
+
+This is a kind of [differential test](/docs/build/guides/testing/differential-tests), and once you have the results file saved in your repository, nobody needs Foundry installed to run it.
