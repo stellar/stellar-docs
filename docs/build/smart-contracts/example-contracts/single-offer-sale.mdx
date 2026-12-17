@@ -9,6 +9,319 @@ The [single offer sale example] demonstrates how to write a contract that allows
 
 [![Open in Codespaces](https://github.com/codespaces/badge.svg)][open-in-github-codespaces]
 
+The seller sets a price and funds the contract with the token they sell; any number of buyers then trade the other token for it, at that price, until the seller withdraws what is left. Each trade pays the seller in the same call, so a seller who can't receive the token they are paid in stops every trade ([When the seller can't receive](#seller-cannot-receive)).
+
 [open-in-github-codespaces]: https://github.com/codespaces/new?repo=stellar/soroban-examples&editor=web
-[single offer sale example]: https://github.com/stellar/soroban-examples/tree/v23.0.0/single_offer
-[source code]: https://github.com/stellar/soroban-examples/tree/v23.0.0/single_offer/src/lib.rs
+[single offer sale example]: https://github.com/stellar/soroban-examples/tree/main/single_offer
+[source code]: https://github.com/stellar/soroban-examples/tree/main/single_offer/src/lib.rs
+
+## Run the Example
+
+First go through the [Setup] process to get your development environment configured, then clone the `soroban-examples` repository:
+
+[setup]: /docs/build/smart-contracts/getting-started/setup
+
+```sh
+git clone https://github.com/stellar/soroban-examples
+cd soroban-examples
+```
+
+Or, skip the development environment setup and open this example in [GitHub Codespaces][open-in-github-codespaces].
+
+To run the tests for the example, navigate to the `single_offer` directory, and use `cargo test`.
+
+```sh
+cd single_offer
+cargo test
+```
+
+You should see the output:
+
+```text
+running 1 test
+test test::test ... ok
+```
+
+The code on this page comes from the `main` branch of `soroban-examples`.
+
+## Code
+
+```rust title="single_offer/src/lib.rs"
+//! This contract implements trading of one token pair between one seller and
+//! multiple buyer.
+//! It demonstrates one of the ways of how trading might be implemented.
+#![no_std]
+
+use soroban_sdk::{
+    contract, contractimpl, contracttype, token, unwrap::UnwrapOptimized, Address, Env,
+};
+
+#[derive(Clone)]
+#[contracttype]
+pub enum DataKey {
+    Offer,
+}
+
+// Represents an offer managed by the SingleOffer contract.
+// If a seller wants to sell 1000 XLM for 100 USDC the `sell_price` would be 1000
+// and `buy_price` would be 100 (or 100 and 10, or any other pair of integers
+// in 10:1 ratio).
+#[derive(Clone)]
+#[contracttype]
+pub struct Offer {
+    // Owner of this offer. Sells sell_token to get buy_token.
+    pub seller: Address,
+    pub sell_token: Address,
+    pub buy_token: Address,
+    // Seller-defined price of the sell token in arbitrary units.
+    pub sell_price: u32,
+    // Seller-defined price of the buy token in arbitrary units.
+    pub buy_price: u32,
+}
+
+#[contract]
+pub struct SingleOffer;
+
+/*
+How this contract should be used:
+
+1. Call `create` once to create the offer and register its seller.
+2. Seller may transfer arbitrary amounts of the `sell_token` for sale to the
+   contract address for trading. They may also update the offer price.
+3. Buyers may call `trade` to trade with the offer. The contract will
+   immediately perform the trade and send the respective amounts of `buy_token`
+   and `sell_token` to the seller and buyer respectively.
+4. Seller may call `withdraw` to claim any remaining `sell_token` balance.
+*/
+#[contractimpl]
+impl SingleOffer {
+    // Creates the offer for seller for the given token pair and initial price.
+    // See comment above the `Offer` struct for information on pricing.
+    pub fn create(
+        e: Env,
+        seller: Address,
+        sell_token: Address,
+        buy_token: Address,
+        sell_price: u32,
+        buy_price: u32,
+    ) {
+        if e.storage().instance().has(&DataKey::Offer) {
+            panic!("offer is already created");
+        }
+        if buy_price == 0 || sell_price == 0 {
+            panic!("zero price is not allowed");
+        }
+        // Authorize the `create` call by seller to verify their identity.
+        seller.require_auth();
+        write_offer(
+            &e,
+            &Offer {
+                seller,
+                sell_token,
+                buy_token,
+                sell_price,
+                buy_price,
+            },
+        );
+    }
+
+    // Trades `buy_token_amount` of buy_token from buyer for `sell_token` amount
+    // defined by the price.
+    // `min_sell_amount` defines a lower bound on the price that the buyer would
+    // accept.
+    // Buyer needs to authorize the `trade` call and internal `transfer` call to
+    // the contract address.
+    pub fn trade(e: Env, buyer: Address, buy_token_amount: i128, min_sell_token_amount: i128) {
+        // Buyer needs to authorize the trade.
+        buyer.require_auth();
+
+        // Load the offer and prepare the token clients to do the trade.
+        let offer = load_offer(&e);
+        let sell_token_client = token::Client::new(&e, &offer.sell_token);
+        let buy_token_client = token::Client::new(&e, &offer.buy_token);
+
+        // Compute the amount of token that buyer needs to receive.
+        let sell_token_amount = buy_token_amount
+            .checked_mul(offer.sell_price as i128)
+            .unwrap_optimized()
+            / offer.buy_price as i128;
+
+        if sell_token_amount < min_sell_token_amount {
+            panic!("price is too low");
+        }
+
+        let contract = e.current_contract_address();
+
+        // Perform the trade in 3 `transfer` steps.
+        // Note, that we don't need to verify any balances - the contract would
+        // just trap and roll back in case if any of the transfers fails for
+        // any reason, including insufficient balance.
+
+        // Transfer the `buy_token` from buyer to this contract.
+        // This `transfer` call should be authorized by buyer.
+        // This could as well be a direct transfer to the seller, but sending to
+        // the contract address allows building more transparent signature
+        // payload where the buyer doesn't need to worry about sending token to
+        // some 'unknown' third party.
+        buy_token_client.transfer(&buyer, &contract, &buy_token_amount);
+        // Transfer the `sell_token` from contract to buyer.
+        sell_token_client.transfer(&contract, &buyer, &sell_token_amount);
+        // Transfer the `buy_token` to the seller immediately.
+        buy_token_client.transfer(&contract, &offer.seller, &buy_token_amount);
+    }
+
+    // Sends amount of token from this contract to the seller.
+    // This is intentionally flexible so that the seller can withdraw any
+    // outstanding balance of the contract (in case if they mistakenly
+    // transferred wrong token to it).
+    // Must be authorized by seller.
+    pub fn withdraw(e: Env, token: Address, amount: i128) {
+        let offer = load_offer(&e);
+        offer.seller.require_auth();
+        token::Client::new(&e, &token).transfer(
+            &e.current_contract_address(),
+            &offer.seller,
+            &amount,
+        );
+    }
+
+    // Updates the price.
+    // Must be authorized by seller.
+    pub fn updt_price(e: Env, sell_price: u32, buy_price: u32) {
+        if buy_price == 0 || sell_price == 0 {
+            panic!("zero price is not allowed");
+        }
+        let mut offer = load_offer(&e);
+        offer.seller.require_auth();
+        offer.sell_price = sell_price;
+        offer.buy_price = buy_price;
+        write_offer(&e, &offer);
+    }
+
+    // Returns the current state of the offer.
+    pub fn get_offer(e: Env) -> Offer {
+        load_offer(&e)
+    }
+}
+
+fn load_offer(e: &Env) -> Offer {
+    e.storage().instance().get(&DataKey::Offer).unwrap()
+}
+
+fn write_offer(e: &Env, offer: &Offer) {
+    e.storage().instance().set(&DataKey::Offer, offer);
+}
+
+mod test;
+```
+
+Ref: https://github.com/stellar/soroban-examples/tree/main/single_offer
+
+## How it Works
+
+The contract keeps one `Offer` in [instance storage](/docs/build/guides/storage/use-instance): the seller, the token sold, the token paid, and the price. It exports five functions: `create`, `trade`, `withdraw`, `updt_price` and `get_offer`, which returns the offer.
+
+Open the `single_offer/src/lib.rs` file or see the code above to follow along.
+
+### Creating and funding the offer {#create}
+
+`create` refuses a second call with `offer is already created` and a zero price with `zero price is not allowed`, checks the seller's authorization, and stores the offer. The contract has no function that takes the tokens for sale: the seller funds the offer with an ordinary `transfer` of the sell token to the contract's address, as many times as they like.
+
+### Prices and rounding {#prices}
+
+`sell_price` and `buy_price` are a ratio, not amounts: to sell 1,000 of one token for 100 of the other, the seller sets 1000 and 100, or 10 and 1. A buyer who pays `buy_token_amount` receives `buy_token_amount * sell_price / buy_price` of the sell token, and the multiplication fails the call if it overflows `i128`. The ratio applies to each token's smallest unit: to sell a token with 9 decimals 1:1 for one with 7, set 100 and 1. Both fields are `u32`, so this contract can't price a pair 1:1 when their decimals differ by 10 or more.
+
+The division is an integer division, which rounds down: the buyer receives the rounded amount and the seller keeps the remainder. At the example test's price of 1 sell token for 2 buy tokens, a trade of 3 gives the buyer 1, and a trade of 1 gives the buyer nothing while the seller still receives 1:
+
+```text
+trade of 3 buy tokens at 1:2: buyer receives 1 sell token, seller receives 3 buy tokens
+trade of 1 buy token at 1:2 with a minimum of 0: buyer receives 0 more sell tokens, seller receives 1 more buy token
+```
+
+The outputs on this page come from tests that run the contract as native Rust code, where the event log holds the `panic!` text. A deployed contract reports only `Error(WasmVm, InvalidAction)`, the same for every `panic!`. To tell a client which check failed, return errors from [an error enum](/docs/build/guides/conventions/error-enum) instead.
+
+### The buyer's minimum {#minimum}
+
+`trade` takes `min_sell_token_amount`, the least the buyer accepts, and panics with `price is too low` when the price gives less. The minimum protects the buyer from a price change they did not see. The seller can change the price with `updt_price` at any time, and no sender chooses its transaction's place in a ledger, so a seller's price change can apply before a buyer's trade that was built at the old price. With a minimum computed from the old price the trade fails and the buyer keeps their tokens; with a minimum of 0 it runs at the new price.
+
+Always pass a minimum computed from the price you read.
+
+### What the buyer authorizes {#authorization}
+
+The buyer signs one [authorization entry](/docs/learn/fundamentals/contract-development/authorization) whose tree holds the `trade` call, with the buy token's `transfer(buyer, contract, buy_token_amount)` under it. One signature covers both, because the transfer runs inside `trade` and checks the same address. The buyer pays the contract, not the seller, so the transfer in the buyer's entry names the contract they called as its recipient, not an address they may not know; the example's comment gives this as the reason for the extra transfer.
+
+### Moving the tokens {#transfers}
+
+A trade makes three transfers, in this order: the buy token from the buyer to the contract, the sell token from the contract to the buyer, and the buy token from the contract to the seller. The contract checks no balance: when any of the three transfers fails, the whole call fails and every transfer made before it in the call is rolled back.
+
+### Withdrawing and changing the price {#withdraw}
+
+`withdraw` sends any amount of any token the contract holds to the seller, with the seller's authorization, so the seller can take back unsold tokens or a token sent by mistake. `updt_price` sets a new nonzero price, with the seller's authorization.
+
+### Tests
+
+Open the [`single_offer/src/test.rs`] file to follow along.
+
+[`single_offer/src/test.rs`]: https://github.com/stellar/soroban-examples/tree/main/single_offer/src/test.rs
+
+```rust title="single_offer/src/test.rs"
+// Try trading 20 buy_token for at least 11 sell_token - that wouldn't
+// succeed because the offer price would result in 10 sell_token.
+assert!(offer.try_trade(&buyer, &20_i128, &11_i128).is_err());
+// Buyer trades 20 buy_token for 10 sell_token.
+offer.trade(&buyer, &20_i128, &10_i128);
+// Verify that authorization is required for the buyer.
+assert_eq!(
+    e.auths(),
+    std::vec![(
+        buyer.clone(),
+        AuthorizedInvocation {
+            function: AuthorizedFunction::Contract((
+                offer.address.clone(),
+                symbol_short!("trade"),
+                (&buyer, 20_i128, 10_i128).into_val(&e)
+            )),
+            sub_invocations: std::vec![AuthorizedInvocation {
+                function: AuthorizedFunction::Contract((
+                    buy_token_client.address.clone(),
+                    symbol_short!("transfer"),
+                    (buyer.clone(), &offer.address, 20_i128).into_val(&e)
+                )),
+                sub_invocations: std::vec![]
+            }]
+        }
+    )]
+);
+```
+
+The one test registers two Stellar Asset Contracts as the tokens and runs in recording mode with `mock_all_auths()`. It creates the offer at 1 sell token for 2 buy tokens, funds it with 100, and checks that a trade asking for 11 sell tokens for 20 buy tokens fails and that a trade asking for 10 passes. It then checks the buyer's tree with `env.auths()`, the balances, a `withdraw` of 70 and a price change to 1 for 1, followed by a second trade.
+
+## What the Example Leaves Out {#limits}
+
+The example teaches the offer and the trade. A contract built from it for a real sale needs the changes below.
+
+### Who can create the offer {#first-create}
+
+Nothing checks who calls `create`. After the contract is deployed, the first caller who names themselves seller owns the offer and sets its tokens and price, and the intended seller's `create` fails.
+
+Create the offer in `__constructor`, which runs when the contract is created, in the same deployment, so the offer exists from the moment the contract does and no other caller can create it. Deploy from the seller's account. If another account deploys, pass `--auth-mode non-root` to `stellar contract deploy`, and have the seller sign the authorization entry.
+
+### When the seller can't receive {#seller-cannot-receive}
+
+The last transfer of `trade` pays the seller. When the seller can't receive the token they are paid in, that transfer fails, and with it every trade, whoever the buyer is; for a seller account with no trustline for an issued asset, the error is `Error(Contract, #13)`. The buyers keep their tokens, and trades pass again once the seller can receive.
+
+To keep the sale open whatever the seller's state, leave the proceeds in the contract and let the seller collect them: drop the last transfer, and the seller takes the buy token with `withdraw`, which already sends any token the contract holds. [Pay out from a contract](/docs/build/guides/tokens/pay-out-from-a-contract#record-and-claim) gives this design for a contract that pays many recipients, with a record per recipient.
+
+## Build the Contract
+
+To build the contract into a `.wasm` file, use the `stellar contract build` command in the `single_offer` directory.
+
+```sh
+stellar contract build
+```
+
+The `.wasm` file should be found in the `target` directory after building:
+
+```text
+target/wasm32v1-none/release/soroban_single_offer_contract.wasm
+```

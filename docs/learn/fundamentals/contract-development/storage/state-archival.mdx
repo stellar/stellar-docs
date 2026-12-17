@@ -16,6 +16,10 @@ All contract data has a Time To Live (TTL) that must be periodically extended. I
   - (usually) Automatically when an archived entry is accessed by `InvokeHostFunction` operation
   - (rarely) By manually building the `RestoreFootprintOp` operation
 
+Every validator keeps the network's live state. Archival keeps expired `Persistent` and `Instance` entries so that a transaction can restore them later; eviction then moves them out of the live state into an archive.
+
+An entry's lifetime is paid for with rent, a fee charged per byte of the entry and per ledger added to its lifetime. Rent ties what an entry costs to how long it is kept, and expiry and eviction remove from the live state what nobody pays for. The rules of rent, from when it is charged and who pays it to its rate, are in [Rent](/docs/learn/fundamentals/fees-resource-limits-metering#rent) on the fees page. [Default lifetime policies](/docs/build/guides/storage/storage-strategies#default-policies) works through what a lifetime policy costs, in numbers.
+
 ## Contract Data Type Descriptions
 
 The general usage and interface are similar for all storage types, though `Temporary` storage has no `extend_ttl_with_limits()` function. They differ mainly in fees and archival behavior, as follows:
@@ -27,7 +31,7 @@ The general usage and interface are similar for all storage types, though `Tempo
 - Suitable for time-bounded data (i.e. price oracles, signatures, etc.) and easily recreateable data.
 - Unlimited amount of storage.
 
-### `Instance`
+### `Instance` {#instance}
 
 - Most expensive fees (same price as `Persistent` storage).
 - Archived when TTL goes to 0, is automatically restored via the `InvokeHostFunction` operation (or restored manually by using the `RestoreFootprintOp` operation in rare cases).
@@ -43,7 +47,7 @@ The general usage and interface are similar for all storage types, though `Tempo
 - Unlimited amount of storage.
 - Suitable for user data that cannot be `Temporary` (i.e. balances).
 
-## Contract Data Automatic Restoration
+## Contract Data Automatic Restoration {#contract-data-automatic-restoration}
 
 Starting in Protocol 23 ([CAP-66: Soroban In-Memory Read Resource](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0066.md#automatic-entry-restoration)), archived `Persistent` or `Instance` contract entries can be automatically restored before a host function runs, but only if they're included in the transaction's restore list. In practice, this list is usually populated by the contract invocation simulation (via the Stellar RPC): if the simulation detects an access to an archived entry, it adds that entry to the restore list. When the resulting `InvokeHostFunction` operation executes, those entries are restored first, and then the host function runs; normal rent and fees still apply.
 
@@ -74,6 +78,8 @@ All `Instance` storage is stored in a single contract instance `LedgerEntry` and
 
 A call to `extend_ttl(threshold, extend_to)` extends the TTL of the contract instance entry to `extend_to` ledgers if its current TTL is `threshold` ledgers or less. For example, if `extend_ttl(100, 100)` is called and the contract instance entry has a current TTL of 50 ledgers, the TTL will be extended up to 100 ledgers. If `extend_ttl(100, 100)` is called and the contract instance entry has a current TTL of 150 ledgers, the TTL will not be extended and the `extend_ttl()` call is a no-op.
 
+`Persistent` and `Instance` storage also have `extend_ttl_with_limits`, since soroban-sdk 26. It takes `extend_to`, `min_extension` and `max_extension`, after the entry's key for `Persistent` storage: it extends the TTL up to `extend_to` ledgers, does nothing unless the extension is at least `min_extension` ledgers, and adds no more than `max_extension` ledgers.
+
 In addition to contract-defined TTL extensions using the `extend_ttl()` function, a contract data entry's TTL can be extended via the [`ExtendFootprintTTLOp`](#extendfootprintttlop) operation.
 
 ## Contract Code and Contract Instance lifetimes
@@ -82,37 +88,54 @@ Contract code entries and contract instances have lifetimes, and there are a cou
 
 If you would like to extend the contract code or contract instance separately, you can use `env.deployer().extend_ttl_for_code()` and `env.deployer().extend_ttl_for_contract_instance()` respectively. Calling both with the same parameters is equivalent to calling only `env.deployer().extend_ttl()`.
 
+`env.deployer().extend_ttl(contract, threshold, extend_to)` takes the address of the contract to extend, which can be a contract other than the caller, and the host checks no authorization for it. Any account can also extend any entry with an [`ExtendFootprintTTLOp`](#extendfootprintttlop), with no authorization, so an entry's TTL can't enforce a deadline.
+
 ## Behavior of transactions that try to access an archived Persistent entry
 
 Here are some important points to keep in mind when it comes to archived entries -
 
 1. A Soroban transaction that has a key to an archived Persistent entry in the footprint, but not in the transaction's restore list, will fail immediately during the apply stage prior to contract execution. It does not matter if the contract itself was going to access the entry. (If the entry _is_ included in the restore list, it's [automatically restored](#contract-data-automatic-restoration) before the host function runs instead.)
-2. Due to the previous point that archived entries can never make it into smart contract logic, there is no reason to write code in your contract to handle archived entries. The same applies to contract test cases - while you may want to write tests that check if your extension logic is correct, you don't need to write archival tests because the transaction will fail before getting to the contract. It is possible though to access an archived entry in a Soroban test case, in which case the test host restores a persistent entry automatically. You can read more about this in [Test TTL Extensions](/docs/build/guides/archival/test-ttl-extension).
+2. Due to the previous point that archived entries can never make it into smart contract logic, there is no reason to write code in your contract to handle archived entries. The same applies to contract test cases - while you may want to write tests that check if your extension logic is correct, you don't need to write archival tests because the network either restores the entry before the contract runs or fails the transaction. It is possible though to access an archived entry in a Soroban test case, in which case the test host restores a persistent entry automatically, with the minimum persistent TTL, and the call goes on. You can read more about this in [Test TTL Extensions](/docs/build/guides/archival/test-ttl-extension).
 3. Archived persistent entries can never be re-created. They must instead be restored. Once they are restored, then they can be modified or deleted.
 
-## Terms and Semantics
+## Archival and TTL Errors {#errors}
 
-### Live Until Ledger
+These errors come from an entry's lifetime and the network's TTL limits:
+
+| Error | When it happens |
+| --- | --- |
+| `INVOKE_HOST_FUNCTION_ENTRY_ARCHIVED`, the operation's result code | The transaction's footprint holds an archived entry that its restore list leaves out. The transaction fails before the contract runs (stellar-core 30.0.0, read in source). |
+| `Error(Storage, InvalidAction)`, with the message `trying to extend temporary entry past max TTL allowed by network: {} > {}` | `extend_ttl` on a `Temporary` entry asks for more than the [maximum TTL](#maximum-ttl) allows. For a function that declares no contract error type, a `try_` client call in a test reports it as `Error(Context, InvalidAction)` (test host, soroban-sdk 30.0.0 and 29.0.1). |
+
+[Debugging Contract Errors](/docs/learn/fundamentals/contract-development/errors-and-debugging/debugging-errors) lists the first, with the other errors a transaction can fail with.
+
+## Terms and Semantics {#terms-and-semantics}
+
+### Live Until Ledger {#live-until-ledger}
 
 Each `ContractData` and `ContractCode` entry has a `liveUntilLedger` field stored in its `LedgerEntry`. The entry is no longer live (i.e. either archived or deleted depending on storage type) when `current_ledger > liveUntilLedger`.
 
-### TTL
+### TTL {#ttl}
 
 An entry's Time To Live (TTL) is defined as how many ledgers remain until the entry is no longer live. For example, if the current ledger is 5 and an entry's live until ledger is 15, then the entry's TTL is 10 ledgers.
 
-### Minimum TTL
+### Minimum TTL {#minimum-ttl}
 
 For each entry type, there is a minimum TTL that the entry will have when being created or restored. This TTL minimum is enforced automatically at the protocol level.
 
 Minimum TTL is a network parameter. Refer to the [resource reference](https://lab.stellar.org/network-limits) on the Stellar Lab to find the current values.
 
-### Maximum TTL
+The network has two minimums: one for a new `Temporary` entry, and one for a new or restored `Persistent` or `Instance` entry. A TTL as the SDK reports it (`get_ttl` in a test) leaves out the current ledger, so a new `Persistent` entry shows a TTL one ledger less than the minimum. [Resource Limits & Fees](/docs/networks/resource-limits-fees) says where to read the current minimum and maximum TTLs of each network.
+
+### Maximum TTL {#maximum-ttl}
 
 On any given ledger, an entry's TTL can be extended up to the maximum TTL. This is a network parameter (see the [resource limits table](https://lab.stellar.org/network-limits) on the Stellar Lab for the current maximum TTL). Maximum TTL is not enforced based on when an entry was created, but based on the current ledger. For example, if an entry is created on January 1st, 2024, and the maximum TTL is 3,110,400 ledgers (about 180 days, the Mainnet value in December 2026), its TTL could initially be extended up to about June 29th, 2024. After this initial TTL extension, if the entry received another TTL extension later on January 10th, 2024, the TTL could be extended up to about July 8th, 2024. The `max_ttl()` function can be used to determine the current maximum allowed TTL.
 
+`max_ttl()` returns one ledger less than the maximum TTL, since a TTL counts the ledgers after the current one. An `extend_to` above it extends a `Persistent` entry only up to `max_ttl()`, and fails for a `Temporary` entry with the [error](#errors) above.
+
 ## Operations
 
-### ExtendFootprintTTLOp
+### ExtendFootprintTTLOp {#extendfootprintttlop}
 
 #### Semantics
 
@@ -131,6 +154,8 @@ struct ExtendFootprintTTLOp
 ```
 
 `ExtendFootprintTTLOp` is a Soroban operation that will extend the live until ledger of the entries specified in the _read-only set of the footprint_. The read-write set must be empty. The extension will make sure that the entries' TTL will be at least extendTo ledgers from now. The operation skips any entry that is archived or doesn't exist, and the transaction still succeeds. An archived entry must be restored before its TTL can be extended.
+
+The guide [Keep your contract's data alive](/docs/build/guides/archival/keep-data-alive) sends this operation from a scheduled job, with `stellar contract extend`.
 
 Let's look at this example below.
 
@@ -152,7 +177,7 @@ liveUntilLedger that is large enough.
 
 `ExtendFootprintTTLOp` is a Soroban operation, and therefore must be the only operation in a transaction. The transaction also needs to populate `SorobanTransactionData` transaction extension explained [here](/docs/learn/fundamentals/contract-development/contract-interactions/stellar-transaction#transaction-resources). To fill out `SorobanResources`, use the transaction simulation mentioned in the provided link. Since Protocol 23, extending a TTL doesn't count the size of the entries against `diskReadBytes`, so it can be 0.
 
-### RestoreFootprintOp
+### RestoreFootprintOp {#restorefootprintop}
 
 `RestoreFootprintOp` is, for the most part, no longer needed starting in Protocol 23, as archived entries included in a transaction's [restore list](#contract-data-automatic-restoration) (usually populated during transaction simulation) are automatically restored when the `InvokeHostFunctionOp` executes.
 
@@ -187,6 +212,11 @@ The restored entry will have its live until ledger extended to the [minimum TTL]
 ## Examples
 
 We've done our best to build tooling around state archival in both the Stellar RPC server as well as the JavaScript SDK to make it easier to deal with, and this set of examples demonstrates how to leverage it.
+
+Two guides restore archived entries with the Stellar SDKs, step by step:
+
+- [Restore archived contract data](/docs/build/guides/archival/restore-data): simulate an invocation, restore the archived persistent data that simulation reports, and retry.
+- [Restore a contract](/docs/build/guides/archival/restore-contract): restore an archived contract instance and the Wasm code behind it.
 
 ### Overview
 
