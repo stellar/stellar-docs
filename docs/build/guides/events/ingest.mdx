@@ -5,13 +5,22 @@ description: Use Stellar RPC's getEvents method to query contract events and sto
 
 Stellar RPC provides a [`getEvents` method] which allows you to query events from a smart contract. However, an RPC keeps events only for a limited window of recent ledgers. Each RPC operator sets this window with the `history-retention-window` setting. The default is 120960 ledgers, about 7 days. The [`getHealth` method] returns the window and the oldest ledger that a given RPC serves. If you need access to a longer-lived record of these events you'll want to "ingest" the events as they are published, maintaining your own record or database as events are ingested.
 
-There are many strategies you can use to ingest and keep the events published by a smart contract. Among the simplest might be using a community-developed tool such as [Mercury](https://mercurydata.app) which will take all the infrastructure work off your plate for a low subscription fee. Or, [indexers](/docs/data/indexers) can provide ingested event data for affordable prices.
+You can rely on one of the [indexers](/docs/data/indexers) that provide ingested event data, or ingest the events yourself.
 
-Another approach we'll explore here is using a cron job to query Stellar RPC periodically and store the relevant events in a locally stored SQLite database. We are going to use an Object Relational Mapper (ORM), allowing us to write database query directly in JavaScript, Python, or Go. In Java, we use plain JDBC instead.
+The approach we'll explore here is using a cron job to query Stellar RPC periodically and store the relevant events in a locally stored SQLite database. We are going to use an Object Relational Mapper (ORM), allowing us to write database query directly in JavaScript, Python, or Go. In Java, we use plain JDBC instead.
 
 ## Setup
 
 <Tabs>
+<Tab title="JavaScript">
+
+In a new Node.js project, install the Stellar SDK, Prisma ORM 7, and Prisma's driver adapter for SQLite:
+
+```sh
+npm install @stellar/stellar-sdk @prisma/client@7 @prisma/adapter-better-sqlite3@7 prisma@7
+```
+
+</Tab>
 <Tab title="Python">
 
 In a [virtual environment](https://docs.python.org/3/tutorial/venv.html), install the Python dependencies:
@@ -58,9 +67,17 @@ Create a Maven project (Java 17 or later) and add the Stellar SDK and the SQLite
 <Tabs>
 <Tab title="JavaScript">
 
-The finer details of choosing a Prisma configuration are beyond the scope of this document. You can get a lot more information in the [Prisma quickstart](https://www.prisma.io/docs/getting-started/quickstart). Here is our Prisma schema's model:
+The finer details of choosing a Prisma configuration are beyond the scope of this document. You can get a lot more information in the [Prisma quickstart](https://www.prisma.io/docs/v7/prisma-orm/quickstart/sqlite). We use the `prisma-client-js` generator, which Prisma 7 still supports, because it generates JavaScript that the script imports from `@prisma/client`. Save our Prisma schema as `schema.prisma` in the project folder: a `generator` block, an SQLite `datasource`, and the model:
 
 ```text
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
 model StellarEvent {
   id          String @id
   type        String
@@ -72,6 +89,24 @@ model StellarEvent {
   topic_4     String?
   value       String
 }
+```
+
+Prisma 7 reads the database's location from a config file, not from the schema. Save this as `prisma.config.mjs` next to the schema. We use an SQLite database in a file, `events.db`, so that the events outlive the script:
+
+```javascript
+import { defineConfig } from "prisma/config";
+
+export default defineConfig({
+  schema: "schema.prisma",
+  datasource: { url: "file:./events.db" },
+});
+```
+
+Create the table, then generate the Prisma client:
+
+```sh
+npx prisma db push
+npx prisma generate
 ```
 
 </Tab>
@@ -236,9 +271,11 @@ We'll use this model to create and query for the events stored in our database.
 
 First, we'll need to query the events from Stellar RPC. This simple example makes an RPC request using the [`getEvents` method], filtering for all `transfer` events that are emitted by the native XLM contract.
 
+A filter names the contract and the topics to match. Each topic is written as its value encoded as XDR in base64: `AAAADwAAAAh0cmFuc2Zlcg==` is the symbol `transfer`, which the JavaScript SDK writes with `nativeToScVal("transfer", { type: "symbol" }).toXdr("base64")`. `*` matches any one topic, and `**`, allowed only as the last segment, matches any number of further topics. A filter without `**` matches only events with exactly as many topics as it has segments: the filter below has four segments, and matches the asset contract's `transfer` events, which have four topics (`transfer`, the sender, the recipient, and the asset). [Publish events from a Rust contract](/docs/build/guides/events/publish#find-events) shows how a contract's event definition sets its topics.
+
 <Note>
 
-We are making some assumptions here. We'll assume that your contract sees enough activity, and that you are querying for events frequently enough that the most recent ledger in your database is still in the RPC's window. The approach we're taking is to find the largest (most recent) ledger sequence number in the database and query for events starting there. If that ledger has left the window, the events between it and the oldest ledger available are no longer on that RPC.
+We are making some assumptions here. We'll assume that your contract sees enough activity, and that you are querying for events frequently enough that the most recent ledger in your database is still in the RPC's window. The approach we're taking is to find the largest (most recent) ledger sequence number in the database and query for events starting there. If that ledger has left the window, the events between it and the oldest ledger available are no longer on that RPC. They can be read from a source that keeps older ledgers: [Galexie](/docs/data/indexers/build-your-own/galexie) exports ledger metadata, which holds each transaction's contract events, to a data lake. A gap is easier to avoid than to fill: start ingesting when the contract is deployed, and run the script well inside the window.
 
 </Note>
 <Tabs>
@@ -249,9 +286,13 @@ We use the `@stellar/stellar-sdk` library. We start from the latest ingested led
 ```javascript
 import { Server } from "@stellar/stellar-sdk/rpc";
 import { PrismaClient } from "@prisma/client";
+import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
 
 const server = new Server("https://soroban-testnet.stellar.org");
-const prisma = new PrismaClient();
+// the same events.db file as in prisma.config.mjs
+const prisma = new PrismaClient({
+  adapter: new PrismaBetterSqlite3({ url: "file:./events.db" }),
+});
 
 const latestEventIngested = await prisma.stellarEvent.findFirst({
   orderBy: [
@@ -450,7 +491,13 @@ static GetEventsResponse fetchEvents(long startLedger, String cursor) {
 
 ## Store Events in the Database
 
-One `getEvents` request returns 100 events by default and scans at most 10,000 ledgers, so it may not reach the newest ledger. Each response has a `cursor`, and a request that sends it continues where that response stopped. Now, we'll store the events of each response and follow the cursor until there is nothing newer. Each run fetches the events of the latest ingested ledger again, so we use the event's unique `id` to store every event only once. We're storing the event's topics and values as base64-encoded strings here, but you could decode the necessary topics and values into the appropriate data types for your use-case.
+One `getEvents` request returns 100 events by default and scans at most 10,000 ledgers, so it may not reach the newest ledger. A request can ask for up to 10,000 events with `limit`. The 10,000-ledger scan is fixed in the RPC's code. Each response has a `cursor`, and a request that sends it continues where that response stopped. Now, we'll store the events of each response and follow the cursor until there is nothing newer. Each run fetches the events of the latest ingested ledger again, so we use the event's unique `id` to store every event only once. We're storing the event's topics and values as base64-encoded strings here, but you could decode the necessary topics and values into the appropriate data types for your use-case.
+
+<Note>
+
+**The first run fetches the whole window.** With an empty database, the script starts near the oldest ledger the RPC keeps, so it fetches every matching event of the last 7 days. For the XLM contract on Testnet, that is several hundred thousand `transfer` events and a database of a few hundred megabytes. To try the script, stop it after a few responses: the next run continues from the latest ledger it stored.
+
+</Note>
 
 <Note>
 
@@ -474,11 +521,11 @@ while (true) {
           type: event.type,
           ledger: event.ledger,
           contract_id: event.contractId.toString(),
-          topic_1: event.topic[0]?.toXDR("base64") || null,
-          topic_2: event.topic[1]?.toXDR("base64") || null,
-          topic_3: event.topic[2]?.toXDR("base64") || null,
-          topic_4: event.topic[3]?.toXDR("base64") || null,
-          value: event.value.toXDR("base64"),
+          topic_1: event.topic[0]?.toXdr("base64") || null,
+          topic_2: event.topic[1]?.toXdr("base64") || null,
+          topic_3: event.topic[2]?.toXdr("base64") || null,
+          topic_4: event.topic[3]?.toXdr("base64") || null,
+          value: event.value.toXdr("base64"),
         },
       }),
     ),
@@ -702,20 +749,22 @@ public static void main(String[] args) throws SQLException {
 
 Save the JavaScript code as `script.mjs`. The `.mjs` extension tells Node.js that the file is an ES module, which `import` and top-level `await` need.
 
-A cron entry is an excellent way to automate this script to gather and ingest events every so often. You could configure this script to run as (in)frequently as you want or need. cron runs with a minimal `PATH`, so use the absolute path to `node`, `python`, or `java` in the entry (for example, the path that `which node` prints). This example would run the script every 24 hours at 1:14 pm:
+A cron entry is an excellent way to automate this script to gather and ingest events every so often. Since each run starts from the latest ingested ledger and follows the cursor until it has caught up, a run that comes late does not lose events, as long as that ledger is still inside the window. We recommend running at least several times a day, far more often than the window's 7 days by default, so that an outage of a day or two loses nothing.
+
+cron runs a command with a minimal environment: the `PATH` is short, no virtual environment is active, and the command does not start in your project folder. Each script opens `events.db` in the directory it starts from, so the entries below first change to the project folder, then call `node`, the virtual environment's `python`, or `java` by its absolute path (for example, the path that `which node` prints). This example would run the script every 24 hours at 1:14 pm, which is enough only if a missed run is noticed within days:
 
 <Tabs>
 <Tab title="JavaScript">
 
 ```sh
-14 13 * * * /absolute/path/to/node /absolute/path/to/script.mjs
+14 13 * * * cd /absolute/path/to/project && /absolute/path/to/node script.mjs
 ```
 
 </Tab>
 <Tab title="Python">
 
 ```sh
-14 13 * * * /absolute/path/to/python /absolute/path/to/script.py
+14 13 * * * cd /absolute/path/to/project && /absolute/path/to/venv/bin/python script.py
 ```
 
 </Tab>
@@ -724,7 +773,7 @@ A cron entry is an excellent way to automate this script to gather and ingest ev
 Run `go mod tidy` to add the remaining dependencies, build the program once with `go build -o ingest-events`, then run the binary:
 
 ```sh
-14 13 * * * /absolute/path/to/ingest-events
+14 13 * * * cd /absolute/path/to/project && ./ingest-events
 ```
 
 </Tab>
@@ -733,7 +782,7 @@ Run `go mod tidy` to add the remaining dependencies, build the program once with
 Package the program once as a runnable JAR that holds its dependencies (for example, with the Maven Shade plugin), then run the JAR:
 
 ```sh
-14 13 * * * /absolute/path/to/java -jar /absolute/path/to/ingest-events.jar
+14 13 * * * cd /absolute/path/to/project && /absolute/path/to/java -jar ingest-events.jar
 ```
 
 </Tab>
@@ -745,32 +794,32 @@ Here's another example that will run the script every 30 minutes:
 <Tab title="JavaScript">
 
 ```sh
-*/30 * * * * /absolute/path/to/node /absolute/path/to/script.mjs
+*/30 * * * * cd /absolute/path/to/project && /absolute/path/to/node script.mjs
 ```
 
 </Tab>
 <Tab title="Python">
 
 ```sh
-*/30 * * * * /absolute/path/to/python /absolute/path/to/script.py
+*/30 * * * * cd /absolute/path/to/project && /absolute/path/to/venv/bin/python script.py
 ```
 
 </Tab>
 <Tab title="Go">
 
 ```sh
-*/30 * * * * /absolute/path/to/ingest-events
+*/30 * * * * cd /absolute/path/to/project && ./ingest-events
 ```
 
 </Tab>
 <Tab title="Java">
 
 ```sh
-*/30 * * * * /absolute/path/to/java -jar /absolute/path/to/ingest-events.jar
+*/30 * * * * cd /absolute/path/to/project && /absolute/path/to/java -jar ingest-events.jar
 ```
 
 </Tab>
 </Tabs>
 
-[`getEvents` method]: ../../../data/apis/rpc/api-reference/methods/getEvents
+[`getEvents` method]: /docs/data/apis/rpc/api-reference/methods/getEvents
 [`getHealth` method]: /docs/data/apis/rpc/api-reference/methods/getHealth

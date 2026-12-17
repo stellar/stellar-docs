@@ -3,7 +3,7 @@ title: Publish events from a Rust contract
 description: Publish events from a Rust contract
 ---
 
-An event can contain topics, alongside the data it is publishing. The topics data can be any value or type you want.
+An event carries a list of topics and one data value. The topics can be any value or type you want. Topics are what a reader filters on: a filter compares each topic's encoded value exactly, and the data is not part of the filter.
 
 <Info>
 
@@ -23,7 +23,8 @@ pub struct Increment {
     count: u32,
 }
 
-// Events without explicit topics will use the struct name for the sole topic.
+// Events without explicit topics use the struct's name in snake case as their first topic,
+// and as their only topic when no field is marked `#[topic]`.
 // By default, the event data will follow the struct shape.
 // This event will be published with the following structure:
 // `["borrow"], data = {addr: Address, amount: i128}`
@@ -83,6 +84,76 @@ pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
     Transfer { from, to, amount }.publish(&env);
 }
 ```
+
+## Failed calls, the size limit, and the interface {#failed-calls-and-limits}
+
+An event published by a call that then fails is discarded with the call. This holds inside a [contract account's](/docs/build/guides/contract-accounts) `__check_auth` too: an event published before it rejects a request is discarded, so the rejection cannot be recorded on chain from there. When a contract calls another with the `try_` form of its client and the callee fails, the callee's events are dropped and the calling contract keeps its own.
+
+The events and the return value of one transaction share a size limit that the network sets. [Resource Limits & Fees](/docs/networks/resource-limits-fees) shows where to read its current value.
+
+Each `#[contractevent]` struct is also recorded in the contract's interface in its Wasm, with its topics and data fields, so that tools can decode it: the Stellar CLI prints each event's fields by name, and Rust bindings generate a type for it. A struct the contract never publishes is left out. `env.events().publish(topics, data)`, the function that publishes an event without a struct, is deprecated in favor of `#[contractevent]`.
+
+## How readers find your events {#find-events}
+
+By default, `#[contractevent]` sets an event's topics to the struct's name in snake case, as a `Symbol`, then each `#[topic]` field in order. A `topics = [...]` argument replaces the name with the symbols it lists. The other fields make up the data.
+
+Stellar RPC's [`getEvents`](/docs/data/apis/rpc/api-reference/methods/getEvents) method returns the events that match a request's filters. A request takes up to 5 filters, and each names up to 5 contract IDs and up to 5 topic filters. A topic filter is one to four segments long. A segment is a topic's value encoded as XDR in base64, which matches that topic exactly; `*` matches any one topic; and `**`, allowed only as the last segment, matches zero or more topics and does not count toward the four. A topic filter without `**` matches only events with exactly as many topics as it has segments. An event with more than four topics is therefore matched only by a topic filter that ends in `**`, or by a filter without topics, and no filter compares its topics after the fourth. The data is not part of any filter: a reader finds an event by its contract and its topics, then reads its data.
+
+The name topic is matched by the encoding of its `Symbol`, never by the plain string. For events named `deposit` and `withdraw`, the segments are:
+
+```text
+filter segment for deposit: AAAADwAAAAdkZXBvc2l0AA==
+filter segment for withdraw: AAAADwAAAAh3aXRoZHJhdw==
+```
+
+An RPC node keeps events for a limited window of recent ledgers. [Ingest events published from a contract](/docs/build/guides/events/ingest) covers that window and how to store events beyond it, and the [Indexers Overview](/docs/data/indexers) describes services that index contract data for you.
+
+## Design events for readers {#design-events}
+
+The recommendations below make your events easy for a reader, such as an app or an indexer, to find and to read. Each gives its reason.
+
+1. **Put each value a reader filters by in a `#[topic]` field.** Filters compare topics only, so a value in the data can be read but not searched for.
+2. **Keep to four topics in all.** With the default name topic, that is the name and at most three `#[topic]` fields; with `topics = [...]`, the symbols it lists count among the four. A topic filter has at most four segments before `**`, so every topic of such an event can be matched by its value.
+3. **Carry the state after the change in the data**, such as the account's new balance and the contract's new totals beside the amount. A reader that builds its view from events alone otherwise has to sum every earlier event to know a total, and one event it missed leaves that total wrong until it reads them all again. A vault's deposit event that follows this:
+
+   ```rust
+   #[contractevent]
+   #[derive(Clone, Debug, Eq, PartialEq)]
+   pub struct Deposit {
+       #[topic]
+       pub user: Address,
+       pub amount: i128,
+       pub shares: i128,
+       pub user_shares: i128,
+       pub total_assets: i128,
+       pub total_shares: i128,
+   }
+   ```
+
+4. **Publish an event for every change a reader shows**, an admin's change such as a pause included. A reader that builds its view from events learns of a change only through an event.
+5. **Make a field that only some events need an `Option`.** Since soroban-sdk 28, the default map data leaves out a field whose value is void, an `Option` that is `None` or the unit type `()`, so one event can serve both cases. Set `sparse = false` only when a reader must see the void fields in the data. With the same fields, the first struct below leaves `memo` out when it is `None`, and the second writes it as `Void`:
+
+   ```rust
+   #[contractevent]
+   pub struct Sparse {
+       #[topic]
+       pub user: Address,
+       pub amount: i128,
+       pub memo: Option<u32>,
+   }
+
+   #[contractevent(sparse = false)]
+   pub struct Dense {
+       #[topic]
+       pub user: Address,
+       pub amount: i128,
+       pub memo: Option<u32>,
+   }
+   ```
+
+   The contract's interface does not tell the two apart: apart from their names, a sparse and a `sparse = false` event with the same fields have identical entries. The interface does list every field and its type, so a reader can treat a missing key as a void field, which is right for both.
+
+6. **Publish a changed shape under a new name.** A filter selects events by their name topic, and events already published keep their old shape, so a reader that meets one name with two shapes has to handle both. The name topic is only the struct's name, so changing the fields does not change it.
 
 [token interface]: ../../../tokens/token-interface
 [Rust SDK documentation]: https://docs.rs/soroban-sdk/latest/soroban_sdk/_migrating/v23_contractevent/index.html
