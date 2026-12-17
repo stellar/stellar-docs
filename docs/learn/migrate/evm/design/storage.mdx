@@ -1,0 +1,275 @@
+---
+title: Storage for Solidity developers
+sidebarTitle: Storage
+description: "How Solidity mappings, arrays, and state variables translate to Stellar smart contracts, where every stored entry has a type, a lifetime, and rent to pay."
+---
+
+import Lifetimes from "/snippets/network-settings/lifetimes.mdx";
+
+In Solidity, there's one thing about storage you get to take for granted: it stays put. You declare a state variable, you write to it, and the value is still there the next time you look, whether that's tomorrow or in ten years. On Stellar, most of your data model will come across just fine: balances are still balances, and a `mapping` has a very natural equivalent. The big difference is that stored data has a _lifetime_, and keeping it around is something your contract has to plan for.
+
+On this page, we'll work out where each of your state variables should go, look at the EVM habits that deserve a second thought, and then put together a plan for keeping your data alive (and paying for it).
+
+<Info>
+
+The code and test results on this page were checked against Protocol 30 and soroban-sdk 30.0.0 in December 2026.
+
+</Info>
+
+## How storage works on Stellar {#the-rule}
+
+There are no numbered storage slots on Stellar. A contract stores its data in _ledger entries_, which are independent key-value records. An entry is identified by the contract's address, a storage type, and a key you choose. Each one also has a lifetime, called its time to live (TTL), which is counted in ledgers. A ledger is Stellar's version of a block, and a new one closes about every five seconds.
+
+You pick one of three storage types for each piece of data, and the choice matters most when that lifetime runs out:
+
+| Storage type | Good for | When its lifetime ends |
+| --- | --- | --- |
+| `persistent()` | Data you can't afford to lose, like a user's balance | The entry is archived, and has to be restored before it can be used again |
+| `instance()` | Small settings that nearly every call needs, like an admin address. They all live together in one entry, with one lifetime | The whole entry is archived, and can be restored |
+| `temporary()` | Data with a natural deadline, like an allowance | The entry is deleted, for good |
+
+"Archived" sounds scarier than it is. When a transaction needs an archived entry, the network can restore it just before your contract runs. You don't have to write any code for that: [simulating the transaction](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation) (the dry run you do before sending it) works out which entries need restoring, and whoever pays the transaction's fee covers the cost. If a transaction touches an archived entry _without_ restoring it, the transaction fails before your contract starts. Either way, your contract never mistakes an archived balance for an empty one.
+
+Temporary storage makes no such promise. Once a temporary entry expires, it looks exactly like an entry that was never written.
+
+<Warning>
+
+**Reading or writing an entry doesn't extend its lifetime.** Even a balance that changes every day will expire if nothing explicitly extends it. This is probably the easiest thing to miss when you port a contract, because everything works perfectly until it doesn't.
+
+</Warning>
+
+[State Archival](/docs/learn/fundamentals/contract-development/storage/state-archival) covers the whole lifecycle in detail.
+
+## Where your state variables go {#construct-map}
+
+Most Solidity storage patterns have a well-worn equivalent. The last column links to the matching section of our [storage strategies guide](/docs/build/guides/storage/storage-strategies), which goes much deeper on each one.
+
+| In Solidity | On Stellar | Learn more |
+| --- | --- | --- |
+| `mapping(K => V)` | One persistent entry per key, using an enum variant that holds the key: `DataKey::Balance(Address)` | [One entry per entity](/docs/build/guides/storage/storage-strategies#strategy-2-one-entry-per-entity--keyed-by-a-datakey-enum) |
+| Nested `mapping` | One entry per _combination_ of keys | [Composite keys](/docs/build/guides/storage/storage-strategies#strategy-3-composite-keys--multi-dimensional-lookups) |
+| An array with a known maximum size | A `Vec` in a single entry, with the maximum enforced in your code | [Bounded collections](/docs/build/guides/storage/storage-strategies#strategy-6-bounded-collections--a-capped-vec-or-map-in-one-entry) |
+| An array that can grow forever | A counter, plus one entry per index | [Enumeration](/docs/build/guides/storage/storage-strategies#strategy-8-enumeration--build-the-index-yourself) |
+| `EnumerableSet` | An index you maintain yourself, since a contract can't list its own keys | [Enumeration](/docs/build/guides/storage/storage-strategies#strategy-8-enumeration--build-the-index-yourself) |
+| `struct` | A `#[contracttype]` struct in one entry. Split it up if different callers update different fields | [Pack vs. split](/docs/build/guides/storage/storage-strategies#strategy-7-pack-vs-split--group-state-by-access-pattern) |
+| `constant` | A Rust `const`, which doesn't use storage at all |  |
+| `immutable` | A value you set once in `__constructor`, and keep in instance storage | [Singleton config](/docs/build/guides/storage/storage-strategies#strategy-1-singleton-config-in-instance-storage) |
+
+Let's see a few of those side by side. Here's a small contract that tracks points for its members:
+
+<CodeGroup>
+
+```solidity Solidity
+contract Points {
+    address public immutable admin;
+    mapping(address => uint256) public balances;
+    address[] public members;
+
+    constructor(address admin_) {
+        admin = admin_;
+    }
+
+    modifier onlyAdmin() {
+        require(msg.sender == admin, "not the admin");
+        _;
+    }
+
+    function mint(address to, uint256 amount) external onlyAdmin {
+        balances[to] += amount;
+    }
+
+    function addMember(address member) external onlyAdmin {
+        members.push(member);
+    }
+}
+```
+
+```rust Rust
+#![no_std]
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Vec};
+
+const MAX_MEMBERS: u32 = 50;
+
+const DAY_IN_LEDGERS: u32 = 17_280; // at about five seconds per ledger
+const BALANCE_THRESHOLD: u32 = 23 * DAY_IN_LEDGERS;
+const BALANCE_EXTEND_TO: u32 = 30 * DAY_IN_LEDGERS;
+
+#[contracttype]
+pub enum DataKey {
+    Admin,            // instance storage
+    Balance(Address), // persistent storage, one entry per holder
+    Members,          // persistent storage, the whole list in one entry
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    NegativeAmount = 1,
+    TooManyMembers = 2,
+}
+
+#[contract]
+pub struct Points;
+
+#[contractimpl]
+impl Points {
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage().instance().set(&DataKey::Admin, &admin);
+    }
+
+    pub fn mint(env: Env, to: Address, amount: i128) -> Result<(), Error> {
+        require_admin(&env);
+        // An i128 can be negative, so we check for what uint256 rules out.
+        if amount < 0 {
+            return Err(Error::NegativeAmount);
+        }
+
+        let key = DataKey::Balance(to);
+        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        env.storage().persistent().set(&key, &(balance + amount));
+
+        // No Solidity equivalent! This keeps the entry from expiring.
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, BALANCE_THRESHOLD, BALANCE_EXTEND_TO);
+        Ok(())
+    }
+
+    pub fn add_member(env: Env, member: Address) -> Result<(), Error> {
+        require_admin(&env);
+        let mut members: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Members)
+            .unwrap_or(Vec::new(&env));
+        if members.len() >= MAX_MEMBERS {
+            return Err(Error::TooManyMembers);
+        }
+        members.push_back(member);
+        env.storage().persistent().set(&DataKey::Members, &members);
+        Ok(())
+    }
+}
+
+fn require_admin(env: &Env) {
+    let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+    admin.require_auth();
+}
+```
+
+</CodeGroup>
+
+The `DataKey` enum does the job your list of state variables used to do: it's the whole storage layout, in one place. You'll see some version of it in nearly every Stellar contract. (Stick to a single enum, though. Two variants with the same name and fields [point to the same entry](/docs/learn/fundamentals/contract-development/storage/persisting-data#keys), even when they belong to different enums.)
+
+The member list gets a hard cap, because a `Vec` lives in a single entry. Adding one member means reading and saving the whole list, and an entry can only be [so big](/docs/networks/resource-limits-fees#sizes) (64 KiB on mainnet). If your list really does need to grow without limit, give each item its own entry instead.
+
+<Note>
+
+To keep the example short, only `mint` extends anything. In a real contract, the member list and the contract's instance need a plan too. We'll get to that [below](#lifetimes). And where `public` gives you a getter in Solidity, here you'd write a function that returns the balance.
+
+</Note>
+
+## EVM habits that need a second look {#assumptions}
+
+Some of the things you know about storage are so ingrained that you may not notice you're relying on them.
+
+**"An unset value is zero."** Reading a missing key on Stellar gives you `None`, and you decide what that means. For a persistent balance, `.unwrap_or(0)` is a perfectly good answer. For temporary data, be careful: `None` could mean "never written" _or_ "expired", and your contract can't tell which. If you keep used nonces in temporary storage, for example, an expired nonce looks brand new. The guide has a worked example of [what a missing entry means](/docs/build/guides/storage/storage-strategies#missing-entry).
+
+**"I can touch as many slots as I have gas for."** Every smart contract transaction on Stellar declares up front which entries it will read and write (its _footprint_), and there are [hard limits](/docs/networks/resource-limits-fees#transaction-limits) on how many it can include. It's a bit like an [EIP-2930](https://eips.ethereum.org/EIPS/eip-2930) access list, except it isn't optional. Simulation fills it in for you, but a loop over all of your users will hit the limit no matter how much you're willing to pay. (You'd run into Ethereum's [gas cap](https://eips.ethereum.org/EIPS/eip-7825) eventually, too, but this wall is a lot closer.) [Fit your contract in the resource limits](/docs/build/guides/fees/resource-limits) shows how to restructure one.
+
+**"Clearing storage earns a refund."** The EVM gives back [some gas](https://eips.ethereum.org/EIPS/eip-3529) when you clear a slot. On Stellar, you can delete an entry, but you won't get back any of the rent already paid for it, and the deletion is charged as a write.
+
+**"I have to protect my storage layout when I upgrade."** You can let go of storage gaps and [ERC-7201](https://eips.ethereum.org/EIPS/eip-7201) namespaces, because there are no slots to collide. A contract can [replace its own code](/docs/build/guides/conventions/upgrading-contracts) and keep both its address and its entries, with no proxy in between. There are two new things to look out for, though. The first is the _name_ of an enum variant, because it's [part of the key](/docs/learn/fundamentals/contract-development/storage/persisting-data#keys). If you rename `Balance` to `Points`, the new code will look in a different place and find nothing there. The second is the shape of a struct you've already stored. If you add a field or rename one, the new code can't read the old entries, and the call fails. (A new field that's an `Option` is fine, and reads as `None`.) [Migrating contract storage](/docs/build/guides/storage/migrate-contract-storage) walks through changing a struct safely.
+
+**"Transient storage is for scratch data, so temporary storage must be too."** The names are close, but the behavior isn't. [EIP-1153](https://eips.ethereum.org/EIPS/eip-1153) transient storage disappears at the end of the transaction, while a temporary entry sticks around for at least a day on mainnet. Stellar doesn't have a direct equivalent. If you were reaching for a reentrancy lock, you can skip it: [the network refuses re-entry](/docs/learn/migrate/evm/design/call-patterns#re-entry) on its own.
+
+**"One shared counter is no big deal."** Stellar can run transactions in parallel, as long as they don't conflict. Two transactions conflict when one of them writes an entry that the other one reads or writes, so a running total that every call updates will force those calls to run one after another. Keep per-user data in per-user entries, and think twice about global totals you don't really need.
+
+## Planning for lifetimes {#lifetimes}
+
+So, how long do you have? The network sets a minimum lifetime for every new entry, and a maximum that any entry can be extended to:
+
+<Lifetimes />
+
+Validators can vote to change these values, and [Resource Limits & Fees](/docs/networks/resource-limits-fees#read-settings) shows how to read the current ones. Notice how much shorter the minimums are on testnet. That can actually work in your favor, since a missing extension will show up there in a week instead of four months.
+
+To extend an entry, your contract calls `extend_ttl(key, threshold, extend_to)`. If the entry has `threshold` ledgers or fewer left, its lifetime is extended to `extend_to` ledgers from now. If it has more than that, nothing happens (and nothing is charged for an extension).
+
+### A plan for per-user data {#per-user-policy}
+
+The `mint` function above uses a threshold of 23 days and a target of 30. That's what the storage strategies guide [suggests for balances](/docs/build/guides/storage/storage-strategies#default-policies) and other per-user records. It's a reasonable starting point, not a rule of the network, so feel free to adjust it. Here's how it plays out on mainnet for Alice's balance:
+
+1. Alice gets her first points. Her new entry starts with about 120 days, which is well above our threshold, so `extend_ttl` doesn't do anything yet.
+2. About 97 days later, her entry is down to 23 days. The next `mint` to Alice extends it back to 30.
+3. As long as she keeps receiving points, this repeats at most once a week.
+4. If she goes quiet, the entry is eventually archived. The next transaction that needs it restores it, and it starts over with about 120 days.
+
+The transaction that triggers an extension is the one that pays for it. In a token, that means a sender will sometimes pay to extend the _recipient's_ balance. It's a small amount, but it's good to know where it comes from.
+
+Data that the whole contract depends on deserves a more generous plan. That includes the contract itself: its instance and its code are entries with lifetimes of their own, and if either one is archived, whoever calls next gets stuck paying to restore it. One call covers both, and it doesn't take a key: `env.storage().instance().extend_ttl(threshold, extend_to)`. The guide has [suggested policies](/docs/build/guides/storage/storage-strategies#default-policies) for configuration, shared state, and deadlines, along with what they cost.
+
+Of course, `extend_ttl` only helps if somebody calls your contract. For data that has to survive long quiet stretches, you'll want something on the outside extending it on a schedule. [Keep your contract's data alive](/docs/build/guides/archival/keep-data-alive) builds exactly that.
+
+<Warning>
+
+**Don't use an entry's lifetime to enforce a deadline.** Anyone can extend any entry on Stellar, without asking the contract, so "it must have expired by now" is never a safe assumption. Store the deadline in the value, and check it in your code.
+
+</Warning>
+
+## What it costs {#rent}
+
+On the EVM, you pay to write a slot and then it's yours. On Stellar, you pay _rent_, which is based on the size of the entry and how many ledgers you're adding to its lifetime. It's paid up front, as part of the transaction fee, when an entry is created, extended, or restored (or when it grows). There's no separate balance to keep topped up.
+
+To give you a feel for the numbers, a balance entry like Alice's is 148 bytes. At mainnet's rates in December 2026, the rent to create it (including those first 120 days or so) is about 0.025 XLM, and a full year works out to about 0.075 XLM. Temporary entries pay half as much. Those figures only cover rent, not the rest of the transaction fee, and the rate can go up as the network stores more data. The [fees page](/docs/learn/fundamentals/fees-resource-limits-metering#rent) explains how it's set.
+
+Why do it this way? Every validator has to keep the network's live data on hand. With rent, the cost of an entry is tied to how long it actually stays there, and data that nobody is using can move out of the way without being lost.
+
+## Testing lifetimes {#test}
+
+You don't need to wait 120 days to find out whether your plan works. In a test, you can move the ledger forward yourself, then check the result with `get_ttl` (which is only available in tests). This one covers the first two steps of Alice's story. (Add `#[cfg(test)] mod test;` to your `lib.rs` to include it.)
+
+```rust title="src/test.rs"
+use super::*;
+use soroban_sdk::testutils::{storage::Persistent as _, Address as _, Ledger as _};
+
+#[test]
+fn minting_keeps_a_balance_alive() {
+    let env = Env::default();
+    env.mock_all_auths();
+    // Mainnet's lifetimes, set before we register the contract.
+    env.ledger().with_mut(|l| {
+        l.min_persistent_entry_ttl = 2_073_600;
+        l.min_temp_entry_ttl = 17_280;
+        l.max_entry_ttl = 3_110_400;
+    });
+
+    let admin = Address::generate(&env);
+    let contract_id = env.register(Points, (&admin,));
+    let client = PointsClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let key = DataKey::Balance(alice.clone());
+    let ttl = || env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&key));
+
+    // A new entry starts with about 120 days, so our policy has nothing to do yet.
+    client.mint(&alice, &100);
+    assert_eq!(ttl(), 2_073_599);
+
+    // After 100 days, fewer than 23 remain. This mint extends the entry to 30.
+    env.ledger()
+        .with_mut(|l| l.sequence_number += 100 * DAY_IN_LEDGERS);
+    client.mint(&alice, &100);
+    assert_eq!(ttl(), BALANCE_EXTEND_TO);
+}
+```
+
+There are two things to watch for here. The test environment's default lifetimes are very different from mainnet's, so set them yourself, like we did above. And be sure to check the _lifetime_, not just the value. The test environment automatically restores an archived persistent entry when you read it, so a test that only asks "is the balance still there?" will pass even if your contract never extends anything.
+
+[Test TTL extension logic](/docs/build/guides/archival/test-ttl-extension) has more examples, including how to [simulate an expired entry](/docs/build/guides/archival/test-ttl-extension#expired-entry).
+
+## Where to go next {#next}
+
+- Use the [decision path](/docs/build/guides/storage/storage-strategies#decision-path-composing-strategies) in the storage strategies guide to choose a layout for each piece of your contract's state.
+- See how [call patterns](/docs/learn/migrate/evm/design/call-patterns) change, including re-entry, callbacks, and proxies.
+- If you're porting a token, [tokens and value](/docs/learn/migrate/evm/design/tokens-and-value) covers what happens to `msg.value`, decimals, and balances.
