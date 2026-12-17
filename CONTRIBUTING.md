@@ -138,6 +138,8 @@ Automatic regeneration of the cookbook and manual is paused while the scripts ar
 
 To the extent possible, anything that changes a page's URL needs a redirect. Redirects are entries in `config/redirects.json` (`{ "source": "/old/path", "destination": "/new/path" }`; wildcards use `:slug*`). If your PR moves or renames pages, add the redirects and call it out in the description. `pnpm check:links` checks that redirect destinations exist.
 
+Run `pnpm check:critical-pointers` for an offline advisory report on historically broken redirects and canonical pointers listed in `config/critical-docs-pointers.json`. Use `--strict` when checking a local change that should preserve all listed entries. This check verifies repository configuration and references, not the deployed redirects, the Discord server behind an invite, or GitHub availability.
+
 ### Custom code is a last resort
 
 We keep custom code on this site as small as possible, and prefer Mintlify's built-in components and settings. When something seems to need custom code, work down this list and stop at the first rung that works:
