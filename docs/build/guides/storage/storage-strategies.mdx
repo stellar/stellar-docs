@@ -5,6 +5,11 @@ description: Twelve storage layout strategies for Soroban contracts, with diagra
 ---
 
 import { StorageDiagram } from "/snippets/storage-diagram.jsx";
+import AsOf from "/snippets/network-settings/as-of.mdx";
+import TransactionLimits from "/snippets/network-settings/transaction-limits.mdx";
+import LedgerLimits from "/snippets/network-settings/ledger-limits.mdx";
+import Sizes from "/snippets/network-settings/sizes.mdx";
+import Lifetimes from "/snippets/network-settings/lifetimes.mdx";
 
 How experienced teams lay out contract state on Stellar — from a first counter to protocol-scale data layouts. The strategies below are ordered from simplest to most complex and grounded in current production contracts and official examples. They are not mutually exclusive: each one applies to a _piece_ of state, not to a whole contract, and production contracts routinely compose several — a single lending pool keeps its config in instance storage (Strategy 1), one entry per user position (Strategy 2), and a bounded reserve list (Strategy 6). Use the [decision path](#decision-path-composing-strategies) to pick a strategy per piece of state.
 
@@ -12,9 +17,9 @@ How experienced teams lay out contract state on Stellar — from a first counter
 
 **Protocol and limits snapshot**
 
-**Checked:** October 22, 2026. **Protocol:** Stellar Protocol 29, with the [SLP-0007](https://github.com/stellar/stellar-protocol/blob/master/limits/slp-0007.md) network settings upgrade that went live on Mainnet the same day.
+**Checked:** December 3, 2026, against Mainnet's settings at ledger 65,799,107. **Protocol:** Stellar Protocol 30. The per-ledger limits include the [SLP-0007](https://github.com/stellar/stellar-protocol/blob/master/limits/slp-0007.md) network settings upgrade, live on Mainnet since October 22, 2026.
 
-Mainnet resource limits are network settings that validators can change, and the strategy list itself can grow with the ecosystem. Verify any limit quoted here — such as the 200 disk-read-entry and 200 write-entry caps per transaction — with `stellar network settings --network mainnet` or on [Stellar Laboratory](https://lab.stellar.org/network-limits). The current values are tabulated in the [appendix](#appendix-mainnet-limits).
+Mainnet resource limits are network settings that validators can change, and the strategy list itself can grow with the ecosystem. Verify any limit quoted here — such as the 200 disk-read-entry and 200 write-entry caps per transaction — with `stellar network settings --rpc-url <mainnet RPC URL> --network-passphrase "Public Global Stellar Network ; September 2015"` (see [RPC providers](/docs/data/apis/rpc/providers) for a mainnet RPC URL) or on [Stellar Laboratory](https://lab.stellar.org/network-limits). The current values are tabulated in the [appendix](#appendix-mainnet-limits).
 
 </Info>
 
@@ -71,7 +76,7 @@ That is the machinery every strategy below manages. The rest of this guide walks
 
 The italic line under each heading is a quick-facts summary; the storage tiers it names are where production contracts most commonly apply the pattern, **not a requirement** — most patterns work on any tier whose lifecycle fits the data.
 
-## Strategy 1: Singleton config in instance storage
+## Strategy 1: Singleton config in instance storage {#strategy-1-singleton-config-in-instance-storage}
 
 _instance · O(1) · no separate footprint entry_
 
@@ -140,13 +145,76 @@ pub fn read_balance(e: &Env, addr: Address) -> i128 {
 }
 ```
 
-Note the two idioms: **absent-means-default** (don't create entries to store zero) and **bump-on-access** (see Strategy 5).
+Note the two idioms: **absent-means-default** (don't create entries to store zero), which holds where the storage type makes a missing entry mean "never set" ([what a missing entry means](#missing-entry)), and **bump-on-access** (see Strategy 5).
+
+### What a missing entry means {#missing-entry}
+
+Strategy 2's `read_balance` reads an absent balance entry as 0. Whether that default is safe depends on the storage type, because a missing entry means something different in each.
+
+| Storage type | What a missing entry means |
+| --- | --- |
+| Persistent | **A missing entry means:** Never set, or removed. An archived entry is restored before the contract runs, or the transaction fails<br/>**A default value is safe when:** "Never set" and the default mean the same thing, as a zero balance does |
+| Instance | **A missing entry means:** Never set, or removed, as for persistent data<br/>**A default value is safe when:** The same |
+| Temporary | **A missing entry means:** Never set, removed, or expired; the contract can't tell which<br/>**A default value is safe when:** Never for data that guards a deadline, such as the replay mark below |
+
+A persistent or instance entry whose lifetime ends is archived. The network restores it before the contract runs when the transaction lists it in its restore list, which simulation fills in. Otherwise the transaction fails, so a contract never reads it as absent. A temporary entry whose lifetime ends is deleted, and `get` returns `None` for it, as for an entry never written.
+
+The case that loses funds is a replay guard. This contract marks each nonce of a signed message as used in temporary storage, and `redeem` reads a missing mark as "unused". The example leaves out the signature check. In your contract, the signature must cover both the nonce and `expires_at`, and the key needs the signer too if more than one account signs.
+
+```rust
+/// Unsafe: an expired mark reads as "unused".
+pub fn redeem(e: Env, nonce: u64) -> Result<(), Error> {
+    let key = DataKey::Used(nonce);
+    if e.storage().temporary().get(&key).unwrap_or(false) {
+        return Err(Error::AlreadyUsed);
+    }
+    e.storage().temporary().set(&key, &true);
+    Ok(())
+}
+
+/// The message carries the ledger it expires at; the mark lives at least
+/// until then.
+pub fn redeem_until(e: Env, nonce: u64, expires_at: u32) -> Result<(), Error> {
+    let now = e.ledger().sequence();
+    if now > expires_at {
+        return Err(Error::MessageExpired);
+    }
+    let key = DataKey::Used(nonce);
+    if e.storage().temporary().get(&key).unwrap_or(false) {
+        return Err(Error::AlreadyUsed);
+    }
+    e.storage().temporary().set(&key, &true);
+    let ledgers_left = expires_at - now;
+    e.storage()
+        .temporary()
+        .extend_ttl(&key, ledgers_left, ledgers_left);
+    Ok(())
+}
+```
+
+With the test host set to mainnet's [minimum lifetime](/docs/learn/fundamentals/contract-development/storage/state-archival#minimum-ttl) for a temporary entry, 17,280 ledgers (Protocol 30), the mark of `redeem` expires a day after it is written, and the same nonce is accepted again (test host, soroban-sdk 30.0.0):
+
+```text wrap
+test test::replay_default_unused_accepts_nonce_after_mark_expires ... ledger 0: first redeem Ok(Ok(())); mark lifetime 17279; replay Err(Ok(AlreadyUsed))
+ledger 17280, past the mark's lifetime: replay Ok(Ok(()))
+```
+
+`redeem_until` takes the ledger the message expires at, refuses the message after it, and keeps the mark alive until then, so the mark disappears only once the message is refused anyway. A deadline more than `max_ttl()` ledgers ahead makes the call fail, since a temporary entry can't be extended past that lifetime ([Default lifetime policies](#default-policies)):
+
+```text wrap
+...
+ledger 51841, past the mark's lifetime: replay Err(Ok(MessageExpired))
+```
+
+Use a default for a missing entry only where "never set" and the default mean the same thing. For temporary data that guards a deadline, put the deadline in the value or the signed message and check it, or keep the guard in persistent storage. To check an expiry in a test, move the ledger past the entry's lifetime, as the [lifetime testing guide](/docs/build/guides/archival/test-ttl-extension#expired-entry) shows.
+
+The [state archival page](/docs/learn/fundamentals/contract-development/storage/state-archival) describes the storage types and lifetimes.
 
 **Trade-offs**
 
 - O(1) lookup and update; different users' entries do not conflict with each other, although other shared entries in those transactions still can.
 - You lose enumeration entirely — there is no way to list all `Balance(..)` keys on-chain. If you need "all holders", add an index (Strategy 8) or index events off-chain.
-- Aggregate rent grows with the population — unbounded users mean an unbounded total — but per-interaction cost stays flat. Rent falls on the transaction's fee payer when an entry is created, enlarged, restored, or extended, so with bump-on-access each user funds their own entry.
+- Aggregate rent grows with the population — unbounded users mean an unbounded total — but per-interaction cost stays flat. Rent falls on the transaction's fee payer when an entry is created, enlarged, restored, or extended, so with bump-on-access the fee payer of each transaction pays for every entry the transaction extends, other users' entries included.
 
 **In the wild**
 
@@ -201,7 +269,7 @@ The difference is size versus safety: the tuple form is smaller (120 B vs 160 B 
 - [`soroswap/core`](https://github.com/soroswap/core) — [`PairAddressesByTokens(Pair(Address, Address))`](https://github.com/soroswap/core/blob/bb90a65556d8eee0dc698ac75de0f280e547fedc/contracts/factory/src/storage.rs#L15) with the [sorted token tuple](https://github.com/soroswap/core/blob/bb90a65556d8eee0dc698ac75de0f280e547fedc/contracts/factory/src/pair.rs#L21-L27) → O(1) pair lookup.
 - [`OpenZeppelin/stellar-contracts`](https://github.com/OpenZeppelin/stellar-contracts) — access-control membership uses [`HasRole(Address, Symbol)`](https://github.com/OpenZeppelin/stellar-contracts/blob/34fd71403d59dfc0947fcede227313f37dd23635/packages/access/src/access_control/storage.rs#L23).
 
-## Strategy 4: Temporary storage for data with a deadline
+## Strategy 4: Temporary storage for data with a deadline {#strategy-4-temporary-storage-for-data-with-a-deadline}
 
 _temporary · half rent · deleted on TTL expiry_
 
@@ -238,7 +306,7 @@ The TTL alone is not the whole guarantee, for two reasons: the network enforces 
 **Trade-offs**
 
 - Half-price rent; entries are deleted on TTL expiry without a cleanup transaction.
-- Deleted means deleted — never put funds-bearing or must-not-lose state here. If nobody extends the entry and it expires early, your code must treat "absent" identically to "expired".
+- Deleted means deleted — never put funds-bearing or must-not-lose state here. If nobody extends the entry and it expires early, your code must treat "absent" identically to "expired" (see [what a missing entry means](#missing-entry)).
 - Minimum TTL is about 1 day — shorter deadlines must be enforced by the value check, not the TTL.
 
 **In the wild**
@@ -258,17 +326,17 @@ _persistent · instance · rent tracks usage_
 
 <StorageDiagram n={5} />
 
-**The pattern.** A common policy uses two constants: when code explicitly calls `extend_ttl()` and fewer than `THRESHOLD` ledgers remain, extend the entry to `BUMP`. Contracts often call it after successful reads and writes:
+**The pattern.** A common policy uses two constants: when code explicitly calls `extend_ttl()` and **at most** `THRESHOLD` ledgers remain, extend the entry to `BUMP`. Contracts often call it after successful reads and writes:
 
 ```rust
 pub(crate) const DAY_IN_LEDGERS: u32 = 17280;
 pub(crate) const BALANCE_BUMP_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;                         // target ~30 days at the current close time
-pub(crate) const BALANCE_LIFETIME_THRESHOLD: u32 = BALANCE_BUMP_AMOUNT - DAY_IN_LEDGERS; // when < ~29 days remain at the current close time
+pub(crate) const BALANCE_LIFETIME_THRESHOLD: u32 = BALANCE_BUMP_AMOUNT - DAY_IN_LEDGERS; // at or below 501,120 ledgers (about 29 days)
 
 pub fn balance(e: &Env, addr: Address) -> i128 {
     let key = DataKey::Balance(addr);
     if let Some(balance) = e.storage().persistent().get::<_, i128>(&key) {
-        // reading counts as activity: extend the TTL once below the threshold
+        // This read explicitly renews the entry at or below the threshold.
         e.storage().persistent().extend_ttl(&key, BALANCE_LIFETIME_THRESHOLD, BALANCE_BUMP_AMOUNT);
         balance
     } else {
@@ -277,7 +345,15 @@ pub fn balance(e: &Env, addr: Address) -> i128 {
 }
 ```
 
-`extend_ttl(threshold, extend_to)` changes nothing when the current TTL is at least `threshold`; otherwise it extends the TTL to `extend_to`. With `THRESHOLD = BUMP − 17,280`, repeated calls can extend an active entry at most once per 17,280 ledgers. Examples from current source:
+The threshold is 501,120 ledgers and the target is 518,400, measured from the current ledger. Equality qualifies.
+
+| Remaining before `extend_ttl` | Remaining after | Ledgers added |
+| ----------------------------- | --------------- | ------------- |
+| 501,121 · above threshold     | 501,121         | 0             |
+| **501,120 · at threshold**    | **518,400**     | **17,280**    |
+| 501,119 · below threshold     | 518,400         | 17,281        |
+
+With `THRESHOLD = BUMP − 17,280`, repeated calls can extend an active entry at most once per 17,280 ledgers. Examples from current source:
 
 | Codebase | Data class | Threshold → Bump |
 | --- | --- | --: |
@@ -300,6 +376,67 @@ The same threshold → bump call exists on temporary storage and suits regenerab
 - [`stellar/soroban-examples`](https://github.com/stellar/soroban-examples) — the token example's [`balance.rs`](https://github.com/stellar/soroban-examples/blob/14c069cccf85e552d4d80c8122e00a61a5723aae/token/src/balance.rs#L4-L14) explicitly extends balance TTLs.
 - [`blend-capital/blend-contracts-v2`](https://github.com/blend-capital/blend-contracts-v2) — [`get_persistent_default()`](https://github.com/blend-capital/blend-contracts-v2/blob/ba22b487b2c5057a4ecc28b05b5193c28e4bd117/backstop/src/storage.rs#L97-L112) combines reads with explicit extensions.
 - [`soroswap/core`](https://github.com/soroswap/core) — [`get_persistent_extend_or_error()`](https://github.com/soroswap/core/blob/bb90a65556d8eee0dc698ac75de0f280e547fedc/contracts/factory/src/storage.rs#L36-L49) reads and extends in one helper.
+
+### Default lifetime policies {#default-policies}
+
+A policy gives each kind of data a storage type, a threshold and a target for `extend_ttl`, and a moment when the contract extends it. The network bounds every policy: a new or restored persistent entry starts with the network's [minimum lifetime](/docs/learn/fundamentals/contract-development/storage/state-archival#minimum-ttl), 2,073,600 ledgers, about 120 days, and no entry lives longer than the [maximum lifetime](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl), 3,110,400 ledgers, about 180 days (mainnet, Protocol 30, ledger 65,799,107).
+
+The table is a recommendation, with the reason for each row on its "Reason" line. Days are counted at 17,280 ledgers, the network's target of one ledger every five seconds.
+
+| Kind of data | Policy and reason |
+| --- | --- |
+| Contract configuration (admin, fee settings) | **Storage type:** Instance<br/>**Threshold → target:** `max_ttl()` minus 30 days → `max_ttl()`<br/>**Extended when:** In every function<br/>**Reason:** Every function that reads the configuration needs it; the longest target keeps the contract callable longest after its last call. One call every 30 days pays a month of rent for the instance and the contract's code |
+| Shared state that doesn't belong in the instance entry (a capped list of reserves, per-asset data) | **Storage type:** Persistent<br/>**Threshold → target:** `max_ttl()` minus 30 days → `max_ttl()`<br/>**Extended when:** In every function that reads it<br/>**Reason:** Once archived, it makes the next caller pay to restore it |
+| Balances and other per-user records | **Storage type:** Persistent<br/>**Threshold → target:** 23 days (397,440) → 30 days (518,400)<br/>**Extended when:** On every read and write<br/>**Reason:** The call that touches a record pays its extension, so a transfer extends the recipient's record at the sender's cost. Once the policy has extended a record, an idle one has at most 30 days of rent paid ahead; a new or restored record starts at the minimum lifetime, 120 days, and the policy first extends it about 97 days later |
+| Data that must outlive its users' activity (escrowed funds, a vesting schedule) | **Storage type:** Persistent<br/>**Threshold → target:** `max_ttl()` minus 30 days → `max_ttl()`<br/>**Extended when:** On every access, and by a job outside the contract<br/>**Reason:** No call may come for months, and only an outside extension keeps it live |
+| Data bound to a deadline (allowances, replay marks) | **Storage type:** Temporary<br/>**Threshold → target:** The ledgers left until the deadline, for both<br/>**Extended when:** When written<br/>**Reason:** The deadline is stored in the value and checked, as in [the replay guard](#missing-entry). The record lives at least until the deadline (and at least the minimum temporary lifetime), and anyone can extend it, so the value check enforces the deadline; data read after the deadline, such as an auction's bids at settlement, goes in persistent storage |
+
+A new persistent entry starts with the minimum lifetime, about 120 days, which is longer than a 30-day target. A per-user policy therefore does nothing until the remaining lifetime falls to its threshold: 97 days after creation for the 23-day threshold of the per-user row, when 23 days of the minimum lifetime remain, and 91 days after creation for a 29-day threshold. Extending instance storage also extends the contract's code entry, so the configuration row keeps the contract's code live as well. A temporary entry can't be extended past the lifetime `max_ttl()` returns, 3,110,399 ledgers, about 180 days, so data whose deadline is further away goes in persistent storage.
+
+The gap between threshold and target sets how often an active entry is extended. With a one-day gap, an entry touched every day is extended at most once a day. Each extension pays a fixed fee of 1,271 stroops for writing the entry's lifetime record, besides its rent (mainnet, Protocol 30, ledger 65,799,107); [Resource Limits & Fees](/docs/networks/resource-limits-fees) says where to read the current rates. The measured balance entry takes 148 bytes with an account address as its key parameter and 144 bytes with a contract address. For the 148-byte entry touched daily under a one-day gap, the fixed fees, with the creation's, make 0.0350796 XLM of the first year's 0.1162863 XLM. A seven-day gap, as in the per-user row, pays that fee at most once a week.
+
+`e.storage().max_ttl()` returns the longest lifetime an extension can give, one ledger less than the network's maximum lifetime: 3,110,399 ledgers under mainnet's settings (Protocol 30), and a persistent entry asked for more is capped there. Pass `max_ttl()` as the target in place of a constant, so the policy follows the network setting when a vote changes it.
+
+The host requires a threshold no larger than the target, and fails the call otherwise. Compute the threshold from the same `max_ttl()` reading as the target. With a constant 150-day threshold, a vote that lowers the maximum lifetime to 2,592,000 ledgers or less fails every call that runs the policy, the upgrade function included.
+
+```rust
+pub const DAY: u32 = 17_280; // ledgers, at about five seconds each
+// ...
+/// The long policy extends once this much of the longest lifetime has passed.
+pub const LONG_GAP: u32 = 30 * DAY;
+
+#[contractimpl]
+impl LifetimePolicy {
+    // ...
+    /// The long policy, for instance storage: extends the instance and the
+    /// code to the longest lifetime once 30 days of it have passed. The
+    /// threshold comes from the same reading as the target, so it is never
+    /// larger.
+    pub fn touch_instance(e: Env) {
+        let max = e.storage().max_ttl();
+        e.storage()
+            .instance()
+            .extend_ttl(max.saturating_sub(LONG_GAP), max);
+    }
+    // ...
+}
+```
+
+With the maximum lifetime lowered to 150 days on the test host, the same policy with a constant 150-day threshold fails, and `touch_instance` extends (soroban-sdk 30.0.0):
+
+```text wrap
+max_entry_ttl 2592000: max_ttl 2591999, long policy threshold 2073599; touch_instance_fixed_threshold Err(Ok(Error(Context, InvalidAction))); touch_instance Ok(Ok(())), instance lifetime 2073599 before, 2591999 after
+```
+
+Under the long rows, the call that finds 30 days of the maximum gone pays 30 days of rent for each entry it extends. For instance storage, that includes the code entry, whose rent is charged on its encoded size plus its size in memory, at a third of the rate of other entries. For the example contract above, 2,361 bytes of Wasm, the 30-day extension comes to 0.9409487 XLM, computed with the host's rent formula from the entry sizes on the test host and mainnet's rates at ledger 65,799,107.
+
+The first call after deployment finds the instance and the code at the minimum lifetime, below the threshold, so it extends both to `max_ttl()`, 60 days further, and pays rent for every ledger it adds: 1.8816431 XLM, computed the same way. With any gap of up to 60 days, the first call pays for the whole 60 days; after that, a one-day gap spreads the extensions over daily calls, each paying one day of rent and a fixed fee per entry. These costs grow with the contract: at the same rates, one with 57 KB of Wasm pays about 19 XLM for a 30-day extension and about 38 XLM for the first one. Don't leave that to your users: extend the instance and the code yourself right after you deploy, then run [a scheduled job](/docs/build/guides/archival/keep-data-alive) that extends them before the contract's own threshold is reached.
+
+To bound how far one call extends an entry, use `extend_ttl_with_limits`, available on persistent and instance storage since soroban-sdk 26.
+
+A call simulated before the lifetime reaches the threshold and included after it fails with `insufficient_refundable_fee`, because the signed fee leaves out the extension's rent. Simulate again and resend. A job that extends the entry before the threshold is reached avoids this.
+
+An entry nobody touches expires whatever its policy, unless a job outside the contract extends it. [Keep your contract's data alive](/docs/build/guides/archival/keep-data-alive) builds such a job with `stellar contract extend`, and the guide to [extending a persistent entry](/docs/build/guides/archival/extend-persistent-entry) builds the extension operation with the JavaScript SDK.
 
 ## Strategy 6: Bounded collections — a capped Vec or Map in one entry {#strategy-6-bounded-collections--a-capped-vec-or-map-in-one-entry}
 
@@ -382,6 +519,8 @@ Blend's reserves show the split side of the same trade-off: each asset's state i
 | Parallelism between parts | none | possible when transactions do not overlap |
 | Size ceiling | 64 KiB for the whole entry | 64 KiB per individual entry |
 
+To change the layout of stored entries after the contract is deployed, follow [Migrate contract storage data when upgrading data structures](/docs/build/guides/storage/migrate-contract-storage).
+
 **In the wild**
 
 - Packed: Blend stores a user's liabilities, collateral, and supply maps in one [`Positions(Address)`](https://github.com/blend-capital/blend-contracts-v2/blob/ba22b487b2c5057a4ecc28b05b5193c28e4bd117/pool/src/pool/user.rs#L11-L14) entry; backstop shares and queued withdrawals share one [`UserBalance`](https://github.com/blend-capital/blend-contracts-v2/blob/ba22b487b2c5057a4ecc28b05b5193c28e4bd117/backstop/src/backstop/user.rs#L19-L21) entry; OZ's smart account packs a rule's metadata, signer IDs, and policy IDs into one [`ContextRuleEntry`](https://github.com/OpenZeppelin/stellar-contracts/blob/34fd71403d59dfc0947fcede227313f37dd23635/packages/accounts/src/smart_account/storage.rs#L56-L71), cutting auth-check reads from three to one.
@@ -414,6 +553,7 @@ Appending = write index `n`, bump counter. Enumeration = clients loop `all_pairs
 
 ```rust
 // OpenZeppelin enumerable NFT, abridged
+// last_token_index is the owner's balance after the decrement.
 if to_be_removed_index != last_token_index {
     let last_token_id = get_owner_token_id(e, owner, last_token_index);
     set(OwnerTokens(owner, to_be_removed_index), last_token_id);   // move last into hole
@@ -433,7 +573,9 @@ remove(OwnerTokensIndex(to_be_removed_id));                        // drop remov
 | (b) double map + swap-pop | O(1) | O(1) | O(1) | O(page) | no | 2 (forward + reverse) |
 | (c) events only | O(1) | O(1) | ✗ | ✗ | n/a | 0 |
 
-O(1) counts steps, not ledger I/O: the swap-and-pop above writes four entries for a non-tail removal (two for a tail removal), and every entry touched counts toward the per-transaction read and write limits. The **ledger entries per item** column is the rent side — the double map keeps two entries alive per item, roughly 2× the storage of Strategy 2. These write and rent costs are the reason to index only what the _contract itself_ needs to list on-chain; when only off-chain consumers read the list, variant (c) is enough.
+The number of updates stays constant as the list grows. Removing a non-tail item changes four index entries (two writes and two deletes). Removing the tail takes two deletes. If you also keep a separate count, updating it brings the totals to five and three. OpenZeppelin's [owner index](https://github.com/OpenZeppelin/stellar-contracts/blob/34fd71403d59dfc0947fcede227313f37dd23635/packages/tokens/src/non_fungible/extensions/enumerable/storage.rs#L489-L529) instead uses the owner's already decremented balance as the last index.
+
+Budget for the full call, including the balance update. Keeping both directions live also adds two entries per item. If only off-chain consumers need the list, use events (variant c).
 
 **In the wild**
 
@@ -598,7 +740,7 @@ The deployment is deterministic: the salt hashes the sorted token pair, so a pai
 - [`soroswap/core`](https://github.com/soroswap/core) — [`contracts/factory`](https://github.com/soroswap/core/blob/bb90a65556d8eee0dc698ac75de0f280e547fedc/contracts/factory/src/lib.rs#L275-L298), [`contracts/pair`](https://github.com/soroswap/core/blob/bb90a65556d8eee0dc698ac75de0f280e547fedc/contracts/pair/src/lib.rs#L86-L89), and [`contracts/router`](https://github.com/soroswap/core/blob/bb90a65556d8eee0dc698ac75de0f280e547fedc/contracts/router/src/storage.rs#L1-L8): the full Uniswap-v2 topology.
 - [`kalepail/smart-account-kit`](https://github.com/kalepail/smart-account-kit) — [one smart-account contract per user](https://github.com/kalepail/smart-account-kit/blob/a7a1b0b4d94f363253ccb36106375d319c59367b/src/kit/deploy-ops.ts#L84-L122), deployed on passkey registration with a salt derived from the credential ID.
 
-## Decision path: composing strategies
+## Decision path: composing strategies {#decision-path-composing-strategies}
 
 For each piece of state, answer every question in order — steps 1–3 pick the lifecycle, steps 4–9 the layout. Several steps can match one piece of state, and the contract as a whole composes the strategies its pieces land on.
 
@@ -660,11 +802,11 @@ Every pattern in this guide, costed per operation — use it to compare finalist
 
 † Either packed into the shared instance entry (bounded) or one persistent entry per claim (unbounded).
 
-### 🚩 Red flags in review
+### 🚩 Red flags in review {#-red-flags-in-review}
 
 - **An unbounded `Map` or `Vec` under one key.** It grows toward the 64 KiB entry cap, every update rewrites the whole value, and all writers contend on one entry. Give each item its own entry ([S2](#strategy-2-one-entry-per-entity--keyed-by-a-datakey-enum)); add an index only if the contract must enumerate ([S8](#strategy-8-enumeration--build-the-index-yourself)).
 - **Variable-length data inside a key.** The serialized ledger key is capped at 250 bytes, so a string or vector in the key can fail at runtime. Compose keys from addresses and integers ([S3](#strategy-3-composite-keys--multi-dimensional-lookups)).
-- **Entries created to store a default value.** A stored zero pays rent to say nothing. Treat an absent entry as the default ([S2](#strategy-2-one-entry-per-entity--keyed-by-a-datakey-enum)).
+- **Entries created to store a default value.** A stored zero pays rent to say nothing. Treat an absent entry as the default ([S2](#strategy-2-one-entry-per-entity--keyed-by-a-datakey-enum)), where the storage type makes that safe ([what a missing entry means](#missing-entry)).
 - **Hot mutable data in `instance()` with many independent writers.** Every write to the shared instance entry serializes those transactions, so ask whether the writes would conflict anyway: AMM reserves belong in instance because every swap must update them regardless of layout, while per-user balances are independent writes and belong in per-entity entries ([S2](#strategy-2-one-entry-per-entity--keyed-by-a-datakey-enum)).
 - **Funds-critical data in `temporary()`.** Expiry deletes it permanently; there is no restore. Anything the contract must not lose belongs in persistent storage ([S4](#strategy-4-temporary-storage-for-data-with-a-deadline) covers what temporary is for).
 - **TTL as the only expiry check.** Anyone can extend any entry's TTL, so a TTL never enforces a deadline. Store the deadline in the value and check it in code ([S4](#strategy-4-temporary-storage-for-data-with-a-deadline)).
@@ -672,9 +814,11 @@ Every pattern in this guide, costed per operation — use it to compare finalist
 - **A loop that updates every user.** It dies at the 200-writes-per-transaction cap as soon as the population outgrows it. Keep one cumulative index and settle each user lazily ([S9](#strategy-9-pull-dont-push--lazy-settlement-for-unbounded-holders)).
 - **Data paged across entries because it outgrew 64 KiB.** Paging is sometimes the right call, but it is often a symptom of a layout problem — first consider bounding the data ([S6](#strategy-6-bounded-collections--a-capped-vec-or-map-in-one-entry)), splitting it by access pattern ([S7](#strategy-7-pack-vs-split--group-state-by-access-pattern)), replacing it with a hash commitment ([S11](#strategy-11-merkle-roots-and-derived-state--replace-storage-with-verification)), or sharding by contract ([S12](#strategy-12-scale-out--contract-per-entity-via-factory)).
 
-## Appendix: Mainnet limits
+## Appendix: Mainnet limits {#appendix-mainnet-limits}
 
-**Protocol 29, checked 2026-10-22.** Network validators can change these values — re-verify with `stellar network settings --network mainnet` or on [Stellar Laboratory](https://lab.stellar.org/network-limits).
+<AsOf />
+
+Re-verify the values with `stellar network settings --rpc-url <mainnet RPC URL> --network-passphrase "Public Global Stellar Network ; September 2015"` (see [RPC providers](/docs/data/apis/rpc/providers) for a mainnet RPC URL) or on [Stellar Laboratory](https://lab.stellar.org/network-limits).
 
 <Info>
 
@@ -682,35 +826,25 @@ Every pattern in this guide, costed per operation — use it to compare finalist
 
 </Info>
 
-| Per transaction | Limit | Practical meaning |
-| --- | --: | --- |
-| CPU instructions | 400,000,000 | compute budget for the whole invocation tree |
-| Memory | 40 MiB | host + guest memory |
-| **Footprint entries** (read + write) | **400** | max distinct entries one transaction may touch |
-| Disk-read entries / bytes | 200 / 200,000 | separate from the footprint cap; applies to disk-backed reads |
-| **Written entries / bytes** | **200** / 132,096 | distinct entries written; sum of written entry sizes (~129 KiB) |
-| Transaction size | 132,096 B | envelope incl. footprint — big footprints eat your payload |
-| Events + return value | 16,384 B | contract events plus the top-level return value in metadata |
+<TransactionLimits />
 
-| Per ledger (target ~5 s today) |           Limit |
-| ------------------------------ | --------------: |
-| CPU instructions               |     580,000,000 |
-| Disk-read entries / bytes      | 2,000 / 400,000 |
-| Write entries / bytes          | 2,000 / 297,000 |
-| Smart-contract transactions    |           2,000 |
-| Soroban transaction bytes      |       864,000 B |
-| Dependent transaction clusters |               3 |
+What each per-transaction limit means in practice:
 
-**Dependent transaction clusters** are not a storage limit, but they decide how much of the ledger's capacity a contract can actually use. Since protocol 23 ([CAP-63](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0063.md)), validators group each ledger's smart-contract transactions into clusters: two transactions land in the same cluster when one of them writes a key that the other reads or writes. Clusters run in parallel, while transactions inside a cluster run one after another, and the per-ledger CPU limit above is enforced against the longest cluster, so the network's effective instruction capacity grows with the cluster count. For storage layout, this is the formal reason behind one entry per entity ([Strategy 2](#strategy-2-one-entry-per-entity--keyed-by-a-datakey-enum)) and contract-per-entity sharding ([Strategy 12](#strategy-12-scale-out--contract-per-entity-via-factory)): a hot key that every transaction writes forces all of those transactions into a single cluster, where they execute serially no matter how many clusters the network allows.
+- **CPU instructions:** the compute budget for the whole invocation tree.
+- **Memory:** host and guest memory.
+- **Footprint entries:** the most distinct entries one transaction may touch, read or written.
+- **Entries and bytes read from disk:** separate from the footprint cap; they apply to disk-backed reads.
+- **Entries and bytes written:** the distinct entries written, and the sum of the written entries' sizes.
+- **Transaction size:** the envelope, footprint included, so a big footprint eats your payload.
+- **Events and return value:** the contract's events plus the top-level return value in the metadata.
 
-| Sizes & TTLs                                   |                     Value |
-| ---------------------------------------------- | ------------------------: |
-| Max serialized contract-data ledger-key size   |                     250 B |
-| Max contract-data entry size                   |         65,536 B (64 KiB) |
-| Max contract Wasm size                         |       131,072 B (128 KiB) |
-| **Max entry TTL**                              | 3,110,400 ledgers ≈ 180 d |
-| Min TTL: persistent/instance create or restore | 2,073,600 ledgers ≈ 120 d |
-| Min TTL: temporary create                      |      17,280 ledgers ≈ 1 d |
+<LedgerLimits />
+
+**Dependent transaction clusters** are not a storage limit, but they decide how much of the ledger's capacity a contract can actually use. Since protocol 23 ([CAP-63](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0063.md)), validators group each ledger's smart-contract transactions into execution stages of parallel clusters: within a stage, two transactions land in the same cluster when one of them writes a key that the other reads or writes. Clusters run in parallel, while transactions inside a cluster run one after another, and stages run one after another. The per-ledger CPU limit above applies to the sum of each stage's longest cluster, so the network's effective instruction capacity grows with the cluster count. For storage layout, this is the formal reason behind one entry per entity ([Strategy 2](#strategy-2-one-entry-per-entity--keyed-by-a-datakey-enum)) and contract-per-entity sharding ([Strategy 12](#strategy-12-scale-out--contract-per-entity-via-factory)): a hot key that every transaction writes forces all of those transactions to run one after another, in the same cluster or in separate stages, no matter how many clusters the network allows.
+
+<Sizes />
+
+<Lifetimes />
 
 <Info>
 
@@ -733,4 +867,4 @@ Two numbers to remember: **`17,280` ledgers is about one day at today's ~5-secon
 | [CometDEX/comet-contracts-v1](https://github.com/CometDEX/comet-contracts-v1) | Weighted AMM | Persistent LP-token balances, temporary composite-key allowances, and a factory pool registry |
 | [FredericRezeau/soroban-kit](https://github.com/FredericRezeau/soroban-kit) | Macro library | Type-safe storage macros that select instance, persistent, or temporary storage and bind key/value types |
 
-**Methodology.** Per-ledger values reflect [SLP-0007](https://github.com/stellar/stellar-protocol/blob/master/limits/slp-0007.md) as activated on Mainnet on 2026-10-22. The remaining network values were read with `stellar network settings --network mainnet` and cross-checked against the Mainnet constants rendered by [Stellar Laboratory](https://lab.stellar.org/network-limits) on 2026-07-20; SLP-0007 does not change them. Repository claims above were checked against each repository's current default branch. Further reading: [state archival](../../../learn/fundamentals/contract-development/storage/state-archival) · [persisting data](../../../learn/fundamentals/contract-development/storage/persisting-data).
+**Methodology.** Per-ledger values reflect [SLP-0007](https://github.com/stellar/stellar-protocol/blob/master/limits/slp-0007.md) as activated on Mainnet on 2026-10-22. The remaining network values were read with `stellar network settings` against a mainnet RPC and cross-checked against the Mainnet constants rendered by [Stellar Laboratory](https://lab.stellar.org/network-limits) on 2026-07-20; SLP-0007 does not change them. Repository claims above were checked against each repository's current default branch. Further reading: [state archival](/docs/learn/fundamentals/contract-development/storage/state-archival) · [persisting data](/docs/learn/fundamentals/contract-development/storage/persisting-data).
