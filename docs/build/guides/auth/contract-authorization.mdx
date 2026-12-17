@@ -117,56 +117,6 @@ If the authorization doesn’t pass, the function will not reach the return line
 
 The test of this version differs in one place: `env.auths()` records the arguments passed to `require_auth_for_args()`, here `value` alone, in place of the function's arguments. [Test Authorization](/docs/build/guides/testing/test-contract-auth#require-auth-for-args) shows how to write and run this test.
 
-#### Amounts the contract computes {#computed-amounts}
-
-[Simulation](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation) runs the contract against the state at that moment, and the user signs the [tree of calls](/docs/learn/fundamentals/contract-development/authorization#matching-authorized-invocation-trees) it records, with the token amount the contract computed. Take a vault that takes deposits of a token and issues shares. Its `deposit_for_shares(user, shares)` pulls the number of shares times the share price. A price move before the transaction applies makes it ask for an amount the signed tree does not hold, and the host refuses the `transfer` with `Error(Auth, InvalidAction)`, "Unauthorized function call for address" (test host, soroban-sdk 30.0.0).
-
-```rust
-/// The amount is computed from the share price when the call runs.
-pub fn deposit_for_shares(env: Env, user: Address, shares: i128) {
-    user.require_auth();
-    let amount = shares * Self::share_price(&env);
-    Self::token(&env).transfer(&user, env.current_contract_address(), &amount);
-    Self::credit(&env, &user, shares);
-}
-
-// ...
-
-/// The user transfers a signed maximum; the vault keeps the computed amount and refunds the rest.
-pub fn deposit_for_shares_refund(env: Env, user: Address, shares: i128, max: i128) {
-    user.require_auth();
-    let amount = Self::capped_amount(&env, shares, max);
-    let me = env.current_contract_address();
-    let t = Self::token(&env);
-    t.transfer(&user, &me, &max);
-    if max > amount {
-        t.transfer(&me, &user, &(max - amount));
-    }
-    Self::credit(&env, &user, shares);
-}
-```
-
-The test host prints, for a move of 1% between signing and the call:
-
-```text
-share price moved by 1%: HostError: Error(Auth, InvalidAction)
-```
-
-A move of one unit in a million fails the same way. The [transaction lifecycle](/docs/learn/fundamentals/transactions/transaction-lifecycle) shows why state can change in between: the sender does not choose where in a ledger its transaction applies.
-
-In the table below, the user deposits for 10 shares. Some rows use an allowance: the amount a holder approves a spender to move out of its balance with the token's `approve`, which the spender then pulls with `transfer_from`, until the ledger the approval names ([Token Interface](/docs/tokens/token-interface#allowances)). Where the user signs a maximum, it is 1,050 and the share price moves from 100 to 104, or to 106 in the last row; in the expiry row the share price stays and the ledger moves on by one.
-
-| Way, and what the user signs | Result, and the allowance left |
-| --- | --- |
-| **Simulate and sign again**: the new amount, `transfer` of 1,010 at share price 101 | Passes at 101. Allowance left: none |
-| **Transfer a maximum, refund the rest**: `transfer` of 1,050 | Passes at 104: the vault keeps 1,040 and refunds 10. Allowance left: none |
-| **Approve a maximum, pull with `transfer_from`**: `approve` of 1,050 until ledger 1,000 | Passes at 104: the vault pulls 1,040. Allowance left: 10 |
-| **Approve a maximum, pull, approve zero**: `approve` of 1,050 until ledger 1,000, then `approve` of 0 | Passes at 104: the vault pulls 1,040. Allowance left: 0 |
-| **Expiry read from the ledger when the call runs**: `approve` of 1,050 until the ledger simulation ran in (500) | Fails when the transaction applies at ledger 501: `Error(Auth, InvalidAction)` on `approve`. Allowance left: none |
-| **Any signed maximum, share price moves past it**: as above | Fails at 106 on the contract's own check, "price above the user's maximum"; no authorization error. Allowance left: none |
-
-Choose by whether the contract may hold an allowance after the call. Transfer a maximum and refund the rest when it must hold none, or approve a maximum and approve zero after the pull in the same call. Pass every signed value, such as an expiry, as an argument the client sets, since the ledger sequence number and the close time that the contract reads when the transaction applies can differ from the ones simulation read.
-
 ## 2. Cross-contract authorization
 
 Smart contracts can invoke functions in other contracts (called cross-contract calls). These direct calls are implicitly authorized by the invoker and do not need to be authorized. However, the contract function being invoked may require authorization from a user other than the contract itself. An example could be a transfer function, where an external user may have to authorize the transfer to the current contract.
@@ -227,9 +177,15 @@ By using `env.current_contract_address()`, we can get the invoker's address and 
 
 ### A contract whose callee acts for it {#callee-acts}
 
-A contract authorizes the calls it makes directly, as [Contract Invoker](/docs/learn/fundamentals/contract-development/authorization#contract-invoker) describes; that authorization does not reach a call its callee makes in turn. When a contract, such as a treasury, deposits its own tokens into a vault and the vault pulls them, the token sees the vault as its direct caller, so the treasury authorizes that `transfer` with `env.authorize_as_current_contract` before the call. The authorization covers only the next contract call the treasury makes: call `authorize_as_current_contract` immediately before the call to the vault, and again before each further call; with another contract call in between, or a second call to the vault, the pull fails with `Error(Auth, InvalidAction)`, "Unauthorized function call for address" (test host, soroban-sdk 30.0.0).
+A contract authorizes the calls it makes directly, as [Contract Invoker](/docs/learn/fundamentals/contract-development/authorization#contract-invoker) describes; that authorization does not reach a call its callee makes in turn. When a contract, such as a treasury, deposits its own tokens into a vault and the vault pulls them, the token sees the vault as its direct caller, so the treasury authorizes that `transfer` with `env.authorize_as_current_contract` before the call. The authorization covers only the next contract call the treasury makes: call `authorize_as_current_contract` immediately before the call to the vault, and again before each further call; with another contract call in between, or a second call to the vault, the pull fails with `Error(Auth, InvalidAction)`, "Unauthorized function call for address" (test host, soroban-sdk 30.0.0). In simulation and under `mock_all_auths()`, the message is instead "encountered unauthorized call for a contract earlier in the call stack, make sure that you have called `authorize_as_current_contract()`".
+
+The treasury and the vault in this section and the next are examples whose full code is not public yet. The page shows only the parts it describes, with the output of their tests.
 
 ```rust
+// Only the admin that the contract stores may move its tokens.
+let admin: Address = e.storage().instance().get(&DataKey::Admin).unwrap();
+admin.require_auth();
+
 let me = e.current_contract_address();
 e.authorize_as_current_contract(vec![
     &e,
@@ -247,21 +203,80 @@ e.authorize_as_current_contract(vec![
 
 <Warning>
 
-**This excerpt has no check on who calls it.** `authorize_as_current_contract` approves the transfer for the contract itself, so any account that can reach this code can move the contract's tokens. Check the caller before it runs, for example with `require_auth()` on an admin address that the contract stores.
+**Keep the caller check.** `authorize_as_current_contract` approves the transfer for the contract itself. Without `admin.require_auth()`, any account can call this function and move the contract's tokens.
 
 </Warning>
 
-Without it, the pull fails with `Error(Auth, InvalidAction)` (test host, soroban-sdk 30.0.0):
+Without the `authorize_as_current_contract` call, the pull fails with `Error(Auth, InvalidAction)` (test host, soroban-sdk 30.0.0):
 
 ```text
 deposit_to_vault without authorize_as_current_contract: HostError: Error(Auth, InvalidAction)
 ```
 
-Test this call without mocked authorization, or with `mock_auths()`: under `mock_all_auths_allowing_non_root_auth()` the pull passes even when the `authorize_as_current_contract` call is missing ([Test Authorization](/docs/build/guides/testing/test-contract-auth#non-root)).
+Test this function with `mock_all_auths()`, or with `mock_auths()` and an entry for the admin. Both fail when the `authorize_as_current_contract` call is missing. Don't use `mock_all_auths_allowing_non_root_auth()`: under it, the pull passes even without that call ([Test Authorization](/docs/build/guides/testing/test-contract-auth#non-root)).
 
 The other route is an allowance: the treasury approves the vault with the token's `approve`, and the vault pulls with `transfer_from`. When the approval is missing, the pull fails on the [Stellar Asset Contract](/docs/tokens/stellar-asset-contract)'s own allowance check, `Error(Contract, #9)`, with no authorization error; another token returns its own error.
 
 Use `authorize_as_current_contract` when the treasury knows the token call's arguments before it calls the vault, because the authorization names that one `transfer`, amount included, and leaves no allowance on the token. Use an allowance when only the vault knows the amount, and approve no more than the vault may pull, because what the vault leaves unpulled stays approved until the allowance expires or is set to zero.
+
+### Amounts the contract computes {#computed-amounts}
+
+[Simulation](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation) runs the contract against the state at that moment, and the user signs the [tree of calls](/docs/learn/fundamentals/contract-development/authorization#matching-authorized-invocation-trees) it records, with the token amount the contract computed. Take a vault that takes deposits of a token and issues shares. Its `deposit_for_shares(user, shares)` pulls the number of shares times the share price. A price move before the transaction applies makes it ask for an amount the signed tree does not hold, and the host refuses the `transfer` with `Error(Auth, InvalidAction)`, "Unauthorized function call for address" (test host, soroban-sdk 30.0.0).
+
+```rust
+/// The amount is computed from the share price when the call runs.
+pub fn deposit_for_shares(env: Env, user: Address, shares: i128) {
+    user.require_auth();
+    if shares <= 0 {
+        panic!("shares must be positive");
+    }
+    let amount = shares * Self::share_price(&env);
+    Self::token(&env).transfer(&user, env.current_contract_address(), &amount);
+    Self::credit(&env, &user, shares);
+}
+
+// ...
+
+/// The user transfers a signed maximum; the vault keeps the computed amount and refunds the rest.
+pub fn deposit_for_shares_refund(env: Env, user: Address, shares: i128, max: i128) {
+    user.require_auth();
+    if shares <= 0 {
+        panic!("shares must be positive");
+    }
+    // Returns shares * share price, and panics when that is above `max`.
+    let amount = Self::capped_amount(&env, shares, max);
+    let me = env.current_contract_address();
+    let t = Self::token(&env);
+    t.transfer(&user, &me, &max);
+    if max > amount {
+        t.transfer(&me, &user, &(max - amount));
+    }
+    Self::credit(&env, &user, shares);
+}
+```
+
+Check that `shares` is positive before you compute the refund: with a negative number, `max - amount` is larger than `max`, and the vault pays out other users' tokens.
+
+The test host prints, for a move of 1% between signing and the call:
+
+```text
+share price moved by 1%: HostError: Error(Auth, InvalidAction)
+```
+
+A move of one unit in a million fails the same way. The [transaction lifecycle](/docs/learn/fundamentals/transactions/transaction-lifecycle) shows why state can change in between: the sender does not choose where in a ledger its transaction applies.
+
+In the table below, the user deposits for 10 shares. Some rows use an allowance: the amount a holder approves a spender to move out of its balance with the token's `approve`, which the spender then pulls with `transfer_from`, until the ledger the approval names ([Token Interface](/docs/tokens/token-interface#allowances)). Where the user signs a maximum, it is 1,050 and the share price moves from 100 to 104, or to 106 in the last row; in the expiry row the share price stays and the ledger moves on by one.
+
+| Way, and what the user signs | Result, and the allowance left |
+| --- | --- |
+| **Simulate and sign again**: the new amount, `transfer` of 1,010 at share price 101 | Passes at 101. Allowance left: none |
+| **Transfer a maximum, refund the rest**: `transfer` of 1,050 | Passes at 104: the vault keeps 1,040 and refunds 10. Allowance left: none |
+| **Approve a maximum, pull with `transfer_from`**: `approve` of 1,050 until ledger 1,000 | Passes at 104: the vault pulls 1,040. Allowance left: 10 |
+| **Approve a maximum, pull, approve zero**: `approve` of 1,050 until ledger 1,000, then `approve` of 0 | Passes at 104: the vault pulls 1,040. Allowance left: 0 |
+| **Expiry read from the ledger when the call runs**: `approve` of 1,050 until the ledger simulation ran in (500) | Fails when the transaction applies at ledger 501: `Error(Auth, InvalidAction)` on `approve`. Allowance left: none |
+| **Any signed maximum, share price moves past it**: as above | Fails at 106 on the contract's own check, "price above the user's maximum"; no authorization error. Allowance left: none |
+
+If you can, take the token amount as the argument, compute the shares from it, and let the user set a minimum number of shares: the signed amount then can't change. If the user must name the shares, transfer a maximum and refund the rest. It leaves no allowance, but the user must hold the whole maximum. Approving a maximum doesn't need that, but it overwrites any allowance the user already gave the contract, so approve zero after the pull. Pass every signed value, such as an expiry, as an argument the client sets, since the ledger sequence number and the close time that the contract reads when the transaction applies can differ from the ones simulation read.
 
 ## 3. Contract account authorization
 
