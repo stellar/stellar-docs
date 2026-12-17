@@ -53,19 +53,38 @@ test("renders a single advisory report with actionable and inconclusive counts",
 
 test("creates one issue, reuses it, and closes when healthy", async () => {
   let issue;
+  let labelExists = false;
   const calls = [];
   const fetchImpl = async (url, opts = {}) => {
     calls.push(`${opts.method ?? "GET"} ${url}`);
+    if (url.endsWith("/labels/link-health")) {
+      return { ok: labelExists, status: labelExists ? 200 : 404 };
+    }
+    if (url.endsWith("/stellar-docs/labels")) {
+      assert.equal(JSON.parse(opts.body).name, "link-health");
+      labelExists = true;
+      return { ok: true, status: 201 };
+    }
     if (!opts.method) return { ok: true, status: 200, json: async () => issue ? [issue] : [] };
     const payload = JSON.parse(opts.body);
-    if (opts.method === "POST") issue = { number: 42, state: "open", body: payload.body };
+    if (opts.method === "POST" && url.endsWith("/42/labels")) {
+      issue.labels.push(...payload.labels.map((name) => ({ name })));
+    } else if (opts.method === "POST") {
+      issue = { number: 42, state: "open", body: payload.body, labels: payload.labels.map((name) => ({ name })) };
+    }
     if (opts.method === "PATCH") issue = { ...issue, ...payload };
     return { ok: true, status: 200, json: async () => issue };
   };
   const options = { fetchImpl, repository: "stellar/stellar-docs", token: "test-token" };
   const bad = renderReport([{ state: "dead", status: 404, url: "https://example.org", references: ["docs/page.mdx"] }]);
   assert.match(await syncIssue(bad, options), /created issue #42/);
+  assert.deepEqual(issue.labels, [{ name: "link-health" }]);
+  // Simulate a preexisting report with only a maintainer-assigned label.
+  issue.labels = [{ name: "documentation" }];
   assert.match(await syncIssue(bad, options), /updated issue #42|issue #42/);
+  assert.deepEqual(issue.labels, [{ name: "documentation" }, { name: "link-health" }]);
   assert.match(await syncIssue(renderReport([]), options), /closed resolved issue #42/);
-  assert.equal(calls.filter((value) => value.startsWith("POST ")).length, 1);
+  assert.equal(calls.filter((value) => value.endsWith("/issues") && value.startsWith("POST ")).length, 1);
+  assert.equal(calls.filter((value) => value === "POST https://api.github.com/repos/stellar/stellar-docs/labels").length, 1);
+  assert.equal(calls.filter((value) => value.endsWith("/42/labels") && value.startsWith("POST ")).length, 1);
 });

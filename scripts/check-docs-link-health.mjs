@@ -6,6 +6,7 @@ import { checkPointers } from "./check-critical-pointers.mjs";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const marker = "<!-- stellar-docs-link-health -->";
 const issueTitle = "📌 Docs link health findings";
+const issueLabel = "link-health";
 const site = "https://developers.stellar.org";
 
 export function extractLinks(source) {
@@ -167,6 +168,21 @@ export async function syncIssue(report, { fetchImpl = fetch, repository, token, 
     if (!response.ok) throw new Error(`GitHub API ${response.status} for ${url}`);
     return response.status === 204 ? null : response.json();
   };
+  const labelsApi = `https://api.github.com/repos/${owner}/${name}/labels`;
+  const ensureLabel = async () => {
+    const url = `${labelsApi}/${issueLabel}`;
+    const response = await fetchImpl(url, { headers });
+    if (response.ok) return;
+    if (response.status !== 404) throw new Error(`GitHub API ${response.status} for ${url}`);
+    const created = await fetchImpl(labelsApi, {
+      method: "POST", headers,
+      body: JSON.stringify({ name: issueLabel, color: "1d76db", description: "Automated documentation link health findings" }),
+    });
+    if (created.ok) return;
+    // Another run may have created the label concurrently.
+    if (created.status === 422 && (await fetchImpl(url, { headers })).ok) return;
+    throw new Error(`GitHub API ${created.status} for ${labelsApi}`);
+  };
   let prior;
   for (let page = 1; page <= 10 && !prior; page++) {
     const batch = await call(`${api}?state=all&per_page=100&page=${page}`);
@@ -174,6 +190,11 @@ export async function syncIssue(report, { fetchImpl = fetch, repository, token, 
     if (batch.length < 100) break;
   }
   const body = report.text + (runUrl ? `\n\n[Latest run](${runUrl})\n` : "");
+  if (report.actionable || prior) await ensureLabel();
+  if (prior && !prior.labels?.some((label) => label.name === issueLabel)) {
+    // Add rather than replace labels assigned by maintainers.
+    await call(`${api}/${prior.number}/labels`, { method: "POST", body: JSON.stringify({ labels: [issueLabel] }) });
+  }
   if (report.actionable) {
     if (prior) {
       if (prior.body !== body || prior.state !== "open") {
@@ -181,7 +202,7 @@ export async function syncIssue(report, { fetchImpl = fetch, repository, token, 
       }
       return `updated issue #${prior.number}`;
     }
-    const created = await call(api, { method: "POST", body: JSON.stringify({ title: issueTitle, body }) });
+    const created = await call(api, { method: "POST", body: JSON.stringify({ title: issueTitle, body, labels: [issueLabel] }) });
     return `created issue #${created.number}`;
   }
   if (prior?.state === "open") {
