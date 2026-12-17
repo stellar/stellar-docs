@@ -1,0 +1,514 @@
+---
+title: Call patterns for Solidity developers
+sidebarTitle: Call patterns
+description: "Stellar smart contracts have no delegatecall, and the network refuses reentrancy for you. See what happens to proxies, callbacks, flash loans, Multicall, and try/catch."
+---
+
+Two facts about Stellar smart contracts shape almost everything on this page:
+
+1. **There's no `delegatecall`.** When you call a contract, its code runs against its own storage. Always.
+2. **There's no reentrancy into a contract that's still running.** If a contract is anywhere in the current chain of calls, nobody can call it again until it finishes. The network enforces this, not your code.
+
+The second one is mostly great news, since a whole family of bugs goes away. The catch is that plenty of perfectly respectable Solidity designs call back into their caller on purpose: flash loans, swap callbacks, modules that ask the vault for its total. Those will compile just fine in Rust, and then fail the first time you run them. So we'll go through the common patterns, look at which ones break, and give each of them a shape that works.
+
+<Info>
+
+The code and test results on this page were checked against Protocol 30 and soroban-sdk 30.0.0 in December 2026. Most of the Rust examples are excerpts. To keep them short, we've left out the imports, and the calls that [extend the lifetime](/docs/learn/migrate/evm/design/storage#lifetimes) of stored data. Your contract will need both.
+
+</Info>
+
+## The short version {#choose-redesign}
+
+Find the thing your contracts use today, and follow the link to what replaces it.
+
+| In Solidity | On Stellar |
+| --- | --- |
+| `ReentrancyGuard`, transient locks | [Built in for a single contract. Your order of operations still matters across several](#re-entry) |
+| A callee that reads its caller's state | [Refused, so move the state or pass it along](#query-back) |
+| `delegatecall`, external libraries | [A Rust crate compiled into your contract, or an ordinary call to another contract](#delegatecall) |
+| Transparent and UUPS proxies | [The contract replaces its own code](#proxies) |
+| Beacon proxy | [An executable reference, shared by many contracts](#beacon) |
+| Diamond | [One contract, or several that never call in a circle](#diamond) |
+| ERC-3156 flash loan | [The same idea, with the receiver in its own contract](#flash-loan) |
+| Swap callbacks, ERC-777 and ERC-1363 hooks | [One function that pulls the tokens it needs](#callbacks-hooks) |
+| Multicall | [A small contract that makes the calls](#multicall) |
+| `try`/`catch` | [A `try_` version of every function on a contract's client](#failing-calls) |
+| `fallback`, `receive` | None. Calling a function that doesn't exist is an error |
+| `staticcall` | None. You can't force another contract's function to be read-only |
+| `selfdestruct` | None. A deployed contract can't remove itself. (Since [Cancun](https://eips.ethereum.org/EIPS/eip-6780), that's nearly always true on Ethereum, too) |
+
+## Reentrancy {#re-entry}
+
+On the EVM, a contract can be called again while it's still waiting on an external call, so you follow checks-effects-interactions and reach for `nonReentrant` when that isn't enough. On Stellar, the host (the part of the network's software that runs contracts) looks at the current chain of calls before every contract call. If the contract you're calling is already in there, the call fails. In a test, that looks like this:
+
+```text wrap
+HostError: Error(Context, InvalidAction)
+...
+... topics:[error, Error(Context, InvalidAction)], data:"Contract re-entry is not allowed"
+```
+
+It doesn't matter how deep the chain is, or whether the second call only wants to read something. A contract can't even make a contract call to itself. (Calling one of your own Rust functions directly is fine, since that's not a contract call.) There's no setting to turn this off, either. The only exception belongs to the host itself: when a [contract account](/docs/build/guides/contract-accounts) (Stellar's smart wallets) is the one running, and asks for its own authorization, the host can run that account's `__check_auth`.
+
+So you can delete your `nonReentrant` modifiers, along with the lock behind them, whether it lives in regular storage or in [EIP-1153](https://eips.ethereum.org/EIPS/eip-1153) transient storage. Stellar doesn't have transient storage, and you shouldn't use `Temporary` storage as a stand-in. Despite the name, it outlives the transaction. [Storage](/docs/learn/migrate/evm/design/storage) has more on that.
+
+### Several contracts that share state {#several-contracts}
+
+Don't throw out checks-effects-interactions just yet, though. The host protects one contract at a time. If your protocol is spread over several contracts, the ones that _aren't_ in the current chain can still be called, and they might see a half-finished update. You may know this as cross-contract reentrancy, or as read-only reentrancy when the other contract is only reading. (The best-known version, where somebody calls back into the busy pool's own `view` function, is refused here.)
+
+Say a pool holds 1,000 tokens, and a separate contract tracks its 1,000 shares. Somebody withdraws 400. If the pool pays out the tokens, calls a contract that the user picked, and only _then_ burns the shares, there's a window in the middle where the pool has 600 tokens against 1,000 shares. An oracle that calculates the price from those two numbers will report 0.6 instead of 1, and the user's contract gets to act on it.
+
+The habits that protect you are ones you already have:
+
+- **Finish your writes first.** That includes writes in your other contracts. Make calls to code you don't control the very last thing you do.
+- **Call `require_auth` at the top.** This is how a Stellar contract checks that an address [agreed to the call](/docs/learn/fundamentals/contract-development/authorization). When the address belongs to a contract account, `require_auth` can run that account's own code. You don't want that happening halfway through an update.
+- **Ask the contract that owns the state.** If the oracle asks the pool for its price, the call fails while the pool is busy, even though it's only a read. That's exactly what you want. Just don't catch that failure and carry on with a fallback value.
+
+## A contract that asks its caller a question {#query-back}
+
+This is the pattern most likely to surprise you, because it looks so harmless. A vault asks a limiter, "is this deposit okay?" The limiter calls the vault back to get its current total. On the EVM that's a `view` call that nobody would think twice about. On Stellar, the vault is still running, so the limiter's call is refused.
+
+Contracts can't read each other's storage, so there's no way to peek around this. The fix is to put the number where it's needed. Here, the limiter keeps the total itself:
+
+<CodeGroup>
+
+```solidity Solidity
+// In the vault
+function deposit(uint256 amount) external {
+    require(limiter.allows(amount), "cap exceeded");
+    total += amount;
+}
+
+// In the limiter: this calls back into the vault
+function allows(uint256 amount) external view returns (bool) {
+    return vault.total() + amount <= cap;
+}
+```
+
+```rust Rust
+// In the vault: report the deposit, and let the limiter do its own sums.
+pub fn deposit(env: Env, user: Address, amount: i128) {
+    user.require_auth();
+    // ... check that the amount is positive
+    let limiter: Address = env.storage().instance().get(&DataKey::Limiter).unwrap();
+    LimiterClient::new(&env, &limiter).record_deposit(&amount);
+    // ... pull the user's tokens, and credit them
+}
+
+// In the limiter: only the vault can add to the total.
+pub fn record_deposit(env: Env, amount: i128) {
+    let vault: Address = env.storage().instance().get(&DataKey::Vault).unwrap();
+    vault.require_auth();
+
+    let cap: i128 = env.storage().instance().get(&DataKey::Cap).unwrap();
+    let total: i128 = env.storage().instance().get(&DataKey::Total).unwrap_or(0) + amount;
+    if total > cap {
+        panic_with_error!(&env, LimiterError::CapExceeded);
+    }
+    env.storage().instance().set(&DataKey::Total, &total);
+}
+```
+
+</CodeGroup>
+
+`LimiterClient` is a typed client that the SDK generates from the limiter's code, so you can call it like an ordinary Rust type. [Making cross-contract calls](/docs/build/guides/conventions/cross-contract) shows how to get one.
+
+Notice `vault.require_auth()` in the limiter. That's how you write `require(msg.sender == vault)` on Stellar. A contract automatically authorizes the calls it makes [directly](/docs/learn/fundamentals/contract-development/authorization#contract-invoker), so the check passes when the vault is the one calling, and nobody has to sign anything extra.
+
+Moving the state isn't your only option. Which one fits depends on how much the second contract needs to trust the first:
+
+| Option | Good when | What you give up |
+| --- | --- | --- |
+| **Move the total** into the limiter (above) | The limiter is a real safety check | Nothing much, but withdrawals have to report to it, too |
+| **Pass the total** as an argument | The limiter already trusts the vault | The limiter can't tell if the number is wrong |
+| **Flip it around**, so the vault reads the cap and checks it | The other contract only stores settings | The limiter no longer enforces anything |
+| **Merge them** into one contract | They always ship together anyway | The separation between the two |
+
+The same problem hides in a couple of other places. A contract's constructor runs while its factory is still running, so it can't ask the factory for anything (pass it as a constructor argument instead). And if a pool asks an oracle for a price, the oracle can't look at that same pool to work it out. Have the oracle store a price ahead of time, and return that.
+
+## `delegatecall` and libraries {#delegatecall}
+
+In Solidity, calling a library's public function is [a `DELEGATECALL` under the hood](https://docs.soliditylang.org/en/v0.9.0/contracts.html#libraries): the library's code, your contract's storage. People use the same trick to swap out pieces of logic without moving the state. Stellar splits those into two different jobs:
+
+- **Code you want to share** goes in a Rust crate. It's compiled into your contract, like a Solidity library with only `internal` functions.
+- **Logic you want to swap** goes in another contract. You store its address, and let an admin change it.
+
+<CodeGroup>
+
+```solidity Solidity
+// `fees` is a struct in storage, and `chargeFee` is a public library function,
+// so both calls run other code against this contract's storage.
+function deposit(uint256 amount) external {
+    uint256 fee = FeeLibrary.chargeFee(fees, amount, 30);
+    (bool ok,) = strategy.delegatecall(
+        abi.encodeCall(Strategy.onDeposit, (amount - fee))
+    );
+    require(ok, "strategy failed");
+}
+```
+
+```rust Rust
+// In the vault. `charge_fee` comes from an ordinary Rust crate,
+// so it's compiled into this contract.
+pub fn deposit(env: Env, user: Address, amount: i128) {
+    user.require_auth();
+    // ... check that the amount is positive, and pull the user's tokens
+    let fee = charge_fee(amount, FEE_BPS);
+    let fees: i128 = env.storage().instance().get(&DataKey::Fees).unwrap_or(0) + fee;
+    env.storage().instance().set(&DataKey::Fees, &fees);
+
+    // The strategy is another contract, with its own storage.
+    let strategy: Address = env.storage().instance().get(&DataKey::Strategy).unwrap();
+    StrategyClient::new(&env, &strategy).on_deposit(&user, &(amount - fee));
+}
+
+// In the strategy: check that the vault is calling, then trust the `user` it sent.
+pub fn on_deposit(env: Env, user: Address, amount: i128) {
+    let vault: Address = env.storage().instance().get(&DataKey::Vault).unwrap();
+    vault.require_auth();
+
+    let key = DataKey::Invested(user);
+    let invested: i128 = env.storage().persistent().get(&key).unwrap_or(0) + amount;
+    env.storage().persistent().set(&key, &invested);
+}
+```
+
+</CodeGroup>
+
+With `delegatecall`, the strategy saw the user as `msg.sender` and wrote to the vault's slots. Here it can do neither, so the vault passes the user along as an argument, and the strategy keeps its own records. On the bright side, a bad strategy can't scribble over your vault's storage anymore.
+
+## Proxies and upgrades {#proxies}
+
+You don't need a proxy to upgrade a contract on Stellar. A contract can replace its own code, and it keeps the same address and the same storage when it does.
+
+<CodeGroup>
+
+```solidity Solidity
+// UUPS: the implementation decides who can upgrade the proxy.
+function _authorizeUpgrade(address) internal view override {
+    require(msg.sender == admin, "not admin");
+}
+```
+
+```rust Rust
+// The Wasm for the new version is uploaded first. This takes its hash.
+pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+    let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+    admin.require_auth();
+
+    env.deployer()
+        .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+}
+```
+
+</CodeGroup>
+
+That's the whole mechanism, and [Upgrading Wasm bytecode for a deployed contract](/docs/build/guides/conventions/upgrading-contracts) walks through it from start to finish. A few things work differently from a proxy:
+
+- **There's no storage layout to protect.** You choose the key for everything you store, so there are no numbered slots to line up, no gaps to reserve, and no ERC-1967 slots. You do still need a plan if you change the _type_ of something you've already stored. See [Migrating contract storage](/docs/build/guides/storage/migrate-contract-storage).
+- **There's no `initialize` to protect, either.** A contract's `__constructor` runs once, as part of the deployment, so nobody can get in ahead of you. It doesn't run again when you upgrade.
+- **The new code starts with the _next_ call.** The call that performs the upgrade finishes on the old code. More on that in a second.
+- **You can still lock yourself out.** As with UUPS, `upgrade` is part of the code being replaced. OpenZeppelin's UUPS contracts refuse a new implementation that doesn't support UUPS, but there's no safety net like that here. The network checks that the new Wasm has been uploaded, and doesn't check that it can upgrade again. If the new version doesn't have a working `upgrade`, that was your last one.
+
+### Upgrade and migrate together
+
+If you're used to `upgradeToAndCall`, you might try calling your migration right after `update_current_contract`. It'll run, but it'll be the _old_ version's code. To do both in one transaction, use a small helper contract that makes two separate calls:
+
+```rust
+pub fn upgrade_and_migrate(env: Env, admin: Address, target: Address, wasm_hash: BytesN<32>) {
+    admin.require_auth();
+    // This call finishes on the old code.
+    let _: () = env.invoke_contract(
+        &target,
+        &symbol_short!("upgrade"),
+        (wasm_hash,).into_val(&env),
+    );
+    // This one runs the new code. If it fails, the upgrade is undone, too.
+    let _: () = env.invoke_contract(&target, &symbol_short!("migrate"), ().into_val(&env));
+}
+```
+
+Remember that `migrate` is a public function, just like `upgrade`. Have it check the admin with `require_auth`, and make sure it can't run twice.
+
+This won't work for a contract that's upgrading _itself_ partway through a call, such as a governor carrying out its own proposal. The helper would be calling back into a running contract, so it's refused. In that case, upgrade in one call, and migrate in a later one.
+
+### Beacons {#beacon}
+
+If you have a fleet of contracts that should all upgrade at once, you're looking for an _executable reference_ ([CAP-85](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/core/cap-0085.md), available since Protocol 28). One contract owns a named entry that points to some Wasm. Any number of other contracts use that entry as their code, and updating it moves all of them on their next call.
+
+```rust
+/// Points the entry `tag` at some uploaded Wasm. Call it again to upgrade the fleet.
+pub fn set_code(env: Env, tag: String, wasm_hash: BytesN<32>) {
+    Self::admin(&env).require_auth();
+    env.executable_refs().set(&tag, &wasm_hash);
+}
+
+/// Deploys a contract that runs whatever `tag` points to.
+pub fn deploy_instance(env: Env, tag: String, salt: BytesN<32>, admin: Address) -> Address {
+    Self::admin(&env).require_auth();
+    let executable = ContractExecutable::ExternalRef(ContractExecutableRef {
+        owner: env.current_contract_address(),
+        tag,
+    });
+    env.deployer()
+        .with_current_contract(salt)
+        .deploy_contract(executable, (admin,))
+}
+```
+
+<Warning>
+
+**Whoever controls the entry controls every contract that uses it.** That's true of a beacon as well, and like a beacon, an entry can be updated but never removed. The new wrinkle is that, like your other persistent data, it needs its [lifetime extended](/docs/learn/migrate/evm/design/storage#lifetimes). Give the contract that owns it a function that calls `env.executable_refs().extend_ttl`, because extending the owner's instance doesn't cover it.
+
+</Warning>
+
+### Diamonds {#diamond}
+
+If you split a contract into facets to squeeze it under [Ethereum's contract size limit](https://eips.ethereum.org/EIPS/eip-170), try putting it back together first. A Stellar contract can be up to 128 KiB of Wasm. (That's a [network setting](/docs/build/guides/fees/resource-limits#limits-table), so it can change.)
+
+If it really does need to be several contracts, remember that they can't share storage, and that they can't call each other in a circle. Long chains also cost more than you might expect, because every contract in the chain holds on to its memory until it returns. With Rust's default stack size, even a chain of tiny contracts runs out of memory at around 35 calls, well short of the maximum depth of 99. If yours is more than a few calls deep, have a look at [Call depth and memory](/docs/build/guides/fees/resource-limits#call-depth).
+
+## Flash loans {#flash-loan}
+
+Flash loans work on Stellar, with one change. In the [ERC-3156](https://eips.ethereum.org/EIPS/eip-3156) reference code, the borrower calls the lender, and the lender calls that same borrower back. That's a call into a running contract, so it's refused. Put the receiver in its own contract, and everything falls into place:
+
+```rust
+// In the lender
+pub fn flash_loan(env: Env, borrower: Address, receiver: Address, amount: i128) {
+    borrower.require_auth();
+    let lender = env.current_contract_address();
+    let token_id: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+    let token = TokenClient::new(&env, &token_id);
+    let fee = amount * FEE_BPS / 10_000;
+    let before = token.balance(&lender);
+
+    // Hand over the tokens, then let the receiver do its thing.
+    token.transfer(&lender, &receiver, &amount);
+    FlashLoanReceiverClient::new(&env, &receiver)
+        .on_flash_loan(&borrower, &token_id, &amount, &fee);
+
+    // No repayment? Then none of this ever happened.
+    if token.balance(&lender) < before + fee {
+        panic_with_error!(&env, LenderError::RepaymentMissing);
+    }
+}
+
+// In the receiver, which is a different contract from the borrower and the lender
+pub fn on_flash_loan(env: Env, borrower: Address, token: Address, amount: i128, fee: i128) {
+    // Only our own lender can call this, and only for a loan our owner asked for.
+    let lender: Address = env.storage().instance().get(&DataKey::Lender).unwrap();
+    lender.require_auth();
+    let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
+    if borrower != owner {
+        panic_with_error!(&env, ReceiverError::UnknownBorrower);
+    }
+
+    // ... arbitrage, liquidate, refinance
+
+    TokenClient::new(&env, &token).transfer(
+        &env.current_contract_address(),
+        &lender,
+        &(amount + fee),
+    );
+}
+```
+
+The two checks at the top of `on_flash_loan` do the same job as the `msg.sender` and `initiator` checks in ERC-3156. Without them, anybody could take out loans in your receiver's name and leave it to pay the fees.
+
+While the receiver is running, it can trade on a pool, move tokens around, or call just about anything else. What it can't call is a contract that's already in the chain. That's always the lender, and it's the borrower too, if the borrower is a contract that asked for the loan. That has a knock-on effect for flash _minting_: if the token itself is the lender, the receiver can't call the token, so it can't use or repay what it borrowed. Keep the lender and the token separate.
+
+Having the receiver send the tokens back is the simplest way to repay, but it isn't the only one. The lender can also pull them after the callback with `transfer_from`, as ERC-3156 does, or pull them from the borrower as part of what the borrower signed.
+
+<Note>
+
+This code shows the order of the calls, and it isn't a production lender. It has no limits, no events, and no check on the amount, and it rounds the fee down to zero on small loans.
+
+</Note>
+
+## Swap callbacks and token hooks {#callbacks-hooks}
+
+Some pools send you the output first, then call you back to collect the input. Others unlock themselves, call you, and wait for you to call them again to settle up. Both of these return to a contract that's still running, so neither one works here.
+
+Luckily, you don't need them. Many of these callbacks exist so that the pool can collect a payment, and on Stellar the pool can just take it. When a user authorizes `swap`, the same signature covers the token transfer inside of it:
+
+<CodeGroup>
+
+```solidity Solidity
+// Pay out, then call the caller back to be paid.
+function swap(uint256 amountIn) external returns (uint256 amountOut) {
+    amountOut = quote(amountIn);
+    uint256 before = tokenIn.balanceOf(address(this));
+    require(tokenOut.transfer(msg.sender, amountOut), "transfer failed");
+    ISwapCallback(msg.sender).swapCallback(amountIn);
+    require(
+        tokenIn.balanceOf(address(this)) >= before + amountIn,
+        "not paid"
+    );
+}
+```
+
+```rust Rust
+// No callback: the user already agreed to `token_in.transfer` when they signed `swap`.
+pub fn swap(env: Env, user: Address, amount_in: i128, min_out: i128) -> i128 {
+    user.require_auth();
+    let pool = env.current_contract_address();
+    let (token_in, token_out) = Self::tokens(&env);
+
+    let amount_out = Self::quote(&env, amount_in);
+    if amount_out < min_out {
+        panic_with_error!(&env, PoolError::BelowMinimum);
+    }
+    token_in.transfer(&user, &pool, &amount_in);
+    token_out.transfer(&pool, &user, &amount_out);
+    amount_out
+}
+```
+
+</CodeGroup>
+
+The signature includes the exact arguments of that inner transfer, so the pool can't take a different amount, or send it somewhere else. There's no leftover allowance to worry about, either.
+
+The one thing you give up is spending the output before you've paid for it (a flash swap). For that, use the flash loan shape from the previous section, with a separate receiver contract.
+
+Token hooks go the same way. Neither the [Stellar Asset Contract](/docs/tokens/stellar-asset-contract) (the built-in contract for XLM and other Stellar assets) nor the [SEP-41 token interface](/docs/tokens/token-interface) calls the recipient of a transfer, so there's no `onTransferReceived` or `tokensReceived` to build on. (SEP-41 is still formally a draft, but it's the interface that Stellar tokens use today.) Turn the hook into a function that users call, such as `deposit`, and have it pull the tokens. [Tokens and value](/docs/learn/migrate/evm/design/tokens-and-value#msg-value) has an example.
+
+### When the caller is a contract
+
+There's one case that needs a little more work. An ordinary contract can't sign anything. It automatically authorizes the calls it makes itself, but in a swap it calls the pool, and it's the _pool_ that calls the token. So the contract has to approve that inner call ahead of time:
+
+```rust
+use soroban_sdk::auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation};
+
+// In a contract that trades its own tokens on the pool
+pub fn trade(env: Env, pool: Address, token_in: Address, amount_in: i128, min_out: i128) {
+    let me = env.current_contract_address();
+    // ... check who's allowed to trade, and on which pool
+
+    // We call the pool, but the pool calls the token. So we approve that one
+    // `transfer`, with exactly these arguments, for our next call only.
+    env.authorize_as_current_contract(vec![
+        &env,
+        InvokerContractAuthEntry::Contract(SubContractInvocation {
+            context: ContractContext {
+                contract: token_in,
+                fn_name: symbol_short!("transfer"),
+                args: (me.clone(), pool.clone(), amount_in).into_val(&env),
+            },
+            sub_invocations: vec![&env],
+        }),
+    ]);
+    PoolClient::new(&env, &pool).swap(&me, &amount_in, &min_out);
+}
+```
+
+<Note>
+
+**Smart wallets can run into this, too.** Say a contract account starts a call, and a contract further down the chain is the first to ask for the account's authorization. The host needs to run the account's `__check_auth`, but the account is already running, so that's refused as reentrancy. Approving the inner call as we did above fixes it. So does having the account call `require_auth` on itself before it calls anybody else. Keep an eye out for this if your tests use `mock_all_auths_allowing_non_root_auth()`, since they'll pass either way.
+
+</Note>
+
+## Multicall and batching {#multicall}
+
+A Stellar transaction that calls a contract can only contain [that one operation](/docs/learn/fundamentals/transactions/operations-and-transactions), so batching contract calls means writing a contract that makes them. On the EVM, this comes in two flavors. OpenZeppelin's `Multicall` batches calls to a contract's own functions, and uses `delegatecall` on itself so that `msg.sender` is still the user. A standalone contract like Multicall3 can call anything, but then Multicall3 is the `msg.sender`. Here, one small contract covers both, since Stellar functions take the user as an argument:
+
+```rust
+#[contracttype]
+#[derive(Clone)]
+pub struct Call {
+    pub contract: Address,
+    pub function: Symbol,
+    pub args: Vec<Val>,
+}
+
+#[contract]
+pub struct Batcher;
+
+#[contractimpl]
+impl Batcher {
+    /// Makes each call in order. If one fails, they all do.
+    pub fn batch(env: Env, user: Address, calls: Vec<Call>) {
+        user.require_auth();
+        for call in calls.iter() {
+            env.invoke_contract::<Val>(&call.contract, &call.function, call.args);
+        }
+    }
+}
+```
+
+The batcher doesn't do anything with `user` besides calling `require_auth`, but that line is worth keeping. It ties everything the user authorizes to this exact batch, with one signature. Without it, each call needs its own authorization, and those could be submitted separately from the batch. ([Simulation](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation), the dry run you do before sending a transaction, also [needs an extra setting](/docs/build/smart-contracts/example-contracts/atomic-multi-swap#simulation) to find them.) Sometimes that's what you want, and the [batched atomic swaps example](/docs/build/smart-contracts/example-contracts/atomic-multi-swap) is built that way.
+
+<Warning>
+
+**Never give a batcher like this any tokens, allowances, or admin rights.** The calls it makes come from the batcher itself, and it'll make whatever calls it's asked to, for anybody.
+
+</Warning>
+
+## `try`/`catch` {#failing-calls}
+
+By default, a failed call takes your contract down with it, like a revert that nobody catches. To handle the failure yourself, put `try_` in front of the function name. The generated client has one for every function, and you get a `Result` to match on:
+
+<CodeGroup>
+
+```solidity Solidity
+function withdraw(uint256 amount) external returns (uint256) {
+    try strategy.withdraw(amount) returns (uint256 got) {
+        return got;
+    } catch {
+        revert StrategyFailed();
+    }
+}
+```
+
+```rust Rust
+pub fn withdraw(env: Env, amount: i128) -> Result<i128, VaultError> {
+    let strategy = StrategyClient::new(&env, &Self::strategy(&env));
+    match strategy.try_withdraw(&amount) {
+        // It worked.
+        Ok(Ok(got)) => Ok(got),
+        // It worked, but returned something that isn't an i128.
+        Ok(Err(_conversion_error)) => Err(VaultError::StrategyBadReturn),
+        // It failed with an error from its own error enum.
+        Err(Ok(StrategyError::InsufficientFunds)) => Err(VaultError::StrategyEmpty),
+        // It failed with an error code that's not in the enum.
+        Err(Err(InvokeError::Contract(_code))) => Err(VaultError::StrategyUnknownCode),
+        // It panicked, or the host stopped it.
+        Err(Err(InvokeError::Abort)) => Err(VaultError::StrategyFailed),
+    }
+}
+```
+
+</CodeGroup>
+
+Those last three arms are for a function that declares its own error enum, like this `withdraw`. If it doesn't (a token's `transfer`, for example), every failure arrives as `Err(Ok(error))`, where `error` is the SDK's general-purpose `Error` type.
+
+Rollback works the way you'd expect: whatever the failed contract wrote is undone, and what your contract wrote stays. But there are a few differences that could bite you:
+
+- **Running out of resources can't be caught.** In Solidity, the caller [always keeps at least 1/64 of its gas](https://docs.soliditylang.org/en/v0.9.0/control-structures.html#try-catch), so it can often recover when a callee runs out. On Stellar, the whole transaction shares one budget. Once it's spent, the transaction fails, and `try_` doesn't get a say. The same goes for touching storage that the transaction [didn't declare](/docs/learn/fundamentals/contract-development/contract-interactions/overview#recoverable-and-non-recoverable-errors). So `try_` won't protect you from a contract that burns through resources on purpose.
+- **A bad return value _can_ be caught.** Solidity reverts the caller if the return data doesn't decode. Here you get `Ok(Err(_))`, and since the call itself succeeded, its changes stay in place.
+- **A missing contract is a failure you can (usually) catch.** In Solidity, a `try` on an address with no contract [reverts _your_ contract](https://docs.soliditylang.org/en/v0.9.0/control-structures.html#external-function-calls), and the `catch` block never runs. (A low-level `call` goes the other way, and [returns `true`](https://docs.soliditylang.org/en/v0.9.0/control-structures.html#error-handling-assert-require-revert-and-exceptions).) On Stellar, calling a contract or a function that isn't there fails, and `try_` can catch it. That only works if the address was there when you simulated the transaction, though. If your contract comes up with a different address when it runs, that's storage the transaction didn't declare, and the whole transaction fails.
+- **You won't always learn why.** A contract's own error codes come through unchanged, but most errors from the host get squashed into a generic one. A refused reentrant call looks the same as a failed authorization.
+
+You can leave `SafeERC20` behind, too. A SEP-41 `transfer` doesn't return a `bool`. If it didn't fail, it worked.
+
+[Making cross-contract calls](/docs/build/guides/conventions/cross-contract#handling-responses) covers error handling in more detail.
+
+## Testing your new design {#test}
+
+Nothing warns you about a reentrant call at compile time, and the contract you're calling might be the one that calls back. So it's worth running every path at least once, with the real contracts wherever you can. The good news is that Rust unit tests run on the same host code that the network does, so a reentrant call fails in `cargo test` just like it would on the network.
+
+Where Foundry has `vm.expectRevert`, Rust has `#[should_panic]`. Match on the message, so you know the test failed for the right reason:
+
+```rust
+#[test]
+#[should_panic(expected = "Contract re-entry is not allowed")]
+fn borrower_cannot_be_its_own_receiver() {
+    let env = Env::default();
+    env.mock_all_auths();
+    // ... deploy a token, a lender with some liquidity, and a `SelfBorrower`,
+    // which passes its own address to `flash_loan` as the receiver
+    borrower.borrow(&lender, &1_000);
+}
+```
+
+Use the plain function here, and not the `try_` version, which leaves the message out. Then write a second test for the design that's supposed to work. It's the one you'll be glad to have later!
+
+For more on setting up tests, see [Unit tests](/docs/build/guides/testing/unit-tests) and [Test contract authorization](/docs/build/guides/testing/test-contract-auth).
