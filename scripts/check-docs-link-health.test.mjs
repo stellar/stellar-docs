@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkRedirect, checkUrl, extractLinks, renderReport, syncIssue } from "./check-docs-link-health.mjs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { checkRedirect, checkUrl, extractLinks, gatherTargets, offlineFindings, redirectProbes, renderReport, runChecks, syncIssue } from "./check-docs-link-health.mjs";
 
 function fetchStatuses(statuses) {
   const methods = [];
@@ -35,8 +38,8 @@ test("treats blocked, rate-limited, and temporary errors as inconclusive", async
   }
 });
 
-test("checks the actual landing path of critical redirects", () => {
-  const target = { kind: "redirect", references: ["redirect: /old → /docs/new"] };
+test("checks the actual landing path of configured redirects", () => {
+  const target = { kind: "redirect", destination: "/docs/new" };
   assert.equal(checkRedirect(target, { state: "ok", finalUrl: "https://developers.stellar.org/docs/new" }).state, "ok");
   assert.equal(checkRedirect(target, { state: "ok", finalUrl: "https://developers.stellar.org/elsewhere" }).state, "dead");
 });
@@ -87,4 +90,62 @@ test("creates one issue, reuses it, and closes when healthy", async () => {
   assert.equal(calls.filter((value) => value.endsWith("/issues") && value.startsWith("POST ")).length, 1);
   assert.equal(calls.filter((value) => value === "POST https://api.github.com/repos/stellar/stellar-docs/labels").length, 1);
   assert.equal(calls.filter((value) => value.endsWith("/42/labels") && value.startsWith("POST ")).length, 1);
+});
+
+test("discovers newly added docs and redirects without a curated list", async () => {
+  const base = mkdtempSync(join(tmpdir(), "stellar-link-health-"));
+  try {
+    mkdirSync(join(base, "docs"), { recursive: true });
+    mkdirSync(join(base, "config"), { recursive: true });
+    mkdirSync(join(base, "snippets"), { recursive: true });
+    const rules = [
+      { source: "/old", destination: "/docs/new#heading" },
+      { source: "/legacy/:slug*", destination: "/docs/:slug*" },
+      { source: "/external", destination: "https://example.org/external" },
+      { source: "/unknown/:slug*", destination: "/not-published/:slug*" },
+    ];
+    writeFileSync(join(base, "docs.json"), JSON.stringify({ redirects: { $ref: "config/redirects.json" } }));
+    writeFileSync(join(base, "config/redirects.json"), JSON.stringify(rules));
+    writeFileSync(join(base, "docs/new.mdx"), "[repo](https://github.com/stellar/new-repo) and [chat](https://discord.gg/new)");
+    writeFileSync(join(base, "snippets/new.mdx"), "[other](http://example.org/new)");
+    const targets = gatherTargets(base);
+    for (const url of ["https://github.com/stellar/new-repo", "https://discord.gg/new", "http://example.org/new", "https://developers.stellar.org/old", "https://developers.stellar.org/legacy/new", "https://developers.stellar.org/external"]) {
+      assert.ok(targets.some((target) => target.url === url), url);
+    }
+    const unprobeable = targets.find((target) => target.unprobeable);
+    assert.ok(unprobeable);
+    const results = await runChecks([unprobeable], () => { throw new Error("must not request literal wildcard"); });
+    assert.equal(results[0].state, "inconclusive");
+    assert.deepEqual(offlineFindings(base), []);
+    writeFileSync(join(base, "docs/future.mdx"), "[future](https://example.org/future)");
+    assert.ok(gatherTargets(base).some((target) => target.url === "https://example.org/future"));
+    writeFileSync(join(base, "config/redirects.json"), JSON.stringify([...rules, rules[0]]));
+    assert.match(offlineFindings(base)[0], /Duplicate redirect source/);
+    writeFileSync(join(base, "docs.json"), JSON.stringify({ redirects: rules }));
+    assert.deepEqual(offlineFindings(base), []);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("wildcard probes avoid exact and earlier wildcard rules", () => {
+  const rules = [
+    { source: "/legacy/one", destination: "/docs/one" },
+    { source: "/legacy/sub/:slug*", destination: "/docs/sub/:slug*" },
+    { source: "/legacy/:slug*", destination: "/docs/:slug*" },
+  ];
+  const probes = redirectProbes(rules, ["/docs/one", "/docs/sub/two", "/docs/three"]);
+  assert.equal(probes[2].source, "/legacy/three");
+});
+
+test("redirect comparisons use the destination origin and ignore fragments", () => {
+  const target = { kind: "redirect", destination: "https://example.org/path#heading" };
+  assert.equal(checkRedirect(target, { state: "ok", finalUrl: "https://example.org/path/" }).state, "ok");
+  assert.equal(checkRedirect(target, { state: "ok", finalUrl: "https://wrong.example/path" }).state, "dead");
+});
+
+test("wildcard redirects can use a real zero-segment destination", () => {
+  const [probe] = redirectProbes([{ source: "/old/:slug*", destination: "/docs/new/:slug*" }], ["/docs/new"]);
+  assert.equal(probe.source, "/old");
+  assert.equal(probe.destination, "/docs/new");
 });

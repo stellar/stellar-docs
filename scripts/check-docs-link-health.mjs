@@ -1,7 +1,6 @@
 import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkPointers } from "./check-critical-pointers.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const marker = "<!-- stellar-docs-link-health -->";
@@ -13,11 +12,11 @@ export function extractLinks(source) {
   // Ignore fenced example code. These often contain intentionally nonexistent URLs.
   const text = source.replace(/^\s*(```|~~~)[^\n]*\n[\s\S]*?^\s*\1[^\n]*$/gm, "");
   const links = [];
-  for (const match of text.matchAll(/https:\/\/[^\s<>"'`\[\]{}]+/g)) {
+  for (const match of text.matchAll(/https?:\/\/[^\s<>"'`\[\]{}]+/g)) {
     const candidate = match[0].replace(/[),.;!?]+$/, "");
     try {
       const url = new URL(candidate);
-      if (url.protocol !== "https:" || !url.hostname || url.hostname === "developers.stellar.org") continue;
+      if (!url.hostname || url.username || url.password || url.hostname === "developers.stellar.org") continue;
       // Strip fragments: they are not part of an HTTP request.
       url.hash = "";
       links.push(url.href);
@@ -35,38 +34,113 @@ function* documents(directory) {
   }
 }
 
+// Match the same published content areas as the existing Mintlify link check.
+function* publishedDocuments(base) {
+  for (const directory of ["docs", "meetings", "snippets", "launch", ".mintlify/skills"]) {
+    yield* documents(join(base, directory));
+  }
+  for (const entry of readdirSync(base, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith(".mdx")) yield join(base, entry.name);
+  }
+}
+
+export function loadRedirects(base = root) {
+  const load = (path) => JSON.parse(readFileSync(join(base, path), "utf8"));
+  const config = load("docs.json").redirects;
+  const rules = Array.isArray(config) ? config : config?.$ref ? load(config.$ref) : [];
+  if (!Array.isArray(rules)) throw new Error("Expected an array of Mintlify redirects");
+  return rules;
+}
+
+const wildcard = ":slug*";
+const routeKey = (path) => path.replace(/\/index\/?$/, "/").replace(/\/$/, "") || "/";
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function captureSlug(pattern, path) {
+  const parts = pattern.split(wildcard);
+  if (parts.length !== 2) return null;
+  const [prefix, suffix] = parts;
+  const match = path.match(new RegExp("^" + escapeRegex(prefix) + "(.+)" + escapeRegex(suffix) + "$"));
+  if (match) return match[1];
+  if (routeKey(path) === routeKey(pattern.replace("/" + wildcard, ""))) return "";
+  return null;
+}
+
+export function redirectProbes(rules, routes) {
+  const exact = new Set(rules.filter((rule) => !rule.source.includes(wildcard)).map((rule) => routeKey(rule.source)));
+  return rules.map((rule, index) => {
+    const { source, destination } = rule;
+    if (!source.includes(wildcard)) return { source, destination, rule };
+    const candidates = destination.includes(wildcard)
+      ? routes.map((path) => captureSlug(destination.split("#")[0], path)).filter((slug) => slug !== null)
+      : ["link-health-probe"];
+    for (const slug of candidates) {
+      const expand = (pattern) => slug ? pattern.replace(wildcard, slug) : pattern.replace("/" + wildcard, "");
+      const concrete = expand(source) || "/";
+      // Avoid probing a more specific mapping instead of this wildcard.
+      if (exact.has(routeKey(concrete)) || rules.slice(0, index).some((earlier) =>
+        earlier.source.includes(wildcard) && captureSlug(earlier.source, concrete) !== null)) continue;
+      return { source: concrete, destination: expand(destination) || "/", rule };
+    }
+    return { source, destination, rule, unprobeable: true };
+  });
+}
+
 export function gatherTargets(base = root) {
   const targets = new Map();
-  const add = (url, label, kind = "external") => {
+  const add = (url, label, kind = "external", extra = {}) => {
     const existing = targets.get(url) ?? { url, references: [], kind };
-    existing.references.push(label);
-    if (kind !== "external") existing.kind = kind;
+    if (!existing.references.includes(label)) existing.references.push(label);
+    if (kind === "redirect") Object.assign(existing, extra, { kind });
     targets.set(url, existing);
   };
-  for (const path of documents(join(base, "docs"))) {
-    const label = path.slice(base.length + (base.endsWith("/") ? 0 : 1));
+  const routes = [];
+  for (const path of publishedDocuments(base)) {
+    const label = relative(base, path);
     for (const url of extractLinks(readFileSync(path, "utf8"))) add(url, label);
+    if (!label.startsWith("snippets/") && !label.startsWith(".mintlify/")) {
+      routes.push(routeKey("/" + label.replace(/\.(md|mdx)$/, "")));
+    }
   }
-  const pointers = JSON.parse(readFileSync(join(base, "config/critical-docs-pointers.json"), "utf8"));
-  for (const { url, file } of pointers.links) add(url, `canonical: ${file}`, "critical");
-  for (const { source, destination } of pointers.redirects) {
-    add(new URL(source, site).href, `redirect: ${source} → ${destination}`, "redirect");
+  // Navigation can expose routes which are generated rather than checked-in MDX.
+  const navigation = JSON.parse(readFileSync(join(base, "docs.json"), "utf8")).navigation;
+  const collectRoutes = (value) => {
+    if (Array.isArray(value)) {
+      for (const entry of value) if (entry && typeof entry === "object") collectRoutes(entry);
+    } else if (value && typeof value === "object") {
+      const addRoute = (entry) => {
+        if (typeof entry === "string" && !/^https?:\/\//.test(entry)) routes.push(routeKey("/" + entry.replace(/^\//, "")));
+      };
+      addRoute(value.root);
+      if (Array.isArray(value.pages)) value.pages.forEach(addRoute);
+      for (const entry of Object.values(value)) if (entry && typeof entry === "object") collectRoutes(entry);
+    }
+  };
+  collectRoutes(navigation);
+  const rules = loadRedirects(base);
+  for (const probe of redirectProbes(rules, [...new Set(routes)].sort())) {
+    const { source, destination, rule, unprobeable } = probe;
+    const label = `config redirect: ${rule.source} → ${rule.destination}`;
+    add(new URL(source, site).href, label, "redirect", { destination, unprobeable });
   }
   return [...targets.values()].sort((a, b) => a.url.localeCompare(b.url));
 }
 
 export function offlineFindings(base = root) {
-  const load = (path) => JSON.parse(readFileSync(join(base, path), "utf8"));
-  const redirectConfig = load("docs.json").redirects;
-  const redirects = Array.isArray(redirectConfig) ? redirectConfig : load(redirectConfig.$ref);
-  return checkPointers({
-    pointers: load("config/critical-docs-pointers.json"),
-    redirects,
-    readSource: (path) => existsSync(join(base, path)) ? readFileSync(join(base, path), "utf8") : null,
-    hasPage: (route) => [".mdx", ".md", "/index.mdx", "/index.md"].some(
-      (ext) => existsSync(join(base, `${route.replace(/^\//, "")}${ext}`))
-    ),
-  });
+  const issues = [];
+  const seen = new Set();
+  for (const { source, destination } of loadRedirects(base)) {
+    if (seen.has(source)) issues.push(`Duplicate redirect source: ${source}`);
+    seen.add(source);
+    if (!source.startsWith("/") || source.startsWith("//")) issues.push(`Invalid redirect source: ${source}`);
+    if (!(destination.startsWith("/") || /^https?:\/\//.test(destination)) || destination.startsWith("//")) {
+      issues.push(`Invalid redirect destination: ${source} → ${destination}`);
+    }
+    if (destination.includes(wildcard) && !source.includes(wildcard)) {
+      issues.push(`Unbound wildcard in redirect: ${source} → ${destination}`);
+    }
+  }
+  return issues;
 }
 
 async function request(url, fetchImpl, timeoutMs) {
@@ -103,14 +177,12 @@ export async function checkUrl(url, fetchImpl = fetch, timeoutMs = 10000) {
 
 export function checkRedirect(target, result) {
   if (target.kind !== "redirect" || result.state !== "ok") return result;
-  const destination = target.references[0]?.split(" → ")[1];
-  if (!destination) return result;
-  const actual = new URL(result.finalUrl).pathname.replace(/\/$/, "");
-  const expected = destination.replace(/\/$/, "");
-  return actual === expected ? result : {
+  const actual = new URL(result.finalUrl);
+  const expected = new URL(target.destination, site);
+  return actual.origin === expected.origin && routeKey(actual.pathname) === routeKey(expected.pathname) && (!expected.search || actual.search === expected.search) ? result : {
     ...result,
     state: "dead",
-    reason: `Expected redirect to ${destination}; arrived at ${actual}`,
+    reason: `Expected redirect to ${expected.href}; arrived at ${actual.href}`,
   };
 }
 
@@ -121,7 +193,9 @@ export async function runChecks(targets, fetchImpl = fetch, concurrency = 12) {
     while (next < targets.length) {
       const index = next++;
       const target = targets[index];
-      results[index] = { ...target, ...checkRedirect(target, await checkUrl(target.url, fetchImpl)) };
+      results[index] = target.unprobeable
+        ? { ...target, state: "inconclusive", reason: "No unshadowed concrete route found for wildcard" }
+        : { ...target, ...checkRedirect(target, await checkUrl(target.url, fetchImpl)) };
     }
   }));
   return results;
@@ -133,12 +207,12 @@ export function renderReport(results, offline = [], runUrl = "") {
   const unknown = results.filter((x) => x.state === "inconclusive");
   const lines = [marker, "## Documentation link health", "",
     `Checked ${results.length} unique URLs: ${results.length - dead.length - unknown.length} reachable, ${dead.length} confirmed broken, ${unknown.length} inconclusive.`,
-    `Offline pointer findings: ${offline.length}.`, "",
-    "Only repeated HTTP 404/410 responses count as broken. Authorization failures, rate limits, and temporary server errors are inconclusive.", "",
+    `Offline redirect configuration findings: ${offline.length}.`, "",
+    "Repeated HTTP 404/410 responses and mismatched redirect destinations count as broken. Authorization failures, rate limits, and temporary server errors are inconclusive.", "",
   ];
   if (runUrl) lines.push(`GitHub Actions run: ${runUrl}`, "");
   if (offline.length) {
-    lines.push("### Configuration and pointer findings", "", ...offline.map((x) => `- ${clean(x)}`), "");
+    lines.push("### Redirect configuration findings", "", ...offline.map((x) => `- ${clean(x)}`), "");
   }
   for (const [heading, entries] of [["Confirmed broken links", dead], ["Inconclusive links", unknown]]) {
     if (!entries.length) continue;
@@ -214,6 +288,11 @@ export async function syncIssue(report, { fetchImpl = fetch, repository, token, 
 
 async function main() {
   const offline = offlineFindings();
+  if (process.argv.includes("--offline")) {
+    console.log(offline.length ? offline.join("\n") : "Redirect configuration checks passed.");
+    if (offline.length && process.argv.includes("--strict")) process.exitCode = 1;
+    return;
+  }
   const targets = gatherTargets();
   const results = await runChecks(targets);
   const runUrl = process.env.GITHUB_SERVER_URL && process.env.GITHUB_RUN_ID

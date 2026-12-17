@@ -138,7 +138,7 @@ Automatic regeneration of the cookbook and manual is paused while the scripts ar
 
 To the extent possible, anything that changes a page's URL needs a redirect. Redirects are entries in `config/redirects.json` (`{ "source": "/old/path", "destination": "/new/path" }`; wildcards use `:slug*`). If your PR moves or renames pages, add the redirects and call it out in the description. `pnpm check:links` checks that redirect destinations exist.
 
-Run `pnpm check:critical-pointers` for an offline advisory report on historically broken redirects and canonical pointers listed in `config/critical-docs-pointers.json`. Use `--strict` when checking a local change that should preserve all listed entries. This check verifies repository configuration and references, not the deployed redirects, the Discord server behind an invite, or GitHub availability.
+Run `pnpm check:link-health` for an advisory check of external links discovered in published documentation and redirect rules from `docs.json` (including its referenced configuration). The daily GitHub Actions workflow reports actionable findings in a rolling `link-health` issue. Use `pnpm check:link-health --offline` to check redirect configuration without network requests or issue writes. Add `--strict` to the offline command to fail on configuration findings. Wildcard redirects are probed using representative concrete paths; those without a suitable path are reported as inconclusive. Internal links and redirect destinations are also checked by `pnpm check:links`.
 
 ### Custom code is a last resort
 
