@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkRedirect, checkUrl, extractLinks, gatherTargets, offlineFindings, redirectProbes, renderReport, runChecks, syncIssue } from "./check-docs-link-health.mjs";
+import { checkRedirect, checkUrl, extractLinks, gatherTargets, offlineFindings, publishedRoutes, removedRouteFindings, redirectProbes, renderReport, runChecks, syncIssue } from "./check-docs-link-health.mjs";
 
 function fetchStatuses(statuses) {
   const methods = [];
@@ -148,4 +149,72 @@ test("wildcard redirects can use a real zero-segment destination", () => {
   const [probe] = redirectProbes([{ source: "/old/:slug*", destination: "/docs/new/:slug*" }], ["/docs/new"]);
   assert.equal(probe.source, "/old");
   assert.equal(probe.destination, "/docs/new");
+});
+
+test("requires redirects for deleted, moved, renamed, or unpublished routes", () => {
+  const before = new Set(["/docs/deleted", "/docs/old", "/docs/hidden", "/docs/unchanged"]);
+  const after = new Set(["/docs/new", "/docs/unchanged"]);
+  assert.deepEqual(removedRouteFindings(before, after, []).map((finding) => finding.split(" ")[3]), [
+    "/docs/deleted", "/docs/hidden", "/docs/old",
+  ]);
+  const rules = [
+    { source: "/docs/deleted", destination: "/docs/new#replacement" },
+    { source: "/docs/hidden", destination: "https://stellar.org/learn" },
+    { source: "/docs/old", destination: "/docs/new" },
+  ];
+  assert.deepEqual(removedRouteFindings(before, after, rules), []);
+});
+
+test("removed routes accept wildcard and chained redirects but reject missing targets and loops", () => {
+  const before = new Set(["/old/a", "/old", "/loop", "/missing", "/shadow/a", "/same-site"]);
+  const after = new Set(["/new/a", "/new"]);
+  const rules = [
+    { source: "/old/:slug*", destination: "/intermediate/:slug*" },
+    { source: "/intermediate/:slug*", destination: "/new/:slug*" },
+    { source: "/loop", destination: "/loop" },
+    { source: "/missing", destination: "/not-published" },
+    { source: "/shadow/:slug*", destination: "/new/:slug*" },
+    { source: "/shadow/a", destination: "/not-published" },
+    { source: "/same-site", destination: "https://developers.stellar.org/not-published" },
+  ];
+  assert.deepEqual(removedRouteFindings(before, after, rules).map((finding) => finding.split(" ")[3]), [
+    "/loop", "/missing", "/same-site", "/shadow/a",
+  ]);
+});
+
+test("inventories tracked published routes in base and head, excluding drafts and snippets", () => {
+  const base = mkdtempSync(join(tmpdir(), "stellar-link-base-"));
+  const head = mkdtempSync(join(tmpdir(), "stellar-link-head-"));
+  try {
+    for (const checkout of [base, head]) {
+      execFileSync("git", ["init", "-q", checkout]);
+      const put = (path, content = "") => {
+        mkdirSync(join(checkout, path, ".."), { recursive: true });
+        writeFileSync(join(checkout, path), content);
+      };
+      put(".mintignore", "/docs/draft.mdx\n/docs/**/CONTRIBUTING.md\n" + (checkout === head ? "/docs/hidden.mdx\n" : ""));
+      put("docs/draft.mdx");
+      put("docs/nested/CONTRIBUTING.md");
+      put("docs/hidden.mdx");
+      put("snippets/fragment.mdx");
+      put(".mintlify/skills/raw.md");
+      put("index.mdx");
+      put(checkout === base ? "docs/same.mdx" : "docs/same/index.mdx");
+      put(checkout === base ? "docs/old.mdx" : "new-section/new.mdx");
+      execFileSync("git", ["add", "."], { cwd: checkout });
+      put("docs/untracked.mdx");
+    }
+    const before = publishedRoutes(base);
+    const after = publishedRoutes(head);
+    assert.deepEqual([...before].sort(), ["/", "/docs/hidden", "/docs/old", "/docs/same"]);
+    assert.deepEqual([...after].sort(), ["/", "/docs/same", "/new-section/new"]);
+    assert.equal(removedRouteFindings(before, after, []).length, 2);
+    assert.deepEqual(removedRouteFindings(before, after, [
+      { source: "/docs/hidden", destination: "/docs/same" },
+      { source: "/docs/old", destination: "/new-section/new" },
+    ]), []);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+    rmSync(head, { recursive: true, force: true });
+  }
 });

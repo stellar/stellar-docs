@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,6 +65,59 @@ function captureSlug(pattern, path) {
   if (match) return match[1];
   if (routeKey(path) === routeKey(pattern.replace("/" + wildcard, ""))) return "";
   return null;
+}
+
+// Git supplies the complete tracked page inventory; .mintignore uses gitignore syntax.
+export function publishedRoutes(base) {
+  const list = (...args) => execFileSync("git", ["ls-files", "-z", ...args], { cwd: base, encoding: "utf8" }).split("\0").filter(Boolean);
+  const ignored = new Set(existsSync(join(base, ".mintignore"))
+    ? list("--cached", "--ignored", "--exclude-from=.mintignore") : []);
+  return new Set(list("--cached").filter((path) => {
+    const [first] = path.split("/");
+    return !ignored.has(path) && !first.startsWith(".") && first !== "snippets"
+      && path !== "README.md" && /\.mdx?$/i.test(path);
+  }).map((path) => routeKey("/" + path.replace(/\.mdx?$/i, ""))));
+}
+
+function redirectDestination(rules, path) {
+  const exact = rules.find((rule) => !rule.source.includes(wildcard) && routeKey(rule.source) === path);
+  if (exact) return exact.destination;
+  for (const rule of rules) {
+    const slug = captureSlug(rule.source, path);
+    if (slug !== null) return slug
+      ? rule.destination.replace(wildcard, slug)
+      : rule.destination.replace("/" + wildcard, "");
+  }
+  return null;
+}
+
+export function removedRouteFindings(before, after, rules) {
+  const issues = [];
+  for (const source of [...before].sort()) {
+    if (after.has(source)) continue;
+    let path = source;
+    const visited = new Set();
+    while (!visited.has(path)) {
+      visited.add(path);
+      const destination = redirectDestination(rules, path);
+      if (!destination) break;
+      if (!(destination.startsWith("/") && !destination.startsWith("//")) && !/^https?:\/\//i.test(destination)) break;
+      const url = new URL(destination, site);
+      if (url.origin !== site) {
+        path = null; // External destinations are checked by the scheduled live checker.
+        break;
+      }
+      path = routeKey(url.pathname);
+      if (after.has(path)) {
+        path = null;
+        break;
+      }
+    }
+    if (path !== null) {
+      issues.push(`Removed documentation route ${source} has no redirect to a surviving page (stopped at ${path}).`);
+    }
+  }
+  return issues;
 }
 
 export function redirectProbes(rules, routes) {
@@ -291,6 +345,14 @@ async function main() {
   if (process.argv.includes("--offline")) {
     console.log(offline.length ? offline.join("\n") : "Redirect configuration checks passed.");
     if (offline.length && process.argv.includes("--strict")) process.exitCode = 1;
+    const baseIndex = process.argv.indexOf("--base");
+    if (baseIndex !== -1) {
+      const base = process.argv[baseIndex + 1];
+      if (!base || base.startsWith("--")) throw new Error("--base requires a base checkout directory");
+      const removed = removedRouteFindings(publishedRoutes(resolve(base)), publishedRoutes(root), loadRedirects());
+      console.log(removed.length ? removed.join("\n") : "All removed documentation routes have redirects.");
+      if (removed.length) process.exitCode = 1;
+    }
     return;
   }
   const targets = gatherTargets();
