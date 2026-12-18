@@ -40,15 +40,22 @@ The account that will pay the fee for the fee-bump transaction. This account wil
 
 ### Fee
 
-The maximum per-operation fee you’re willing to pay for the fee-bump transaction. The fee-bump transaction is one operation. Therefore, the total number of operations is equal to the number of operations in the inner transaction plus one.
+The maximum total fee you’re willing to pay. The fee bump itself counts as one operation, so the total number of operations is the number of operations in the inner transaction plus one. The SDKs take your bid per operation and calculate the total. For example, if you bid 100 stroops per operation for a payment, the fee of the fee-bump transaction is 200 stroops.
 
 For a transaction that invokes a contract, the fee also includes the inner transaction's resource fee. The fee-bump transaction can raise only the inclusion fee: the resource fee and the resource limits are part of the inner transaction, and changing them requires a new signature. The fee of the fee-bump transaction is the inner `resourceFee` plus the inclusion fee for two operations (the contract call and the fee bump). A transaction that failed because its resource fee or resources were too low needs a new simulation and a new inner transaction.
 
 Read more about transaction fees in our [Fees section](/docs/learn/fundamentals/fees-resource-limits-metering).
 
-### Replace-by-fee
+### Replace-by-fee {#replace-by-fee}
 
-You can apply a fee-bump transaction to increase a fee originating from your own account. However, if you submit two distinct transactions with the same source account and sequence number with the second transaction being a fee-bump transaction, the second transaction will replace the first transaction in the queue if and only if the fee bid of the second transaction is 10x the fee bid of the first transaction. This number may seem random, it is a deliberate design decision to limit DOS attacks without introducing too much complexity to the protocol.
+You can apply a fee-bump transaction to increase a fee originating from your own account. However, if you submit two distinct transactions with the same source account and sequence number with the second transaction being a fee-bump transaction, the second transaction will replace the first transaction in the queue if and only if the second transaction's fee bid **per operation** is at least 10x the first transaction's fee bid per operation. This number may seem random, it is a deliberate design decision to limit DOS attacks without introducing too much complexity to the protocol.
+
+Because the fee bump counts as one more operation, the total fee has to go up by more than 10x. For example, to replace a transaction that has one operation and a fee of 100 stroops, the fee-bump transaction has to bid 1,000 stroops for each of its two operations, or 2,000 stroops in total. If the bid is too low, `sendTransaction` returns `ERROR` with the result `txINSUFFICIENT_FEE`, and `feeCharged` in that result is the total fee that you need.
+
+- If the transaction in the queue is already a fee-bump transaction, the new bid has to be 10x the bid of that fee-bump transaction.
+- For a transaction that invokes a contract, only the inclusion fees are compared. The resource fee does not count on either side.
+- Only a fee-bump transaction can replace a queued transaction. If you build the transaction again with a higher fee and send it, `sendTransaction` returns `TRY_AGAIN_LATER`.
+- If there is no transaction to replace in the queue, for example when you pay a user's fees from the start, the 10x rule does not apply.
 
 A fee-bump transaction needs only the fee account's signature, so anyone who has the signed inner transaction can submit it in a fee-bump transaction of their own. The inner transaction is still applied at most once, because its sequence number can be used only once, but the fee-bump transaction that gets it into the ledger may not be the one you submitted. So track a fee-bump transaction by the hash of its inner transaction. Stellar RPC's [`getTransaction`](/docs/data/apis/rpc/api-reference/methods/getTransaction) and Horizon's [`GET /transactions/:transaction_hash`](/docs/data/apis/horizon/api-reference/retrieve-a-transaction) both find a fee-bump transaction by its inner transaction hash, whichever fee-bump transaction got it into the ledger.
 
@@ -63,9 +70,9 @@ A fee-bump transaction goes through a series of checks in its lifecycle to deter
 - **Fee account** — the fee account for the fee-bump transaction must exist on the ledger.
 - **Fee**
   - The fee must be greater than or equal to the network minimum fee for the number of operations in the inner transaction, plus one for the fee bump.
-  - The fee must also be greater than or equal to the fee specified in the inner transaction.
+  - The fee per operation must also be greater than or equal to the fee per operation of the inner transaction. For example, if the inner transaction has one operation and a fee of 500 stroops, the fee-bump transaction needs a fee of at least 1,000 stroops.
   - If the inner transaction invokes a contract, the fee must cover its `resourceFee` in full, in addition to the inclusion fee.
-  - If the fee-bump transaction is taking advantage of the replace-by-fee, the fee must be 10x higher than the first transaction
+  - If the fee-bump transaction replaces a transaction in the queue, the fee per operation must be at least 10x the fee per operation of that transaction. See [Replace-by-fee](#replace-by-fee).
 - **Fee account signature** — the fee-bump transaction envelope must contain a valid signature for the fee account. Additionally, the weight of that signature must meet the low threshold for the fee account, and the appropriate network passphrase must be part of the transaction hash signed by the fee account.
 - **Fee account balance** — the fee account must have a sufficient XLM balance to cover the fee
 - **Inner transaction** — the inner transaction must be valid, which means it must meet the requirements described in the [Validity of a Transaction section](../../../learn/fundamentals/transactions/operations-and-transactions#transaction-and-operation-validity). If validation of the inner transaction is successful, then the result is `FEE_BUMP_INNER_SUCCESS`, and the validation results from the validation of the inner transaction appear in the inner result. If the inner transaction is invalid, the result is `FEE_BUMP_INNER_FAILED`, and the fee-bump transaction is invalid because the inner transaction is invalid.
@@ -74,7 +81,7 @@ A fee-bump transaction goes through a series of checks in its lifecycle to deter
 
 The sole purpose of a fee-bump transaction is to get an inner transaction included in a transaction set. Since the fee-bump transaction has no side effects other than paying a fee — and at the time the fee is paid the outer transaction must have been valid (otherwise nodes would not have voted for it) — there is no reason to check the validity of the fee-bump transaction at apply time. Therefore, the sequence number of the inner transaction is always consumed at apply time. The inner transaction, however, will still have its validity checked at apply time.
 
-Every fee-bump transaction result contains a complete inner transaction result. This inner-transaction result is exactly what would have been produced had there been no fee-bump transaction, except that the inner fee will always be 0.
+The result of every fee-bump transaction in a ledger contains a complete inner transaction result. This inner-transaction result is exactly what would have been produced had there been no fee-bump transaction, except that the inner fee will always be 0.
 
 ## Example: implementing a fee-bump transaction
 
@@ -143,10 +150,13 @@ server
 
     // Poll the inner transaction hash, which finds the transaction whichever
     // fee-bump transaction gets it into the ledger.
-    return server.pollTransaction(innerTransaction.hash().toString("hex"), {
-      sleepStrategy: StellarSdk.rpc.LinearSleepStrategy,
-      attempts: 5,
-    });
+    return server.pollTransaction(
+      StellarSdk.xdr.encodeBytes(innerTransaction.hash(), "hex"),
+      {
+        sleepStrategy: StellarSdk.rpc.LinearSleepStrategy,
+        attempts: 5,
+      },
+    );
   })
   .then((response) => {
     console.log("transaction response:", response);
@@ -432,3 +442,18 @@ public final class FeeBump {
 ```
 
 </CodeGroup>
+
+## Fee-bump a contract call {#fee-bumps-of-contract-transactions}
+
+To pay the fees of a contract call, change two parts of the example above:
+
+1. **The inner transaction:** build and prepare the contract call as in [Call a contract from a client](/docs/build/guides/transactions/invoke-contract-tx-sdk#call). The user signs the prepared transaction.
+2. **The bid:** use `sorobanInclusionFee` from [`getFeeStats`](/docs/data/apis/rpc/api-reference/methods/getFeeStats) in place of `inclusionFee`. Contract calls compete for space in the ledger separately from other transactions.
+
+You still bid per operation, and the SDK adds the resource fee of the inner transaction to the total. For example, if you bid 100 stroops per operation for a contract call with a resource fee of 8,244 stroops, the fee of the fee-bump transaction is 100 × 2 + 8,244 = 8,444 stroops.
+
+In Go, this works only for an inner transaction that your program built. For a contract call that you parse with `txnbuild.TransactionFromXDR`, `NewFeeBumpTransaction` counts the resource fee as part of the inner bid and rejects a bid of 100 stroops per operation.
+
+If the inner transaction's resource fee is too low for the resources that it declares, `sendTransaction` returns `ERROR`. The result is `txFEE_BUMP_INNER_FAILED`, with `txSOROBAN_INVALID` as the inner result. A higher fee does not help, and nobody pays a fee. Simulate the call again, and ask the user to sign the new transaction.
+
+You do not need a fee-bump transaction if the user signs only the [authorization entries](/docs/build/guides/transactions/signing-soroban-invocations#method-2-auth-entry-signing) of the call. Your account can then be the source of the transaction and pay its fees directly.

@@ -1357,7 +1357,7 @@ const SVGS = {
         rent is half the persistent rate
       </text>
     </svg>),
-    d5: (<svg viewBox="0 0 660 190" role="img" aria-label="Animation: extend_ttl is a no-op while plenty of TTL remains, and extends the TTL to the bump amount once it drops below the threshold.">
+    d5: (<svg viewBox="0 0 660 190" role="img" aria-label="Animation: extend_ttl is a no-op while plenty of TTL remains, and extends the TTL to the bump amount once it is at or below the threshold.">
       <text x="60" y="30" className="lbl">
         TTL of <tspan className="mono">Balance(alice)</tspan>
       </text>
@@ -1391,7 +1391,7 @@ const SVGS = {
         </text>
       </g>
       <text x="270" y="132" textAnchor="middle" className="lbl-s bump anim fill-teal">
-        below threshold → extended to BUMP · rent charged with transaction fees
+        at or below threshold → extended to BUMP · rent charged with transaction fees
       </text>
       <text x="330" y="160" textAnchor="middle" className="lbl-s">
         if called on every access → at most one extension per 17,280 ledgers

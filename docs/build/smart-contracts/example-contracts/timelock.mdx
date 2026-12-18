@@ -11,6 +11,275 @@ The [timelock example] demonstrates how to write a timelock and implements a gre
 
 The contract accepts deposits of an amount of a token, and allows other users to claim it before or after a time point.
 
+A depositor moves an amount of a token into the contract and names up to ten claimants and a time bound; one of the claimants then takes the whole amount, before or after the time the depositor set. The contract keeps the deposit as a record in its own storage and pays it out when a claimant claims it, the pattern [Pay out from a contract](/docs/build/guides/tokens/pay-out-from-a-contract#record-and-claim) recommends when recipients may not be able to receive.
+
 [open-in-github-codespaces]: https://github.com/codespaces/new?repo=stellar/soroban-examples&editor=web
-[timelock example]: https://github.com/stellar/soroban-examples/tree/v23.0.0/timelock
-[claimable balance]: ../../guides/transactions/claimable-balances
+[timelock example]: https://github.com/stellar/soroban-examples/tree/main/timelock
+[claimable balance]: /docs/build/guides/transactions/claimable-balances
+
+## Run the Example
+
+First go through the [Setup] process to get your development environment configured, then clone the `soroban-examples` repository:
+
+[setup]: /docs/build/smart-contracts/getting-started/setup
+
+```sh
+git clone https://github.com/stellar/soroban-examples
+```
+
+Or, skip the development environment setup and open this example in [GitHub Codespaces][open-in-github-codespaces].
+
+To run the tests for the example, navigate to the `timelock` directory, and use `cargo test`.
+
+```sh
+cd soroban-examples/timelock
+cargo test
+```
+
+You should see the output. The order of the lines can change:
+
+```text
+running 6 tests
+test test::test_deposit_after_claim_not_possible - should panic ... ok
+test test::test_deposit_and_claim ... ok
+test test::test_double_claim_not_possible - should panic ... ok
+test test::test_double_deposit_not_possible - should panic ... ok
+test test::test_out_of_time_bound_claim_not_possible - should panic ... ok
+test test::test_unauthorized_claim_not_possible - should panic ... ok
+```
+
+## Code
+
+```rust title="timelock/src/lib.rs"
+//! This contract demonstrates 'timelock' concept and implements a
+//! greatly simplified Claimable Balance (similar to
+//! https://developers.stellar.org/docs/glossary/claimable-balance).
+//! The contract allows to deposit some amount of token and allow another
+//! account(s) claim it before or after provided time point.
+//! For simplicity, the contract only supports invoker-based auth.
+#![no_std]
+
+use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Env, Vec};
+
+#[derive(Clone)]
+#[contracttype]
+pub enum DataKey {
+    Init,
+    Balance,
+}
+
+#[derive(Clone)]
+#[contracttype]
+pub enum TimeBoundKind {
+    Before,
+    After,
+}
+
+#[derive(Clone)]
+#[contracttype]
+pub struct TimeBound {
+    pub kind: TimeBoundKind,
+    pub timestamp: u64,
+}
+
+#[derive(Clone)]
+#[contracttype]
+pub struct ClaimableBalance {
+    pub token: Address,
+    pub amount: i128,
+    pub claimants: Vec<Address>,
+    pub time_bound: TimeBound,
+}
+
+#[contract]
+pub struct ClaimableBalanceContract;
+
+// The 'timelock' part: check that provided timestamp is before/after
+// the current ledger timestamp.
+fn check_time_bound(env: &Env, time_bound: &TimeBound) -> bool {
+    let ledger_timestamp = env.ledger().timestamp();
+
+    match time_bound.kind {
+        TimeBoundKind::Before => ledger_timestamp <= time_bound.timestamp,
+        TimeBoundKind::After => ledger_timestamp >= time_bound.timestamp,
+    }
+}
+
+#[contractimpl]
+impl ClaimableBalanceContract {
+    pub fn deposit(
+        env: Env,
+        from: Address,
+        token: Address,
+        amount: i128,
+        claimants: Vec<Address>,
+        time_bound: TimeBound,
+    ) {
+        if claimants.len() > 10 {
+            panic!("too many claimants");
+        }
+        if is_initialized(&env) {
+            panic!("contract has been already initialized");
+        }
+        // Make sure `from` address authorized the deposit call with all the
+        // arguments.
+        from.require_auth();
+
+        // Transfer token from `from` to this contract address.
+        token::Client::new(&env, &token).transfer(&from, &env.current_contract_address(), &amount);
+        // Store all the necessary info to allow one of the claimants to claim it.
+        env.storage().instance().set(
+            &DataKey::Balance,
+            &ClaimableBalance {
+                token,
+                amount,
+                time_bound,
+                claimants,
+            },
+        );
+        // Mark contract as initialized to prevent double-usage.
+        // Note, that this is just one way to approach initialization - it may
+        // be viable to allow one contract to manage several claimable balances.
+        env.storage().instance().set(&DataKey::Init, &());
+    }
+
+    pub fn claim(env: Env, claimant: Address) {
+        // Make sure claimant has authorized this call, which ensures their
+        // identity.
+        claimant.require_auth();
+        // Just get the balance - if it's been claimed, this will simply panic
+        // and terminate the contract execution.
+        let claimable_balance: ClaimableBalance =
+            env.storage().instance().get(&DataKey::Balance).unwrap();
+
+        if !check_time_bound(&env, &claimable_balance.time_bound) {
+            panic!("time predicate is not fulfilled");
+        }
+
+        let claimants = &claimable_balance.claimants;
+        if !claimants.contains(&claimant) {
+            panic!("claimant is not allowed to claim this balance");
+        }
+
+        // Transfer the stored amount of token to claimant after passing
+        // all the checks.
+        token::Client::new(&env, &claimable_balance.token).transfer(
+            &env.current_contract_address(),
+            &claimant,
+            &claimable_balance.amount,
+        );
+        // Remove the balance entry to prevent any further claims.
+        env.storage().instance().remove(&DataKey::Balance);
+    }
+}
+
+fn is_initialized(env: &Env) -> bool {
+    env.storage().instance().has(&DataKey::Init)
+}
+
+mod test;
+```
+
+Ref: https://github.com/stellar/soroban-examples/tree/main/timelock
+
+## How it Works
+
+The contract exports two functions, `deposit` and `claim`. It keeps the deposit as one `ClaimableBalance` record in [instance storage](/docs/build/guides/storage/choosing-the-right-storage#instance-storage), under the key `DataKey::Balance`, beside a `DataKey::Init` mark that records that a deposit was made.
+
+Open the `timelock/src/lib.rs` file or see the code above to follow along.
+
+### Depositing {#deposit}
+
+`deposit` refuses more than ten claimants, and refuses any call after the first deposit with `contract has been already initialized`. It then checks the depositor's authorization with `from.require_auth()`, transfers `amount` of `token` from the depositor to the contract, and stores the record and the mark.
+
+The depositor signs one [authorization entry](/docs/learn/fundamentals/contract-development/authorization) whose tree holds the `deposit` call, with the token's `transfer(from, contract, amount)` under it. One signature covers both, because the transfer runs inside `deposit` and checks the same address.
+
+### Claiming {#claim}
+
+`claim` checks the claimant's authorization, reads the record, and then checks the time bound and that the claimant is in the list, panicking with `time predicate is not fulfilled` or `claimant is not allowed to claim this balance` when a check fails. It transfers the whole amount to the claimant and removes the record.
+
+You see these messages in the example's tests. The compiled contract doesn't keep them: on the network, each of these failures is `Error(WasmVm, InvalidAction)`. Return a `#[contracterror]` code when a caller needs to tell them apart.
+
+A second `claim` finds no record, and `unwrap` panics. The `DataKey::Init` mark stays after the claim, so a new `deposit` still fails: each deployed contract holds one deposit in its life.
+
+### Time bounds {#time-bounds}
+
+`check_time_bound` compares the bound with `env.ledger().timestamp()`, the close time of the ledger the call runs in, in seconds since the Unix epoch. A `Before` bound passes while the timestamp is at most the bound, and an `After` bound passes once the timestamp is at least the bound, so both pass at the bound itself. The network's own claimable balance treats the boundary of a "before" condition differently: the claim must close strictly before the time, as the [claimable balance] guide's predicates state.
+
+Contracts see time in whole seconds, and from Protocol 30 two consecutive ledgers can show a contract the same timestamp. Never assume a ledger's timestamp is greater than the previous ledger's.
+
+### Tests
+
+Open the [`timelock/src/test.rs`] file to follow along.
+
+[`timelock/src/test.rs`]: https://github.com/stellar/soroban-examples/blob/main/timelock/src/test.rs
+
+```rust title="timelock/src/test.rs"
+let env = Env::default();
+env.mock_all_auths();
+
+env.ledger().with_mut(|li| {
+    li.timestamp = 12345;
+});
+// ...
+test.contract.deposit(
+    &test.deposit_address,
+    &test.token.address,
+    &800,
+    &vec![
+        &test.env,
+        test.claim_addresses[0].clone(),
+        test.claim_addresses[1].clone(),
+    ],
+    &TimeBound {
+        kind: TimeBoundKind::Before,
+        timestamp: 12346,
+    },
+);
+```
+
+The tests set the ledger's timestamp with `env.ledger().with_mut`, register a Stellar Asset Contract as the token, and run in recording mode with `mock_all_auths()`. `test_deposit_and_claim` checks the depositor's tree and the claimant's with `env.auths()` and the balances after each call. The five other tests expect a panic: a second deposit, a deposit after a claim, a second claim, a claim by an address outside the list, and a claim before an `After` bound.
+
+## What the Example Leaves Out {#limits}
+
+The example teaches the record and the claim. A contract built from it for real deposits needs the changes below.
+
+### Who can make the deposit {#first-deposit}
+
+Nothing checks who calls `deposit`. After the contract is deployed, the first caller chooses the token, the amount, the claimants, and the bound, and every later deposit fails. A stranger can use the contract up with a deposit of 0. `deposit` doesn't check the amount or the token either, so claimants should check both before they rely on a deposit.
+
+Store the depositor in `__constructor`, which runs when the contract is created, in the same deployment, and call `require_auth()` on that stored address in `deposit`. No one can then call between the deployment and the deposit and take the contract.
+
+### Deposits nobody claims {#unclaimed}
+
+No function moves tokens out of the contract except `claim`. When nobody claims a deposit with a `Before` bound in time, the amount stays in the contract for good: the claimants are refused, the depositor is refused, and a second deposit is refused.
+
+If a deposit can go unclaimed, add a function that returns it to the depositor once a `Before` bound has passed, checked with the depositor's authorization. The [claimable balance] guide gives the network's version of the same safety net: the sender lists themselves as a claimant from a later time.
+
+Also refuse a deposit that nobody can claim: check in `deposit` that the list of claimants isn't empty, and that a `Before` bound is still in the future. The example accepts both, and the amount is then locked from the start.
+
+### Claimants who can't receive {#cannot-receive}
+
+`claim` pays with a plain `transfer`, so a claimant who can't receive the token fails their own claim; for an account with no trustline for an issued asset, the error is `Error(Contract, #13)`. The failed call rolls back, the record stays, and the claimant can claim again once they can receive. [Add the trustline in the claim](/docs/build/guides/tokens/pay-out-from-a-contract#claim-with-trustline) shows a claim that creates the trustline in the same call.
+
+### Long locks {#long-locks}
+
+The contract never extends its instance, so the record lives as long as the instance entry that holds it. A lock longer than that lifetime outlasts the entry: the instance is archived until a transaction restores it. The claim's transaction can restore it before the contract runs, when the entry is in the transaction's restore list, which simulation fills in; the transaction's fee payer pays for the restore. To keep the claim cheap, extend the instance in `deposit` to cover the lock; the lifetimes and their limits are on [State Archival](/docs/learn/fundamentals/contract-development/storage/state-archival).
+
+### Claimable balances without a contract {#claimable-balances}
+
+When the transfer is between accounts and only needs a time condition, the network's own [claimable balance] does it with no contract. A contract can't create or claim one, so a contract that holds an amount for later keeps its own record, as this example does.
+
+## Build the Contract
+
+To build the contract into a `.wasm` file, use the `stellar contract build` command in the `timelock` directory.
+
+```sh
+stellar contract build
+```
+
+The `.wasm` file should be found in the `target` directory after building:
+
+```text
+target/wasm32v1-none/release/soroban_timelock_contract.wasm
+```

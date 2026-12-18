@@ -3,15 +3,17 @@ title: How to choose the right storage type for your use case
 description: This guide walks you through choosing the most suitable storage type for your use case and how to implement it
 ---
 
+This guide helps you choose where each piece of your contract's data goes: persistent, instance or temporary storage. Each section gives an example contract, how to keep its entries live and what a missing entry means.
+
 ## Storage types
 
 Smart contracts can persist data in the Stellar ledger using the storage interface (`env.storage()` in Soroban SDK). There are three types of storage available on the Stellar network:
 
 | Storage type | SDK API | Cost | Behavior when TTL expires | Number of keys |
 | --- | --- | --- | --- | --- |
-| Persistent | `env.storage().persistent()` | Most expensive (same as instance) | Data is archived | Unlimited |
-| Temporary | `env.storage().temporary()` | Cheapest | Data is removed forever | Unlimited |
-| Instance | `env.storage().instance()` | Most expensive (same as persistent) | Data is archived | Limited by entry size limit |
+| Persistent | `env.storage().persistent()` | Rent for each ledger of lifetime and each kilobyte, at the persistent [rate](/docs/learn/fundamentals/fees-resource-limits-metering#rent) | Data is archived | Unlimited |
+| Temporary | `env.storage().temporary()` | Rent for each ledger of lifetime and each kilobyte, at the temporary [rate](/docs/learn/fundamentals/fees-resource-limits-metering#rent), which is lower | Data is removed forever | Unlimited |
+| Instance | `env.storage().instance()` | Rent at the persistent rate for the one entry that holds the contract instance and all its values; that entry is read on every call to the contract | Data is archived | Limited by entry size limit |
 
 Every storage type can be thought of as a map from arbitrary keys to arbitrary values. The data is physically stored in the Stellar ledger.
 
@@ -29,7 +31,7 @@ TTL also may be extended however many times are necessary, for a fee.
 
 Read more about state archival [here](../../../learn/fundamentals/contract-development/storage/state-archival).
 
-## Persistent storage
+## Persistent storage {#persistent-storage}
 
 This storage type is used for storing data on the network over an indefinitely long time period.
 
@@ -49,6 +51,11 @@ pub enum DataKey {
     Points(Address),
 }
 
+// The policy for balances in "Default lifetime policies": once 397,440 ledgers or fewer are left,
+// extend the entry to 518,400 ledgers.
+const BALANCE_THRESHOLD: u32 = 397_440;
+const BALANCE_EXTEND_TO: u32 = 518_400;
+
 #[contract]
 pub struct LoyaltyPointsContract;
 
@@ -63,6 +70,10 @@ impl LoyaltyPointsContract {
         if current_points >= points {
             let new_points = current_points - points;
             env.storage().persistent().set(&key, &new_points);
+            // Keep the balance live while the user is active.
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, BALANCE_THRESHOLD, BALANCE_EXTEND_TO);
             true
         } else {
             false
@@ -81,7 +92,11 @@ impl LoyaltyPointsContract {
 }
 ```
 
-## Instance storage
+**Keeping it alive.** A new persistent entry starts with the network's [minimum lifetime](/docs/learn/fundamentals/contract-development/storage/state-archival#minimum-ttl) and is archived when its lifetime ends. `extend_ttl(&key, threshold, extend_to)` does nothing while more than `threshold` ledgers are left, and otherwise extends the entry to `extend_to` ledgers. When the minimum lifetime is longer than the example's `BALANCE_THRESHOLD` of 397,440 ledgers, the `extend_ttl` call does nothing for a new balance until its lifetime has fallen to that threshold. Extend an entry in the functions that use it, as `redeem_points` does; an entry nobody touches stays live only if a job outside the contract extends it. [Default lifetime policies](/docs/build/guides/storage/storage-strategies#default-policies) gives thresholds and targets for each kind of data.
+
+**A missing entry** in persistent storage was never written or was removed: an archived entry is restored before the contract runs, or the transaction fails. So `unwrap_or(0)` is safe for a balance, where "never written" and 0 mean the same thing.
+
+## Instance storage {#instance-storage}
 
 Instance storage is a small, limited-size map attached to the contract instance. It is physically stored in the same ledger entry as the contract itself and shares TTL with it.
 
@@ -89,9 +104,38 @@ Like persistent storage, instance storage stores data permanently. However, it h
 
 - Pro: Data TTL is tied to the contract instance, thus making state archival behavior much easier
 - Pro/Con: Data is loaded automatically together with the contract, thus reducing the transaction footprint size, but increasing the number of bytes read every time the contract is loaded (_usually_ this still will result in a lower fee)
-- Con: The total size of all the keys and values in the instance storage is limited by the ledger entry size limit. See the current value of the limit [on the Stellar Lab](https://lab.stellar.org/network-limits). The total number of keys supported is on the order of tens to hundreds depending on the underlying data size and the current network limit. The limit is set by validator vote, and the protocol only requires it to stay at or above a small fixed minimum, so it isn't guaranteed to never decrease. Leave headroom rather than filling instance storage close to the current limit.
+- Con: The total size of all the keys and values in the instance storage is limited by the ledger entry size limit. See the current value of the limit in [Resource Limits & Fees](/docs/networks/resource-limits-fees#sizes) or [on the Stellar Lab](https://lab.stellar.org/network-limits). The total number of keys supported is on the order of tens to hundreds depending on the underlying data size and the current network limit. The limit is set by validator vote, and the protocol only requires it to stay at or above a small fixed minimum, so it isn't guaranteed to never decrease. Leave headroom rather than filling instance storage close to the current limit.
+
+<Warning>
+
+It should be noted that _every_ piece of data stored in `instance()` storage is retrieved from the ledger _every_ time the contract is invoked. Even if the invoked function does not interact with any ledger data at all. This can lead to more expensive (computationally and financially) function invocations if the stored data grows over time. Choose judiciously which bits of data actually belong in the instance storage, and which should be kept in persistent storage.
+
+</Warning>
 
 Instance storage is best suited for data that has a well-known size limit and is either very small, or is necessary for every contract invocation. For example, contract administrator entry (small and should be maintained together with the contract instance), or a token pair for a liquidity pool (necessary for almost every operation on a liquidity pool).
+
+From the [token example contract](/docs/build/smart-contracts/example-contracts/tokens), the helper functions to set and retrieve the administrator address are basically just wrappers surrounding the one Admin ledger entry.
+
+```rust
+pub fn read_administrator(e: &Env) -> Address {
+    let key = DataKey::Admin;
+    e.storage().instance().get(&key).unwrap()
+}
+
+pub fn write_administrator(e: &Env, id: &Address) {
+    let key = DataKey::Admin;
+    e.storage().instance().set(&key, id);
+}
+```
+
+`has()` returns whether a value is stored for a key:
+
+```rust
+pub fn has_administrator(e: &Env) -> bool {
+    let key = DataKey::Admin;
+    e.storage().instance().has(&key)
+}
+```
 
 Let's look at additional functions for the loyalty points contract from the previous section, specifically the functions that define the contract admin and add points to the users:
 
@@ -106,6 +150,10 @@ pub enum DataKey {
     Admin,
 }
 
+// The policy for configuration in "Default lifetime policies": extend the
+// instance to the longest lifetime once 518,400 ledgers of it have passed.
+const INSTANCE_GAP: u32 = 518_400;
+
 #[contractimpl]
 impl LoyaltyPointsContract {
     // Initialize a contract with the administrator address.
@@ -116,20 +164,33 @@ impl LoyaltyPointsContract {
     pub fn add_points(env: Env, user: Address, points: u64) {
         // Load the admin from the instance storage and make sure it has
         // authorized this invocation.
-        let admin: Address =
-             env.storage().instance().get(&DataKey::Admin).unwrap();
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         admin.require_auth();
+
+        // Extend the contract instance, with all its instance storage, and
+        // the contract's code.
+        let max = env.storage().max_ttl();
+        env.storage()
+            .instance()
+            .extend_ttl(max.saturating_sub(INSTANCE_GAP), max);
 
         let key = DataKey::Points(user.clone());
         let current_points: u64 = env.storage().persistent().get(&key).unwrap_or(0);
 
         let new_points = current_points + points;
         env.storage().persistent().set(&key, &new_points);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, BALANCE_THRESHOLD, BALANCE_EXTEND_TO);
     }
 }
 ```
 
-## Temporary storage
+**Keeping it alive.** `env.storage().instance().extend_ttl` extends the contract instance, with all its values, and the contract's code, each checked against the threshold on its own. `max_ttl()` returns the longest lifetime an extension can give, so `add_points` extends both to it once 518,400 ledgers of it have passed. [Default lifetime policies](/docs/build/guides/storage/storage-strategies#default-policies) does this in every function, so that any call keeps the contract live.
+
+**A missing value** in instance storage was never written or was removed, as for persistent data. The constructor writes the admin, so `add_points` can unwrap it.
+
+## Temporary storage {#temporary-storage}
 
 As the name implies, temporary storage stores data only for a certain time period, and then discards it automatically when TTL expires. **Temporary entries are gone forever when their TTL expires**.
 
@@ -150,78 +211,93 @@ It is also unsafe to rely on an entry expiring as it can be extended by anyone. 
 
 </Warning>
 
-Temporary storage is best suited for easily replaceable data, or data that is only relevant within a certain time period. For example, oracle price feed data that is only relevant for a few minutes, or limited time authorizations such as token allowances, session tokens, auctions, timelocks, etc. Nonces for the Soroban signatures are also stored in the temporary storage, at least until the signature itself expires.
+Temporary storage is best suited for easily replaceable data, or data that is only relevant within a certain time period. For example, oracle price feed data that is only relevant for a few minutes, or limited time authorizations such as token allowances and session tokens. Nonces for the Soroban signatures are also stored in the temporary storage, at least until the signature itself expires.
 
-Let's look at how temporary storage may be implemented in a contract that runs auctions periodically, and users can place bids that are valid only until some user-defined time point:
+Data that is read after its deadline goes in persistent storage: an auction's bids, which are read at settlement, or a timelocked operation, which runs after its delay.
+
+Let's look at a price feed whose admin publishes prices valid until a given ledger. Each price is read only until then, so it fits temporary storage:
 
 ```rust
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Symbol};
 
 #[contracttype]
 pub enum DataKey {
-    Bid(Address),
+    Admin,
+    Price(Symbol),
 }
 
 #[contracttype]
-pub struct Bid {
+pub struct Price {
     value: i128,
-    // The bid is no longer valid after this ledger sequence number. It's
-    // important to store this value alongside the entry, as the entry may live
-    // longer than expected.
-    expiration_ledger_seq: u32,
+    // The price is not valid after this ledger. Keep it in the value: the
+    // entry can live longer than this ledger.
+    valid_until_ledger: u32,
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Error {
+    NoPrice = 1,
+    ValidUntilInPast = 2,
 }
 
 #[contract]
-pub struct AuctionContract;
+pub struct PriceFeedContract;
 
 #[contractimpl]
-impl AuctionContract {
-    // This function lets a user place a bid that is valid until the given ledger.
-    pub fn place_bid(env: Env, user: Address, bid: i128, bid_expiration_ledger_seq: u32) {
-        user.require_auth();
-        let bid_key = DataKey::Bid(user.clone());
-
-        // Store the bid in the temporary storage.
-        env.storage().temporary().set(&bid_key, &Bid {
-            value: bid,
-            expiration_ledger_seq: bid_expiration_ledger_seq,
-        });
-        // Compute the TTL that the bid requires.
-        let bid_ttl = bid_expiration_ledger_seq
-            .checked_sub(env.ledger().sequence())
-            .unwrap();
-        // Extend the TTL for the bid, such that it's guaranteed to live at
-        // least until the `bid_expiration_ledger_seq` that the user has
-        // requested. This operation will fail if the extension is longer than
-        // the protocol allows, so there is no need to further validate
-        // `bid_ttl`.
-        env.storage().temporary().extend_ttl(&bid_key, bid_ttl, bid_ttl);
+impl PriceFeedContract {
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage().instance().set(&DataKey::Admin, &admin);
     }
 
-    // This function returns a user's bid (0 if it has expired).
-    pub fn get_bid(env: Env, user: Address) -> i128 {
-        let maybe_bid: Option<Bid> = env.storage().temporary().get(&DataKey::Bid(user));
-        if let Some(bid) = maybe_bid {
-            if bid.expiration_ledger_seq >= env.ledger().sequence() {
-                bid.value
-            } else {
-                // Even though the entry is still in the storage, it has
-                // logically expired. Somebody must have extended the entry in
-                // order to trick our contract, so return 0.
-                0
-            }
+    // The admin publishes a price that is valid until `valid_until_ledger`.
+    pub fn set_price(
+        env: Env,
+        asset: Symbol,
+        value: i128,
+        valid_until_ledger: u32,
+    ) -> Result<(), Error> {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
 
-        } else {
-            // There is no bid for the user - it either hasn't existed at all,
-            // or has been removed from the temporary storage. In either case,
-            // just return 0.
-            0
+        let ledgers_left = valid_until_ledger
+            .checked_sub(env.ledger().sequence())
+            .ok_or(Error::ValidUntilInPast)?;
+        let key = DataKey::Price(asset);
+        env.storage().temporary().set(
+            &key,
+            &Price {
+                value,
+                valid_until_ledger,
+            },
+        );
+        // Keep the entry at least until `valid_until_ledger`. The call fails
+        // if that is more than `max_ttl()` ledgers away.
+        env.storage()
+            .temporary()
+            .extend_ttl(&key, ledgers_left, ledgers_left);
+        Ok(())
+    }
+
+    // Returns the current price. A missing entry was never written or has
+    // expired, and an entry past `valid_until_ledger` is out of date: both
+    // are an error, never a price of 0.
+    pub fn price(env: Env, asset: Symbol) -> Result<i128, Error> {
+        let key = DataKey::Price(asset);
+        match env.storage().temporary().get::<_, Price>(&key) {
+            Some(price) if price.valid_until_ledger >= env.ledger().sequence() => Ok(price.value),
+            _ => Err(Error::NoPrice),
         }
     }
-
-    // ...
-    // The functions that initialize and run the auctions are omitted.
 }
 ```
 
-An expired bid reads as 0, so each bid must expire later than the ledger in which the auction is settled. If your contract can't guarantee that, keep the bids in persistent storage.
+**Keeping it alive.** The `extend_ttl` call in `set_price`, made when the entry is created, gives it a lifetime of the ledgers left until `valid_until_ledger`. A deadline closer than the network's [minimum lifetime](/docs/learn/fundamentals/contract-development/storage/state-archival#minimum-ttl) for temporary entries leaves the entry at that minimum, and anyone can extend the entry, so `price` checks the stored ledger. A deadline more than `max_ttl()` ledgers away, beyond the [maximum lifetime](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl), makes `set_price` fail. On the SDK's test host a plain call to the contract client panics with `Error(Storage, InvalidAction)`, and a call through `try_set_price` returns `Err(Err(Abort))`.
+
+**A missing entry** in temporary storage was never written, was removed or has expired, and the contract can't tell which. A default can then be wrong: a price of 0 would read as a real price, so `price` returns `NoPrice`.
+
+## Where to go next
+
+- [Storage strategies in production contracts](/docs/build/guides/storage/storage-strategies): the [decision path](/docs/build/guides/storage/storage-strategies#decision-path-composing-strategies), [configuration in instance storage](/docs/build/guides/storage/storage-strategies#strategy-1-singleton-config-in-instance-storage), [data with a deadline](/docs/build/guides/storage/storage-strategies#strategy-4-temporary-storage-for-data-with-a-deadline), [extending entries on use](/docs/build/guides/storage/storage-strategies#strategy-5-ttl-management--bump-on-access) and [what a missing entry means](/docs/build/guides/storage/storage-strategies#missing-entry).
+- [Keys](/docs/learn/fundamentals/contract-development/storage/persisting-data#keys) in Persisting Data: how keys are serialized.
+- [State Archival](/docs/learn/fundamentals/contract-development/storage/state-archival): restoring archived entries.
