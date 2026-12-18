@@ -22,11 +22,13 @@ const TARGETS = [
     spec: "stellar-rpc.openrpc.json",
     dir: "docs/data/apis/rpc/api-reference/methods",
     url: "https://soroban-testnet.stellar.org",
+    goSdk: true,
   },
   {
     spec: "stellar-rpc-beta.openrpc.json",
     dir: "docs/data/apis/rpc/api-reference/methods",
     url: "https://soroban-testnet.stellar.org",
+    goSdk: true,
   },
   {
     spec: "docs/platforms/anchor-platform/api-reference/platform/rpc/anchor-platform.openrpc.json",
@@ -198,7 +200,55 @@ function requestBody(method, ex) {
   return body;
 }
 
-function renderExample(method, ex, url) {
+function renderGoExample(method, body, url) {
+  const name = method.name[0].toUpperCase() + method.name.slice(1);
+  const hasParams = method.params?.length > 0;
+  if (hasParams && Array.isArray(body.params)) {
+    throw new Error(`${method.name}: Go RPC examples need named parameters`);
+  }
+  return [
+    "```go Go",
+    "package main",
+    "",
+    "import (",
+    '\t"context"',
+    ...(hasParams ? ['\t"encoding/json"'] : []),
+    '\t"fmt"',
+    '\t"log"',
+    '\t"time"',
+    "",
+    '\t"github.com/stellar/go-stellar-sdk/clients/rpcclient"',
+    ...(hasParams
+      ? ['\tprotocol "github.com/stellar/go-stellar-sdk/protocols/rpc"']
+      : []),
+    ")",
+    "",
+    "func main() {",
+    `\tclient := rpcclient.NewClient(${JSON.stringify(url)}, nil)`,
+    "\tdefer client.Close()",
+    "\tctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)",
+    "\tdefer cancel()",
+    ...(hasParams
+      ? [
+          "",
+          `\tvar request protocol.${name}Request`,
+          `\tif err := json.Unmarshal([]byte(${JSON.stringify(JSON.stringify(body.params ?? {}))}), &request); err != nil {`,
+          "\t\tlog.Fatal(err)",
+          "\t}",
+        ]
+      : []),
+    `\tresult, err := client.${name}(ctx${hasParams ? ", request" : ""})`,
+    "\tif err != nil {",
+    "\t\tlog.Fatal(err)",
+    "\t}",
+    '\tfmt.Printf("%+v\\n", result)',
+    "}",
+    "```",
+    "",
+  ];
+}
+
+function renderExample(method, ex, url, goSdk) {
   const body = requestBody(method, ex);
   const j2 = JSON.stringify(body, null, 2);
   const j4 = JSON.stringify(body, null, 4);
@@ -235,6 +285,7 @@ function renderExample(method, ex, url) {
       "print(json.dumps(res.json(), indent=4))",
       "```",
       "",
+      ...(goSdk ? renderGoExample(method, body, url) : []),
       "```json JSON",
       j2,
       "```",
@@ -250,19 +301,19 @@ function renderExample(method, ex, url) {
   return out.join("\n\n");
 }
 
-function renderExamples(method, url) {
+function renderExamples(method, url, goSdk) {
   const exs = method.examples || [];
   if (!exs.length) return null;
   if (exs.length === 1)
-    return `## Example\n\n${renderExample(method, exs[0], url)}`;
+    return `## Example\n\n${renderExample(method, exs[0], url, goSdk)}`;
   const tabs = exs.map(
     (ex) =>
-      `<Tab title="${ex.name}">\n\n${renderExample(method, ex, url)}\n\n</Tab>`,
+      `<Tab title="${ex.name}">\n\n${renderExample(method, ex, url, goSdk)}\n\n</Tab>`,
   );
   return `## Examples\n\n<Tabs>\n${tabs.join("\n")}\n</Tabs>`;
 }
 
-function renderBlock(method, url) {
+function renderBlock(method, url, goSdk) {
   const out = [OPEN];
   if (method.tags?.length)
     out.push(method.tags.map((t) => `\`${t.name}\``).join(" "));
@@ -277,7 +328,7 @@ function renderBlock(method, url) {
     out.push("## Result");
     out.push(renderResult(method.result));
   }
-  const ex = renderExamples(method, url);
+  const ex = renderExamples(method, url, goSdk);
   if (ex) out.push(ex);
   out.push(CLOSE);
   return out.join("\n\n");
@@ -348,7 +399,7 @@ for (const target of TARGETS) {
   for (const method of spec.methods) {
     names.add(method.name);
     const file = path.join(target.dir, `${method.name}.mdx`);
-    const block = renderBlock(method, target.url);
+    const block = renderBlock(method, target.url, target.goSdk);
     const exists = fs.existsSync(file);
     const src = exists ? fs.readFileSync(file, "utf8") : null;
     const out = await format(
