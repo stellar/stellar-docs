@@ -31,41 +31,95 @@ Automating blockchain state on Stellar's Testnet and Futurenet can streamline de
 ### Prerequisites:
 
 - [Node.js](https://nodejs.org/en) and `npm` installed.
-- Stellar SDK for [JavaScript](https://www.npmjs.com/package/@stellar/stellar-sdk) and `fs` installed
-- An understanding of the rudimentary, retry-enabled transaction polling function `submitTx` which we outlined in [another guide](../transactions/submit-transaction-wait-js)
+- Stellar SDK for [JavaScript](https://www.npmjs.com/package/@stellar/stellar-sdk) installed
+- The hello world contract, built to Wasm with `stellar contract init hello-world` and `stellar contract build`. [Upload and deploy a smart contract with code](/docs/build/guides/transactions/install-deploy-contract-with-code) uses the same contract.
+- The secret key of an account you keep for this script, in the `SECRET_KEY` environment variable. Use the same key after every reset, because the asset's issuer and the contract's address both depend on it. Don't write it in the code.
+- For the Python example: the [Python SDK](https://pypi.org/project/stellar-sdk/) and `requests` installed. It defines its own `submit_tx` helper.
+- For the Go example: [Go](https://go.dev/doc/install) 1.25 or later and the [Go SDK](https://github.com/stellar/go-stellar-sdk). It defines its own `submitTx` and `prepareTransaction` helpers.
+- For the Java example: Java 17 or later and the [Java SDK](https://github.com/lightsail-network/java-stellar-sdk) (`network.lightsail:stellar-sdk:6.0.0`). It defines its own `submitTx` helper.
+- An understanding of `submitTx`, the helper that [Submit a transaction to Stellar RPC](/docs/build/guides/transactions/submit-transaction-wait) builds. The JavaScript example includes a copy of it.
 
 ### Code
 
-```javascript
+<CodeGroup>
+
+```javascript JavaScript
 import {
   Networks,
   Keypair,
   TransactionBuilder,
   Operation,
   Address,
-  StrKey,
+  Asset,
   Contract,
   LiquidityPoolAsset,
   LiquidityPoolFeeV18,
-  BASE_FEE,
+  StrKey,
+  hash,
+  nativeToScVal,
+  scValToNative,
+  xdr,
 } from "@stellar/stellar-sdk";
 import { Server, Api } from "@stellar/stellar-sdk/rpc";
 import fs from "fs";
 
-// const networkRPC = "USE EITHER FUTERNET OR TESTNET RPC"
+// const networkRPC = "USE EITHER FUTURENET OR TESTNET RPC"
 const networkRPC = "https://soroban-testnet.stellar.org";
 // Example
-// FOR FUTERENET - https://rpc-futurenet.stellar.org
+// FOR FUTURENET - https://rpc-futurenet.stellar.org
 // FOR TESTNET - https://soroban-testnet.stellar.org
 const server = new Server(networkRPC);
 
-// const networkURL = "USE EITHER FUTERNET OR TESTNET URL"
+// const networkURL = "USE EITHER FUTURENET OR TESTNET URL"
 const networkURL = "https://friendbot.stellar.org";
 // Example
 // FOR FUTURENET - https://friendbot-futurenet.stellar.org
 // FOR TESTNET - https://friendbot.stellar.org
 
 const networkPassphrase = Networks.TESTNET; // or Networks.FUTURENET, PUBLIC
+
+// Each transaction below bids what recent transactions paid, capped at MAX_FEE.
+// BASE_FEE is the network minimum and gets outbid when the network is busy.
+const MAX_FEE = 100_000; // stroops per operation (0.01 XLM): pick your own cap
+
+// The same deployer and salt give the same contract address after every reset
+const CONTRACT_SALT = hash(Buffer.from("hello-world"));
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Sends a transaction, then waits until it is in a ledger or has expired.
+async function submitTx(tx) {
+  const maxTime = Number(tx.timeBounds.maxTime);
+  const txHash = xdr.encodeBytes(tx.hash(), "hex");
+
+  // TRY_AGAIN_LATER: send the same signed transaction again after a pause.
+  let reply = await server.sendTransaction(tx);
+  while (
+    reply.status === "TRY_AGAIN_LATER" &&
+    Number(reply.latestLedgerCloseTime) <= maxTime
+  ) {
+    await sleep(2000);
+    reply = await server.sendTransaction(tx);
+  }
+
+  // ERROR: a transaction that is already in a ledger also returns ERROR
+  // when you send it again, so look it up before you throw.
+  if (reply.status === "ERROR") {
+    const known = await server.getTransaction(txHash);
+    if (known.status === Api.GetTransactionStatus.NOT_FOUND) throw reply;
+  }
+
+  while (true) {
+    const result = await server.getTransaction(txHash);
+    if (result.status === Api.GetTransactionStatus.SUCCESS) return result;
+    if (result.status === Api.GetTransactionStatus.FAILED) throw result;
+    // A ledger closed after maxTime: the transaction can no longer succeed.
+    if (Number(result.latestLedgerCloseTime) > maxTime) {
+      throw new Error(`Transaction ${txHash} expired`);
+    }
+    await sleep(1000);
+  }
+}
 
 // Create an Account
 async function createAccount(networkURL, SecretKey) {
@@ -87,7 +141,11 @@ async function createAccount(networkURL, SecretKey) {
   } else {
     try {
       const pair = Keypair.fromSecret(SecretKey);
-      console.log("Account Restored:", pair);
+      // A network reset deletes the account, so fund it again using Friendbot.
+      // Friendbot returns an error if the account is already funded, which is
+      // safe to ignore here.
+      await fetch(`${networkURL}?addr=${encodeURIComponent(pair.publicKey())}`);
+      console.log("Account Restored:", pair.publicKey());
       return pair;
     } catch (error) {
       console.error("Error restoring account:", error);
@@ -98,10 +156,14 @@ async function createAccount(networkURL, SecretKey) {
 // Issues an Asset
 async function issueAsset(issuerKeys, receivingKeys, customAsset) {
   try {
+    // Bid what recent transactions paid, capped at MAX_FEE
+    const { inclusionFee } = await server.getFeeStats();
+    const fee = String(Math.min(Number(inclusionFee.p90), MAX_FEE));
+
     // First, the receiving account must trust the asset
     const receiver = await server.getAccount(receivingKeys.publicKey());
     let transaction = new TransactionBuilder(receiver, {
-      fee: BASE_FEE,
+      fee,
       networkPassphrase,
     })
       .addOperation(
@@ -114,8 +176,8 @@ async function issueAsset(issuerKeys, receivingKeys, customAsset) {
       .setTimeout(100)
       .build();
     transaction.sign(receivingKeys);
-    const status = await submitTx(transaction);
-    if (status !== Api.GetTransactionStatus.SUCCESS) {
+    let status = await submitTx(transaction);
+    if (status.status !== Api.GetTransactionStatus.SUCCESS) {
       throw status;
     }
     console.log(`Receiver Trusting ${customAsset.code} Asset......`);
@@ -123,7 +185,7 @@ async function issueAsset(issuerKeys, receivingKeys, customAsset) {
     // Second, the issuing account actually sends a payment using the asset
     const issuer = await server.getAccount(issuerKeys.publicKey());
     transaction = new TransactionBuilder(issuer, {
-      fee: BASE_FEE,
+      fee,
       networkPassphrase,
     })
       .addOperation(
@@ -137,8 +199,8 @@ async function issueAsset(issuerKeys, receivingKeys, customAsset) {
       .setTimeout(100)
       .build();
     transaction.sign(issuerKeys);
-    const status = await submitTx(transaction);
-    if (status !== Api.GetTransactionStatus.SUCCESS) {
+    status = await submitTx(transaction);
+    if (status.status !== Api.GetTransactionStatus.SUCCESS) {
       throw status;
     }
     console.log(
@@ -148,6 +210,7 @@ async function issueAsset(issuerKeys, receivingKeys, customAsset) {
     );
   } catch (e) {
     console.error("An error occurred while issuing assets:", e);
+    throw e;
   }
 }
 
@@ -164,9 +227,13 @@ async function createLiquidityPool(accountKeypair, nativeAsset, customAsset) {
     );
     const poolId = poolIdAsset.toString().split(":")[1]; // To Get the Pool ID
 
+    // Bid what recent transactions paid, capped at MAX_FEE
+    const { inclusionFee } = await server.getFeeStats();
+    const fee = String(Math.min(Number(inclusionFee.p90), MAX_FEE));
+
     const transaction = new TransactionBuilder(account, {
-      fee: BASE_FEE,
-      networkPassphrase: networkPassPhrase,
+      fee,
+      networkPassphrase,
     })
       .addOperation(
         Operation.changeTrust({
@@ -187,7 +254,7 @@ async function createLiquidityPool(accountKeypair, nativeAsset, customAsset) {
       .build();
     transaction.sign(accountKeypair);
     const status = await submitTx(transaction);
-    if (status !== Api.GetTransactionStatus.SUCCESS) {
+    if (status.status !== Api.GetTransactionStatus.SUCCESS) {
       throw status;
     }
     console.log(
@@ -198,70 +265,95 @@ async function createLiquidityPool(accountKeypair, nativeAsset, customAsset) {
     throw error;
   }
 }
+
+// The address that a deployer and a salt give on this network
+function contractAddressFor(deployerPublicKey, salt) {
+  const preimage = xdr.HashIdPreimage.envelopeTypeContractId(
+    new xdr.HashIdPreimageContractId({
+      networkId: hash(Buffer.from(networkPassphrase)),
+      contractIdPreimage: xdr.ContractIdPreimage.contractIdPreimageFromAddress(
+        new xdr.ContractIdPreimageFromAddress({
+          address: new Address(deployerPublicKey).toScAddress(),
+          salt,
+        }),
+      ),
+    }),
+  );
+  return StrKey.encodeContract(hash(preimage.toXDR()));
+}
+
+// Upload the Wasm, then deploy the contract with the fixed salt
+async function deployContract(deployer, account, fee, contractWasmFilePath) {
+  // Step 1: Upload WASM
+  const bytecode = fs.readFileSync(contractWasmFilePath);
+  const uploadTransaction = new TransactionBuilder(account, {
+    fee,
+    networkPassphrase,
+  })
+    .addOperation(Operation.uploadContractWasm({ wasm: bytecode }))
+    .setTimeout(30)
+    .build();
+
+  const uploadTx = await server.prepareTransaction(uploadTransaction);
+  uploadTx.sign(deployer);
+
+  console.log("Submitting WASM upload transaction...");
+  let status = await submitTx(uploadTx);
+  const wasmHash = scValToNative(status.returnValue);
+
+  // Step 2: Deploy the Contract
+  const createContractTransaction = new TransactionBuilder(account, {
+    fee,
+    networkPassphrase,
+  })
+    .addOperation(
+      Operation.createCustomContract({
+        address: new Address(deployer.publicKey()),
+        wasmHash,
+        salt: CONTRACT_SALT,
+      }),
+    )
+    .setTimeout(30)
+    .build();
+
+  const createContractTx = await server.prepareTransaction(
+    createContractTransaction,
+  );
+  createContractTx.sign(deployer);
+  status = await submitTx(createContractTx);
+  return Address.fromScAddress(status.returnValue.address).toString();
+}
+
 //Deploy and Invoke Contract
 async function deployAndInvokeContract(deployer, contractWasmFilePath) {
   try {
-    // Step 1: Upload WASM
-    const bytecode = fs.readFileSync(contractWasmFilePath);
     const account = await server.getAccount(deployer.publicKey());
 
-    const uploadTransaction = new TransactionBuilder(account, {
-      fee: BASE_FEE,
-      networkPassphrase,
-    })
-      .addOperation(Operation.uploadContractWasm({ wasm: bytecode }))
-      .setTimeout(30)
-      .build();
+    // Bid what recent transactions paid, capped at MAX_FEE.
+    // prepareTransaction adds the resource fee on top of this inclusion fee.
+    const { sorobanInclusionFee } = await server.getFeeStats();
+    const fee = String(Math.min(Number(sorobanInclusionFee.p90), MAX_FEE));
 
-    const uploadTx = await server.prepareTransaction(uploadTransaction);
-    uploadTx.sign(deployer);
-
-    console.log("Submitting WASM upload transaction...");
-    let status = await submitTx(uploadTx);
-    if (status !== Api.GetTransactionStatus.SUCCESS) {
-      throw status;
-    }
-    const wasmHash = status.returnValue.bytes();
-
-    const deployerAddress = new Address(deployer.publicKey());
-
-    // Deploy the Contract
-    const createContractTransaction = new TransactionBuilder(account, {
-      fee: BASE_FEE,
-      networkPassphrase,
-    })
-      .addOperation(
-        Operation.createCustomContract({
-          address: deployerAddress,
-          wasmHash,
-        }),
-      )
-      .setTimeout(30)
-      .build();
-
-    const createContractTx = await server.prepareTransaction(
-      createContractTransaction,
-    );
-    createContractTx.sign(deployer);
-    status = await submitTx(createContractTx);
-    if (status !== Api.GetTransactionStatus.SUCCESS) {
-      throw status;
-    }
-    console.log(`Contract Deployed...`);
-
-    const contractAddr = Address.fromScAddress(
-      returnContractResponse.returnValue.address(),
-    );
-    const contractId = contractAddr.toString();
+    const contractId = contractAddressFor(deployer.publicKey(), CONTRACT_SALT);
     const contract = new Contract(contractId);
+
+    // A second deployment to the same address fails, so deploy only if there is
+    // no contract there yet
+    const { entries } = await server.getLedgerEntries(contract.getFootprint());
+    if (entries.length > 0) {
+      console.log(`Contract already deployed at ${contractId}`);
+    } else {
+      await deployContract(deployer, account, fee, contractWasmFilePath);
+      console.log(`Contract Deployed at ${contractId}`);
+    }
 
     // Invoke Contract
     const invokeContractTransaction = new TransactionBuilder(account, {
-      fee: BASE_FEE,
+      fee,
       networkPassphrase,
     })
       .addOperation(
-        contract.call("hello", nativeToScVal("World", { type: "symbol" })),
+        contract.call("hello", nativeToScVal("World", { type: "string" })),
       )
       .setTimeout(30)
       .build();
@@ -291,9 +383,10 @@ async function automateSetup() {
     const health = await server.getHealth();
     console.log("Network health:", health);
 
-    // Flexible Account Configuration
-    const secretkey =
-      "SBGGNMUPVF2SDN4KZOJQFVFX7VDR4Q4NK3FMEFRQC64D3UBMFELKF5GC"; // This is an example of a user's secret key
+    // The account that issues the asset and deploys the contract
+    const secretkey = process.env.SECRET_KEY;
+    if (!secretkey)
+      throw new Error("Set SECRET_KEY to the account's secret key");
 
     const accountOne = await createAccount(networkURL, secretkey);
     const accountTwo = await createAccount(networkURL);
@@ -323,17 +416,1159 @@ async function automateSetup() {
     console.log("Return Values:", ContractData.returnValues.join(", "));
   } catch (error) {
     console.error("An error occurred:", error);
+    process.exitCode = 1;
   }
 }
 
 automateSetup();
 ```
 
+```python Python
+import hashlib
+import os
+
+import requests
+from stellar_sdk import (
+    Address,
+    Asset,
+    Keypair,
+    LiquidityPoolAsset,
+    Network,
+    SorobanServer,
+    StrKey,
+    TransactionBuilder,
+    scval,
+    xdr,
+)
+from stellar_sdk.soroban_rpc import GetTransactionStatus, SendTransactionStatus
+from stellar_sdk.xdr import TransactionMeta
+
+# network_rpc = "USE EITHER FUTURENET OR TESTNET RPC"
+network_rpc = "https://soroban-testnet.stellar.org"
+# Example
+# FOR FUTURENET - https://rpc-futurenet.stellar.org
+# FOR TESTNET - https://soroban-testnet.stellar.org
+server = SorobanServer(network_rpc)
+
+# network_url = "USE EITHER FUTURENET OR TESTNET URL"
+network_url = "https://friendbot.stellar.org"
+# Example
+# FOR FUTURENET - https://friendbot-futurenet.stellar.org
+# FOR TESTNET - https://friendbot.stellar.org
+
+# or Network.FUTURENET_NETWORK_PASSPHRASE, Network.PUBLIC_NETWORK_PASSPHRASE
+network_passphrase = Network.TESTNET_NETWORK_PASSPHRASE
+
+# Each transaction below bids what recent transactions paid, capped at MAX_FEE.
+# The minimum base fee gets outbid when the network is busy.
+MAX_FEE = 100_000  # stroops per operation (0.01 XLM): pick your own cap
+
+# The same deployer and salt give the same contract address after every reset
+CONTRACT_SALT = hashlib.sha256(b"hello-world").digest()
+
+
+def submit_tx(tx):
+    """Send a signed transaction and wait for its final status."""
+    send_response = server.send_transaction(tx)
+    if send_response.status != SendTransactionStatus.PENDING:
+        raise RuntimeError(f"Submission failed: {send_response}")
+    response = server.poll_transaction(send_response.hash)
+    if response.status != GetTransactionStatus.SUCCESS:
+        raise RuntimeError(f"Transaction status: {response.status}")
+    return response
+
+
+def return_value(response):
+    """Read a contract call's return value from the transaction meta."""
+    meta = TransactionMeta.from_xdr(response.result_meta_xdr)
+    return (meta.v4 or meta.v3).soroban_meta.return_value
+
+
+# Create an Account
+def create_account(network_url, secret_key=None):
+    if not secret_key:
+        # Generate a keypair
+        pair = Keypair.random()
+        # Fund the new account using Friendbot
+        response = requests.get(network_url, params={"addr": pair.public_key})
+        print("Account created:", response.json())
+        return pair
+    pair = Keypair.from_secret(secret_key)
+    # A network reset deletes the account, so fund it again using Friendbot.
+    # Friendbot returns an error if the account is already funded, which is
+    # safe to ignore here.
+    requests.get(network_url, params={"addr": pair.public_key})
+    print("Account Restored:", pair.public_key)
+    return pair
+
+
+# Issues an Asset
+def issue_asset(issuer_keys, receiving_keys, custom_asset):
+    # Bid what recent transactions paid, capped at MAX_FEE
+    fee = min(server.get_fee_stats().inclusion_fee.p90, MAX_FEE)
+
+    # First, the receiving account must trust the asset
+    receiver = server.load_account(receiving_keys.public_key)
+    transaction = (
+        TransactionBuilder(receiver, network_passphrase, base_fee=fee)
+        .append_change_trust_op(asset=custom_asset, limit="100000")
+        .set_timeout(100)
+        .build()
+    )
+    transaction.sign(receiving_keys)
+    submit_tx(transaction)
+    print(f"Receiver Trusting {custom_asset.code} Asset......")
+
+    # Second, the issuing account actually sends a payment using the asset
+    issuer = server.load_account(issuer_keys.public_key)
+    transaction = (
+        TransactionBuilder(issuer, network_passphrase, base_fee=fee)
+        .append_payment_op(
+            destination=receiving_keys.public_key,
+            asset=custom_asset,
+            amount="1000",  # change to desired amount you want to pay
+        )
+        .set_timeout(100)
+        .build()
+    )
+    transaction.sign(issuer_keys)
+    submit_tx(transaction)
+    print(
+        f"Issuer Payment using {custom_asset.code} to {receiving_keys.public_key}"
+    )
+
+
+# Create Liquidity Pool
+def create_liquidity_pool(account_keypair, native_asset, custom_asset):
+    account = server.load_account(account_keypair.public_key)
+
+    # Create the liquidity pool
+    pool_asset = LiquidityPoolAsset(native_asset, custom_asset)
+    pool_id = pool_asset.liquidity_pool_id  # To Get the Pool ID
+
+    # Bid what recent transactions paid, capped at MAX_FEE
+    fee = min(server.get_fee_stats().inclusion_fee.p90, MAX_FEE)
+
+    transaction = (
+        TransactionBuilder(account, network_passphrase, base_fee=fee)
+        .append_change_trust_op(
+            asset=pool_asset, limit="100000"  # Set an appropriate limit
+        )
+        .append_liquidity_pool_deposit_op(
+            liquidity_pool_id=pool_id,
+            max_amount_a="1000",  # Amount of asset A to deposit
+            max_amount_b="500",  # Amount of asset B to deposit
+            min_price="0.5",  # Minimum price ratio
+            max_price="2.0",  # Maximum price ratio
+        )
+        .set_timeout(30)
+        .build()
+    )
+    transaction.sign(account_keypair)
+    submit_tx(transaction)
+    print(
+        f"Creating Liquidity Pool for {native_asset.code} and {custom_asset.code}"
+    )
+
+
+# The address that a deployer and a salt give on this network
+def contract_address_for(deployer_public_key, salt):
+    preimage = xdr.HashIDPreimage(
+        xdr.EnvelopeType.ENVELOPE_TYPE_CONTRACT_ID,
+        contract_id=xdr.HashIDPreimageContractID(
+            network_id=xdr.Hash(Network(network_passphrase).network_id()),
+            contract_id_preimage=xdr.ContractIDPreimage(
+                xdr.ContractIDPreimageType.CONTRACT_ID_PREIMAGE_FROM_ADDRESS,
+                from_address=xdr.ContractIDPreimageFromAddress(
+                    address=Address(deployer_public_key).to_xdr_sc_address(),
+                    salt=xdr.Uint256(salt),
+                ),
+            ),
+        ),
+    )
+    return StrKey.encode_contract(hashlib.sha256(preimage.to_xdr_bytes()).digest())
+
+
+# Upload the Wasm, then deploy the contract with the fixed salt
+def deploy_contract(deployer, account, fee, contract_wasm_file_path):
+    # Step 1: Upload Wasm
+    upload_tx = (
+        TransactionBuilder(account, network_passphrase, base_fee=fee)
+        .append_upload_contract_wasm_op(contract=contract_wasm_file_path)
+        .set_timeout(30)
+        .build()
+    )
+    upload_tx = server.prepare_transaction(upload_tx)
+    upload_tx.sign(deployer)
+
+    print("Submitting Wasm upload transaction...")
+    response = submit_tx(upload_tx)
+    wasm_hash = scval.from_bytes(return_value(response))
+
+    # Step 2: Deploy the Contract
+    create_contract_tx = (
+        TransactionBuilder(account, network_passphrase, base_fee=fee)
+        .append_create_contract_op(
+            wasm_id=wasm_hash, address=deployer.public_key, salt=CONTRACT_SALT
+        )
+        .set_timeout(30)
+        .build()
+    )
+    create_contract_tx = server.prepare_transaction(create_contract_tx)
+    create_contract_tx.sign(deployer)
+    submit_tx(create_contract_tx)
+
+
+# Deploy and Invoke Contract
+def deploy_and_invoke_contract(deployer, contract_wasm_file_path):
+    # Bid what recent transactions paid, capped at MAX_FEE.
+    # prepare_transaction adds the resource fee on top of this inclusion fee.
+    fee = min(server.get_fee_stats().soroban_inclusion_fee.p90, MAX_FEE)
+    account = server.load_account(deployer.public_key)
+
+    contract_id = contract_address_for(deployer.public_key, CONTRACT_SALT)
+
+    # A second deployment to the same address fails, so deploy only if there is
+    # no contract there yet
+    instance_key = xdr.SCVal(xdr.SCValType.SCV_LEDGER_KEY_CONTRACT_INSTANCE)
+    if server.get_contract_data(contract_id, instance_key):
+        print(f"Contract already deployed at {contract_id}")
+    else:
+        deploy_contract(deployer, account, fee, contract_wasm_file_path)
+        print(f"Contract Deployed at {contract_id}")
+
+    # Invoke Contract
+    invoke_contract_tx = (
+        TransactionBuilder(account, network_passphrase, base_fee=fee)
+        .append_invoke_contract_function_op(
+            contract_id=contract_id,
+            function_name="hello",
+            parameters=[scval.to_string("World")],
+        )
+        .set_timeout(30)
+        .build()
+    )
+    invoke_contract_tx = server.prepare_transaction(invoke_contract_tx)
+    invoke_contract_tx.sign(deployer)
+    response = submit_tx(invoke_contract_tx)
+    print("Invoke Contract.")
+
+    return_values = [v for v in scval.to_native(return_value(response)) if v]
+    return contract_id, return_values
+
+
+def automate_setup():
+    # Check Network Status
+    print("Checking network health...")
+    health = server.get_health()
+    print("Network health:", health.status)
+
+    # The account that issues the asset and deploys the contract
+    secret_key = os.environ["SECRET_KEY"]
+
+    account_one = create_account(network_url, secret_key)
+    account_two = create_account(network_url)
+
+    print("Issuing an Asset...")
+    # Issue assets to these accounts
+    custom_asset = Asset("Boya", account_one.public_key)
+    issue_asset(account_one, account_two, custom_asset)
+
+    # Create liquidity pool
+    print("Creating liquidity pool...")
+    native_asset = Asset.native()
+    create_liquidity_pool(account_two, native_asset, custom_asset)
+
+    # Deploy a contract
+    print("Deploying contract...")
+    # Ensure you have the contract Wasm file compiled and saved in the specified path.
+    # Adjust this path as necessary
+    contract_wasm_file_path = "./target/wasm32v1-none/release/hello_world.wasm"
+    contract_id, return_values = deploy_and_invoke_contract(
+        account_one, contract_wasm_file_path
+    )
+
+    print("Contract ID:", contract_id)
+    print("Return Values:", ", ".join(return_values))
+
+
+if __name__ == "__main__":
+    automate_setup()
+```
+
+```go Go
+package main
+
+import (
+  "context"
+  "crypto/sha256"
+  "encoding/json"
+  "errors"
+  "fmt"
+  "log"
+  "net/http"
+  "net/url"
+  "os"
+  "strings"
+  "time"
+
+  "github.com/stellar/go-stellar-sdk/keypair"
+  "github.com/stellar/go-stellar-sdk/network"
+  "github.com/stellar/go-stellar-sdk/strkey"
+  "github.com/stellar/go-stellar-sdk/txnbuild"
+  "github.com/stellar/go-stellar-sdk/xdr"
+
+  client "github.com/stellar/go-stellar-sdk/clients/rpcclient"
+  protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
+)
+
+var ctx = context.Background()
+
+// networkRPC := "USE EITHER FUTURENET OR TESTNET RPC"
+const networkRPC = "https://soroban-testnet.stellar.org"
+
+// Example
+// FOR FUTURENET - https://rpc-futurenet.stellar.org
+// FOR TESTNET - https://soroban-testnet.stellar.org
+var server = client.NewClient(networkRPC, nil)
+
+// networkURL := "USE EITHER FUTURENET OR TESTNET URL"
+const networkURL = "https://friendbot.stellar.org"
+
+// Example
+// FOR FUTURENET - https://friendbot-futurenet.stellar.org
+// FOR TESTNET - https://friendbot.stellar.org
+
+const networkPassphrase = network.TestNetworkPassphrase // or network.FutureNetworkPassphrase, network.PublicNetworkPassphrase
+
+// Each transaction below bids what recent transactions paid, capped at maxFee.
+// txnbuild.MinBaseFee is the network minimum and gets outbid when the network is busy.
+const maxFee = 100_000 // stroops per operation (0.01 XLM): pick your own cap
+
+// The same deployer and salt give the same contract address after every reset
+var contractSalt = xdr.Uint256(sha256.Sum256([]byte("hello-world")))
+
+// Send a signed transaction and wait for its final status.
+func submitTx(tx *txnbuild.Transaction) (protocol.GetTransactionResponse, error) {
+  var none protocol.GetTransactionResponse
+  envelope, err := tx.Base64()
+  if err != nil {
+    return none, err
+  }
+  sendResponse, err := server.SendTransaction(ctx, protocol.SendTransactionRequest{Transaction: envelope})
+  if err != nil {
+    return none, err
+  }
+  if sendResponse.Status != "PENDING" {
+    return none, fmt.Errorf("submission failed: %+v", sendResponse)
+  }
+  // PollTransaction keeps polling until the context times out.
+  pollCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+  defer cancel()
+  response, err := server.PollTransaction(pollCtx, sendResponse.Hash)
+  if errors.Is(err, context.DeadlineExceeded) {
+    // Still NOT_FOUND: the status is unknown, not failed.
+    return none, fmt.Errorf("status unknown, look up %s again later", sendResponse.Hash)
+  }
+  if err != nil {
+    return none, err
+  }
+  if response.Status != protocol.TransactionStatusSuccess {
+    return none, fmt.Errorf("transaction status: %s", response.Status)
+  }
+  return response, nil
+}
+
+// Read a contract call's return value from the transaction meta.
+func returnValue(response protocol.GetTransactionResponse) (xdr.ScVal, error) {
+  var meta xdr.TransactionMeta
+  if err := xdr.SafeUnmarshalBase64(response.ResultMetaXDR, &meta); err != nil {
+    return xdr.ScVal{}, err
+  }
+  switch {
+  case meta.V4 != nil && meta.V4.SorobanMeta != nil && meta.V4.SorobanMeta.ReturnValue != nil:
+    return *meta.V4.SorobanMeta.ReturnValue, nil
+  case meta.V3 != nil && meta.V3.SorobanMeta != nil:
+    return meta.V3.SorobanMeta.ReturnValue, nil
+  }
+  return xdr.ScVal{}, errors.New("no return value in the transaction meta")
+}
+
+// The Go SDK has no prepareTransaction, so this helper simulates the
+// transaction, then builds it again with the simulated resources, resource
+// fee, and authorization entries.
+func prepareTransaction(params txnbuild.TransactionParams) (*txnbuild.Transaction, error) {
+  tx, err := txnbuild.NewTransaction(params)
+  if err != nil {
+    return nil, err
+  }
+  envelope, err := tx.Base64()
+  if err != nil {
+    return nil, err
+  }
+  sim, err := server.SimulateTransaction(ctx, protocol.SimulateTransactionRequest{Transaction: envelope})
+  if err != nil {
+    return nil, err
+  }
+  if sim.Error != "" {
+    return nil, fmt.Errorf("simulation failed: %s", sim.Error)
+  }
+  var sorobanData xdr.SorobanTransactionData
+  if err := xdr.SafeUnmarshalBase64(sim.TransactionDataXDR, &sorobanData); err != nil {
+    return nil, err
+  }
+  operation := params.Operations[0].(*txnbuild.InvokeHostFunction)
+  operation.Ext = xdr.TransactionExt{V: 1, SorobanData: &sorobanData}
+  if len(operation.Auth) == 0 && len(sim.Results) > 0 && sim.Results[0].AuthXDR != nil {
+    for _, entryXDR := range *sim.Results[0].AuthXDR {
+      var entry xdr.SorobanAuthorizationEntry
+      if err := xdr.SafeUnmarshalBase64(entryXDR, &entry); err != nil {
+        return nil, err
+      }
+      operation.Auth = append(operation.Auth, entry)
+    }
+  }
+  // Build again with the same sequence number.
+  source := tx.SourceAccount()
+  params.SourceAccount = &source
+  params.IncrementSequenceNum = false
+  return txnbuild.NewTransaction(params)
+}
+
+// Bid what recent transactions paid, capped at maxFee
+func bid(soroban bool) (int64, error) {
+  feeStats, err := server.GetFeeStats(ctx)
+  if err != nil {
+    return 0, err
+  }
+  if soroban {
+    return min(int64(feeStats.SorobanInclusionFee.P90), maxFee), nil
+  }
+  return min(int64(feeStats.InclusionFee.P90), maxFee), nil
+}
+
+// Build and sign a classic transaction
+func buildTx(source txnbuild.Account, fee int64, timeout int64, signer *keypair.Full, ops ...txnbuild.Operation) (*txnbuild.Transaction, error) {
+  tx, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
+    SourceAccount:        source,
+    IncrementSequenceNum: true,
+    BaseFee:              fee,
+    Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(timeout)},
+    Operations:           ops,
+  })
+  if err != nil {
+    return nil, err
+  }
+  return tx.Sign(networkPassphrase, signer)
+}
+
+// Create an Account
+func createAccount(networkURL, secretKey string) (*keypair.Full, error) {
+  if secretKey != "" {
+    pair, err := keypair.ParseFull(secretKey)
+    if err != nil {
+      return nil, err
+    }
+    // A network reset deletes the account, so fund it again using Friendbot.
+    // Friendbot returns an error if the account is already funded, which is
+    // safe to ignore here.
+    response, err := http.Get(networkURL + "?addr=" + url.QueryEscape(pair.Address()))
+    if err != nil {
+      return nil, err
+    }
+    response.Body.Close()
+    fmt.Println("Account Restored:", pair.Address())
+    return pair, nil
+  }
+  // Generate a keypair
+  pair := keypair.MustRandom()
+  // Fund the new account using Friendbot
+  response, err := http.Get(networkURL + "?addr=" + url.QueryEscape(pair.Address()))
+  if err != nil {
+    return nil, err
+  }
+  defer response.Body.Close()
+  var body map[string]any
+  if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+    return nil, err
+  }
+  fmt.Println("Account created:", body)
+  return pair, nil
+}
+
+// Issues an Asset
+func issueAsset(issuerKeys, receivingKeys *keypair.Full, customAsset txnbuild.CreditAsset) error {
+  fee, err := bid(false)
+  if err != nil {
+    return err
+  }
+
+  // First, the receiving account must trust the asset
+  receiver, err := server.LoadAccount(ctx, receivingKeys.Address())
+  if err != nil {
+    return err
+  }
+  transaction, err := buildTx(receiver, fee, 100, receivingKeys, &txnbuild.ChangeTrust{
+    Line:  customAsset.MustToChangeTrustAsset(),
+    Limit: "100000",
+  })
+  if err != nil {
+    return err
+  }
+  if _, err := submitTx(transaction); err != nil {
+    return err
+  }
+  fmt.Printf("Receiver Trusting %s Asset......\n", customAsset.Code)
+
+  // Second, the issuing account actually sends a payment using the asset
+  issuer, err := server.LoadAccount(ctx, issuerKeys.Address())
+  if err != nil {
+    return err
+  }
+  transaction, err = buildTx(issuer, fee, 100, issuerKeys, &txnbuild.Payment{
+    Destination: receivingKeys.Address(),
+    Asset:       customAsset,
+    Amount:      "1000", // change to desired amount you want to pay
+  })
+  if err != nil {
+    return err
+  }
+  if _, err := submitTx(transaction); err != nil {
+    return err
+  }
+  fmt.Printf("Issuer Payment using %s to %s\n", customAsset.Code, receivingKeys.Address())
+  return nil
+}
+
+// Create Liquidity Pool
+func createLiquidityPool(accountKeypair *keypair.Full, nativeAsset txnbuild.NativeAsset, customAsset txnbuild.CreditAsset) error {
+  account, err := server.LoadAccount(ctx, accountKeypair.Address())
+  if err != nil {
+    return err
+  }
+
+  // Create the liquidity pool
+  poolAsset := txnbuild.LiquidityPoolShareChangeTrustAsset{
+    LiquidityPoolParameters: txnbuild.LiquidityPoolParameters{
+      AssetA: nativeAsset,
+      AssetB: customAsset,
+      Fee:    txnbuild.LiquidityPoolFeeV18,
+    },
+  }
+  poolID, err := txnbuild.NewLiquidityPoolId(nativeAsset, customAsset) // To Get the Pool ID
+  if err != nil {
+    return err
+  }
+
+  fee, err := bid(false)
+  if err != nil {
+    return err
+  }
+
+  transaction, err := buildTx(account, fee, 30, accountKeypair,
+    &txnbuild.ChangeTrust{
+      Line:  poolAsset,
+      Limit: "100000", // Set an appropriate limit
+    },
+    &txnbuild.LiquidityPoolDeposit{
+      LiquidityPoolID: poolID,
+      MaxAmountA:      "1000",                // Amount of asset A to deposit
+      MaxAmountB:      "500",                 // Amount of asset B to deposit
+      MinPrice:        xdr.Price{N: 1, D: 2}, // Minimum price ratio (0.5)
+      MaxPrice:        xdr.Price{N: 2, D: 1}, // Maximum price ratio (2.0)
+    },
+  )
+  if err != nil {
+    return err
+  }
+  if _, err := submitTx(transaction); err != nil {
+    return err
+  }
+  fmt.Printf("Creating Liquidity Pool for native and %s\n", customAsset.Code)
+  return nil
+}
+
+// The deployer's address and the fixed salt, from which the network derives
+// the contract's address
+func contractPreimage(deployer *keypair.Full) xdr.ContractIdPreimage {
+  return xdr.ContractIdPreimage{
+    Type: xdr.ContractIdPreimageTypeContractIdPreimageFromAddress,
+    FromAddress: &xdr.ContractIdPreimageFromAddress{
+      Address: xdr.ScAddress{
+        Type:      xdr.ScAddressTypeScAddressTypeAccount,
+        AccountId: xdr.MustAddressPtr(deployer.Address()),
+      },
+      Salt: contractSalt,
+    },
+  }
+}
+
+// The address that a preimage gives on this network
+func contractAddressFor(preimage xdr.ContractIdPreimage) (xdr.ScAddress, error) {
+  encoded, err := xdr.HashIdPreimage{
+    Type: xdr.EnvelopeTypeEnvelopeTypeContractId,
+    ContractId: &xdr.HashIdPreimageContractId{
+      NetworkId:          xdr.Hash(network.ID(networkPassphrase)),
+      ContractIdPreimage: preimage,
+    },
+  }.MarshalBinary()
+  if err != nil {
+    return xdr.ScAddress{}, err
+  }
+  contractID := xdr.ContractId(sha256.Sum256(encoded))
+  return xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeContract, ContractId: &contractID}, nil
+}
+
+// Check whether the contract's instance entry is on the ledger
+func isDeployed(contractAddress xdr.ScAddress) (bool, error) {
+  key, err := xdr.LedgerKey{
+    Type: xdr.LedgerEntryTypeContractData,
+    ContractData: &xdr.LedgerKeyContractData{
+      Contract:   contractAddress,
+      Key:        xdr.ScVal{Type: xdr.ScValTypeScvLedgerKeyContractInstance},
+      Durability: xdr.ContractDataDurabilityPersistent,
+    },
+  }.MarshalBinaryBase64()
+  if err != nil {
+    return false, err
+  }
+  response, err := server.GetLedgerEntries(ctx, protocol.GetLedgerEntriesRequest{Keys: []string{key}})
+  if err != nil {
+    return false, err
+  }
+  return len(response.Entries) > 0, nil
+}
+
+// Deploy and Invoke Contract
+func deployAndInvokeContract(deployer *keypair.Full, contractWasmFilePath string) (string, []string, error) {
+  // Bid what recent transactions paid, capped at maxFee.
+  // prepareTransaction adds the resource fee on top of this inclusion fee.
+  fee, err := bid(true)
+  if err != nil {
+    return "", nil, err
+  }
+  sendSoroban := func(hostFunction xdr.HostFunction) (protocol.GetTransactionResponse, error) {
+    account, err := server.LoadAccount(ctx, deployer.Address())
+    if err != nil {
+      return protocol.GetTransactionResponse{}, err
+    }
+    tx, err := prepareTransaction(txnbuild.TransactionParams{
+      SourceAccount:        account,
+      IncrementSequenceNum: true,
+      BaseFee:              fee,
+      Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(30)},
+      Operations:           []txnbuild.Operation{&txnbuild.InvokeHostFunction{HostFunction: hostFunction}},
+    })
+    if err != nil {
+      return protocol.GetTransactionResponse{}, err
+    }
+    if tx, err = tx.Sign(networkPassphrase, deployer); err != nil {
+      return protocol.GetTransactionResponse{}, err
+    }
+    return submitTx(tx)
+  }
+
+  // Upload the Wasm, then deploy the contract with the fixed salt
+  deployContract := func(preimage xdr.ContractIdPreimage) error {
+    // Step 1: Upload Wasm
+    bytecode, err := os.ReadFile(contractWasmFilePath)
+    if err != nil {
+      return err
+    }
+    fmt.Println("Submitting Wasm upload transaction...")
+    response, err := sendSoroban(xdr.HostFunction{
+      Type: xdr.HostFunctionTypeHostFunctionTypeUploadContractWasm,
+      Wasm: &bytecode,
+    })
+    if err != nil {
+      return err
+    }
+    uploaded, err := returnValue(response)
+    if err != nil {
+      return err
+    }
+    hashBytes, ok := uploaded.GetBytes()
+    if !ok {
+      return errors.New("upload did not return a Wasm hash")
+    }
+    var wasmHash xdr.Hash
+    copy(wasmHash[:], hashBytes)
+
+    // Step 2: Deploy the Contract
+    _, err = sendSoroban(xdr.HostFunction{
+      Type: xdr.HostFunctionTypeHostFunctionTypeCreateContractV2,
+      CreateContractV2: &xdr.CreateContractArgsV2{
+        ContractIdPreimage: preimage,
+        Executable: xdr.ContractExecutable{
+          Type:     xdr.ContractExecutableTypeContractExecutableWasm,
+          WasmHash: &wasmHash,
+        },
+        ConstructorArgs: []xdr.ScVal{},
+      },
+    })
+    return err
+  }
+
+  preimage := contractPreimage(deployer)
+  contractAddress, err := contractAddressFor(preimage)
+  if err != nil {
+    return "", nil, err
+  }
+  contractID := strkey.MustEncode(strkey.VersionByteContract, (*contractAddress.ContractId)[:])
+
+  // A second deployment to the same address fails, so deploy only if there is
+  // no contract there yet
+  deployed, err := isDeployed(contractAddress)
+  if err != nil {
+    return "", nil, err
+  }
+  if deployed {
+    fmt.Println("Contract already deployed at", contractID)
+  } else {
+    if err := deployContract(preimage); err != nil {
+      return "", nil, err
+    }
+    fmt.Println("Contract Deployed at", contractID)
+  }
+
+  // Invoke Contract
+  world := xdr.ScString("World")
+  response, err := sendSoroban(xdr.HostFunction{
+    Type: xdr.HostFunctionTypeHostFunctionTypeInvokeContract,
+    InvokeContract: &xdr.InvokeContractArgs{
+      ContractAddress: contractAddress,
+      FunctionName:    "hello",
+      Args:            []xdr.ScVal{{Type: xdr.ScValTypeScvString, Str: &world}},
+    },
+  })
+  if err != nil {
+    return "", nil, err
+  }
+  fmt.Println("Invoke Contract.")
+
+  // `hello` returns a vector of strings
+  result, err := returnValue(response)
+  if err != nil {
+    return "", nil, err
+  }
+  var returnValues []string
+  if vec, ok := result.GetVec(); ok && vec != nil {
+    for _, value := range *vec {
+      if str, ok := value.GetStr(); ok && str != "" {
+        returnValues = append(returnValues, string(str))
+      }
+    }
+  }
+  return contractID, returnValues, nil
+}
+
+func automateSetup() error {
+  // Check Network Status
+  fmt.Println("Checking network health...")
+  health, err := server.GetHealth(ctx)
+  if err != nil {
+    return err
+  }
+  fmt.Println("Network health:", health.Status)
+
+  // The account that issues the asset and deploys the contract
+  secretKey := os.Getenv("SECRET_KEY")
+  if secretKey == "" {
+    return errors.New("set SECRET_KEY to the account's secret key")
+  }
+
+  accountOne, err := createAccount(networkURL, secretKey)
+  if err != nil {
+    return err
+  }
+  accountTwo, err := createAccount(networkURL, "")
+  if err != nil {
+    return err
+  }
+
+  fmt.Println("Issuing an Asset...")
+  // Issue assets to these accounts
+  customAsset := txnbuild.CreditAsset{Code: "Boya", Issuer: accountOne.Address()}
+  if err := issueAsset(accountOne, accountTwo, customAsset); err != nil {
+    return err
+  }
+
+  // Create liquidity pool
+  fmt.Println("Creating liquidity pool...")
+  if err := createLiquidityPool(accountTwo, txnbuild.NativeAsset{}, customAsset); err != nil {
+    return err
+  }
+
+  // Deploy a contract
+  fmt.Println("Deploying contract...")
+  // Ensure you have the contract Wasm file compiled and saved in the specified path.
+  // Adjust this path as necessary
+  contractWasmFilePath := "./target/wasm32v1-none/release/hello_world.wasm"
+  contractID, returnValues, err := deployAndInvokeContract(accountOne, contractWasmFilePath)
+  if err != nil {
+    return err
+  }
+
+  fmt.Println("Contract ID:", contractID)
+  fmt.Println("Return Values:", strings.Join(returnValues, ", "))
+  return nil
+}
+
+func main() {
+  if err := automateSetup(); err != nil {
+    log.Fatal("An error occurred: ", err)
+  }
+}
+```
+
+```java Java
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+import org.stellar.sdk.Address;
+import org.stellar.sdk.Asset;
+import org.stellar.sdk.AssetTypeCreditAlphaNum;
+import org.stellar.sdk.AssetTypeNative;
+import org.stellar.sdk.ChangeTrustAsset;
+import org.stellar.sdk.KeyPair;
+import org.stellar.sdk.LiquidityPool;
+import org.stellar.sdk.Network;
+import org.stellar.sdk.Price;
+import org.stellar.sdk.SorobanServer;
+import org.stellar.sdk.SorobanServer.Durability;
+import org.stellar.sdk.StrKey;
+import org.stellar.sdk.Transaction;
+import org.stellar.sdk.TransactionBuilder;
+import org.stellar.sdk.TransactionBuilderAccount;
+import org.stellar.sdk.Util;
+import org.stellar.sdk.operations.ChangeTrustOperation;
+import org.stellar.sdk.operations.InvokeHostFunctionOperation;
+import org.stellar.sdk.operations.LiquidityPoolDepositOperation;
+import org.stellar.sdk.operations.Operation;
+import org.stellar.sdk.operations.PaymentOperation;
+import org.stellar.sdk.responses.sorobanrpc.GetFeeStatsResponse;
+import org.stellar.sdk.responses.sorobanrpc.GetTransactionResponse;
+import org.stellar.sdk.responses.sorobanrpc.GetTransactionResponse.GetTransactionStatus;
+import org.stellar.sdk.responses.sorobanrpc.SendTransactionResponse;
+import org.stellar.sdk.responses.sorobanrpc.SendTransactionResponse.SendTransactionStatus;
+import org.stellar.sdk.scval.Scv;
+import org.stellar.sdk.xdr.ContractIDPreimage;
+import org.stellar.sdk.xdr.ContractIDPreimageType;
+import org.stellar.sdk.xdr.EnvelopeType;
+import org.stellar.sdk.xdr.Hash;
+import org.stellar.sdk.xdr.HashIDPreimage;
+import org.stellar.sdk.xdr.SCVal;
+import org.stellar.sdk.xdr.SCValType;
+import org.stellar.sdk.xdr.TransactionMeta;
+import org.stellar.sdk.xdr.Uint256;
+
+public final class AutomateResetData {
+  // networkRPC = "USE EITHER FUTURENET OR TESTNET RPC"
+  private static final String networkRPC = "https://soroban-testnet.stellar.org";
+
+  // Example
+  // FOR FUTURENET - https://rpc-futurenet.stellar.org
+  // FOR TESTNET - https://soroban-testnet.stellar.org
+  private static final SorobanServer server = new SorobanServer(networkRPC);
+
+  // networkURL = "USE EITHER FUTURENET OR TESTNET URL"
+  private static final String networkURL = "https://friendbot.stellar.org";
+
+  // Example
+  // FOR FUTURENET - https://friendbot-futurenet.stellar.org
+  // FOR TESTNET - https://friendbot.stellar.org
+
+  private static final Network network = Network.TESTNET; // or Network.FUTURENET, Network.PUBLIC
+
+  // Each transaction below bids what recent transactions paid, capped at maxFee.
+  // Transaction.MIN_BASE_FEE is the network minimum and gets outbid when the network is busy.
+  private static final long maxFee = 100_000L; // stroops per operation (0.01 XLM): pick your own cap
+
+  // The same deployer and salt give the same contract address after every reset
+  private static final byte[] contractSalt = Util.hash("hello-world".getBytes(StandardCharsets.UTF_8));
+
+  // Send a signed transaction and wait for its final status.
+  private static GetTransactionResponse submitTx(Transaction tx) throws InterruptedException {
+    SendTransactionResponse sendResponse = server.sendTransaction(tx);
+    if (sendResponse.getStatus() != SendTransactionStatus.PENDING) {
+      throw new IllegalStateException("submission failed: " + sendResponse);
+    }
+    GetTransactionResponse response = server.pollTransaction(sendResponse.getHash());
+    if (response.getStatus() == GetTransactionStatus.NOT_FOUND) {
+      // Still NOT_FOUND: the status is unknown, not failed.
+      throw new IllegalStateException(
+        "status unknown, look up " + sendResponse.getHash() + " again later");
+    }
+    if (response.getStatus() != GetTransactionStatus.SUCCESS) {
+      throw new IllegalStateException("transaction status: " + response.getStatus());
+    }
+    return response;
+  }
+
+  // Read a contract call's return value from the transaction meta.
+  private static SCVal returnValue(GetTransactionResponse response) {
+    TransactionMeta meta = response.parseResultMetaXdr();
+    if (meta.getV4() != null && meta.getV4().getSorobanMeta() != null
+        && meta.getV4().getSorobanMeta().getReturnValue() != null) {
+      return meta.getV4().getSorobanMeta().getReturnValue();
+    }
+    if (meta.getV3() != null && meta.getV3().getSorobanMeta() != null) {
+      return meta.getV3().getSorobanMeta().getReturnValue();
+    }
+    throw new IllegalStateException("no return value in the transaction meta");
+  }
+
+  // Bid what recent transactions paid, capped at maxFee
+  private static long bid(boolean soroban) {
+    GetFeeStatsResponse feeStats = server.getFeeStats();
+    if (soroban) {
+      return Math.min(feeStats.getSorobanInclusionFee().getP90(), maxFee);
+    }
+    return Math.min(feeStats.getInclusionFee().getP90(), maxFee);
+  }
+
+  // Build and sign a classic transaction
+  private static Transaction buildTx(
+      TransactionBuilderAccount source, long fee, long timeout, KeyPair signer, Operation... ops) {
+    TransactionBuilder builder = new TransactionBuilder(source, network)
+      .setBaseFee(fee)
+      .setTimeout(timeout);
+    for (Operation op : ops) {
+      builder.addOperation(op);
+    }
+    Transaction tx = builder.build();
+    tx.sign(signer);
+    return tx;
+  }
+
+  // Create an Account
+  private static KeyPair createAccount(String networkURL, String secretKey) throws Exception {
+    boolean restore = secretKey != null && !secretKey.isEmpty();
+    // Restore the keypair, or generate a new one
+    KeyPair pair = restore ? KeyPair.fromSecretSeed(secretKey) : KeyPair.random();
+    // Fund the account using Friendbot. A network reset deletes a restored
+    // account too. Friendbot returns an error if the account is already funded,
+    // which is safe to ignore here.
+    HttpRequest request = HttpRequest.newBuilder(
+        URI.create(networkURL + "?addr=" + URLEncoder.encode(pair.getAccountId(), StandardCharsets.UTF_8)))
+      .GET()
+      .build();
+    HttpResponse<String> response =
+      HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+    if (restore) {
+      System.out.println("Account Restored: " + pair.getAccountId());
+    } else {
+      System.out.println("Account created: " + response.body());
+    }
+    return pair;
+  }
+
+  // Issues an Asset
+  private static void issueAsset(KeyPair issuerKeys, KeyPair receivingKeys, AssetTypeCreditAlphaNum customAsset)
+      throws InterruptedException {
+    long fee = bid(false);
+
+    // First, the receiving account must trust the asset
+    TransactionBuilderAccount receiver = server.getAccount(receivingKeys.getAccountId());
+    Transaction transaction = buildTx(receiver, fee, 100, receivingKeys,
+      ChangeTrustOperation.builder()
+        .asset(new ChangeTrustAsset(customAsset))
+        .limit(new BigDecimal("100000"))
+        .build());
+    submitTx(transaction);
+    System.out.printf("Receiver Trusting %s Asset......%n", customAsset.getCode());
+
+    // Second, the issuing account actually sends a payment using the asset
+    TransactionBuilderAccount issuer = server.getAccount(issuerKeys.getAccountId());
+    transaction = buildTx(issuer, fee, 100, issuerKeys,
+      PaymentOperation.builder()
+        .destination(receivingKeys.getAccountId())
+        .asset(customAsset)
+        .amount(new BigDecimal("1000")) // change to desired amount you want to pay
+        .build());
+    submitTx(transaction);
+    System.out.printf("Issuer Payment using %s to %s%n", customAsset.getCode(), receivingKeys.getAccountId());
+  }
+
+  // Create Liquidity Pool
+  private static void createLiquidityPool(KeyPair accountKeypair, Asset nativeAsset, AssetTypeCreditAlphaNum customAsset)
+      throws InterruptedException {
+    TransactionBuilderAccount account = server.getAccount(accountKeypair.getAccountId());
+
+    // Create the liquidity pool (the pool ID comes from the two assets and the fee)
+    LiquidityPool poolAsset = new LiquidityPool(nativeAsset, customAsset);
+
+    long fee = bid(false);
+
+    Transaction transaction = buildTx(account, fee, 30, accountKeypair,
+      ChangeTrustOperation.builder()
+        .asset(new ChangeTrustAsset(poolAsset))
+        .limit(new BigDecimal("100000")) // Set an appropriate limit
+        .build(),
+      LiquidityPoolDepositOperation.builder()
+        .liquidityPoolId(poolAsset.getLiquidityPoolId())
+        .maxAmountA(new BigDecimal("1000")) // Amount of asset A to deposit
+        .maxAmountB(new BigDecimal("500")) // Amount of asset B to deposit
+        .minPrice(new Price(1, 2)) // Minimum price ratio (0.5)
+        .maxPrice(new Price(2, 1)) // Maximum price ratio (2.0)
+        .build());
+    submitTx(transaction);
+    System.out.printf("Creating Liquidity Pool for native and %s%n", customAsset.getCode());
+  }
+
+  record Deployment(String contractId, List<String> returnValues) {}
+
+  // Build, prepare, sign, and send one Soroban transaction for the deployer
+  private static GetTransactionResponse sendSoroban(KeyPair deployer, long fee, InvokeHostFunctionOperation operation)
+      throws InterruptedException {
+    TransactionBuilderAccount account = server.getAccount(deployer.getAccountId());
+    Transaction tx = new TransactionBuilder(account, network)
+      .setBaseFee(fee)
+      .setTimeout(30)
+      .addOperation(operation)
+      .build();
+    tx = server.prepareTransaction(tx);
+    tx.sign(deployer);
+    return submitTx(tx);
+  }
+
+  // The address that a deployer and a salt give on this network
+  private static String contractAddressFor(KeyPair deployer, byte[] salt) throws IOException {
+    HashIDPreimage preimage = HashIDPreimage.builder()
+      .discriminant(EnvelopeType.ENVELOPE_TYPE_CONTRACT_ID)
+      .contractID(HashIDPreimage.HashIDPreimageContractID.builder()
+        .networkID(new Hash(network.getNetworkId()))
+        .contractIDPreimage(ContractIDPreimage.builder()
+          .discriminant(ContractIDPreimageType.CONTRACT_ID_PREIMAGE_FROM_ADDRESS)
+          .fromAddress(ContractIDPreimage.ContractIDPreimageFromAddress.builder()
+            .address(new Address(deployer.getAccountId()).toSCAddress())
+            .salt(new Uint256(salt))
+            .build())
+          .build())
+        .build())
+      .build();
+    return StrKey.encodeContract(Util.hash(preimage.toXdrByteArray()));
+  }
+
+  // Upload the Wasm, then deploy the contract with the fixed salt
+  private static void deployContract(KeyPair deployer, long fee, String contractWasmFilePath) throws Exception {
+    // Step 1: Upload Wasm
+    byte[] bytecode = Files.readAllBytes(Path.of(contractWasmFilePath));
+    System.out.println("Submitting Wasm upload transaction...");
+    GetTransactionResponse response = sendSoroban(deployer, fee,
+      InvokeHostFunctionOperation.uploadContractWasmOperationBuilder(bytecode).build());
+    byte[] wasmHash = Scv.fromBytes(returnValue(response));
+
+    // Step 2: Deploy the Contract
+    sendSoroban(deployer, fee,
+      InvokeHostFunctionOperation.createContractOperationBuilder(
+          wasmHash, new Address(deployer.getAccountId()), List.of(), contractSalt)
+        .build());
+  }
+
+  // Deploy and Invoke Contract
+  private static Deployment deployAndInvokeContract(KeyPair deployer, String contractWasmFilePath) throws Exception {
+    // Bid what recent transactions paid, capped at maxFee.
+    // prepareTransaction adds the resource fee on top of this inclusion fee.
+    long fee = bid(true);
+
+    String contractId = contractAddressFor(deployer, contractSalt);
+
+    // A second deployment to the same address fails, so deploy only if there is
+    // no contract there yet
+    boolean deployed = server
+      .getContractData(contractId, Scv.toLedgerKeyContractInstance(), Durability.PERSISTENT)
+      .isPresent();
+    if (deployed) {
+      System.out.println("Contract already deployed at " + contractId);
+    } else {
+      deployContract(deployer, fee, contractWasmFilePath);
+      System.out.println("Contract Deployed at " + contractId);
+    }
+
+    // Invoke Contract
+    GetTransactionResponse response = sendSoroban(deployer, fee,
+      InvokeHostFunctionOperation.invokeContractFunctionOperationBuilder(
+          contractId, "hello", List.of(Scv.toString("World")))
+        .build());
+    System.out.println("Invoke Contract.");
+
+    // `hello` returns a vector of strings
+    SCVal result = returnValue(response);
+    List<String> returnValues = new ArrayList<>();
+    if (result.getDiscriminant() == SCValType.SCV_VEC && result.getVec() != null) {
+      for (SCVal value : Scv.fromVec(result)) {
+        if (value.getDiscriminant() == SCValType.SCV_STRING) {
+          returnValues.add(new String(Scv.fromString(value), StandardCharsets.UTF_8));
+        }
+      }
+    }
+    return new Deployment(contractId, returnValues);
+  }
+
+  private static void automateSetup() throws Exception {
+    // Check Network Status
+    System.out.println("Checking network health...");
+    System.out.println("Network health: " + server.getHealth().getStatus());
+
+    // The account that issues the asset and deploys the contract
+    String secretKey = System.getenv("SECRET_KEY");
+    if (secretKey == null || secretKey.isEmpty()) {
+      throw new IllegalStateException("Set SECRET_KEY to the account's secret key");
+    }
+
+    KeyPair accountOne = createAccount(networkURL, secretKey);
+    KeyPair accountTwo = createAccount(networkURL, "");
+
+    System.out.println("Issuing an Asset...");
+    // Issue assets to these accounts
+    AssetTypeCreditAlphaNum customAsset =
+      (AssetTypeCreditAlphaNum) Asset.createNonNativeAsset("Boya", accountOne.getAccountId());
+    issueAsset(accountOne, accountTwo, customAsset);
+
+    // Create liquidity pool
+    System.out.println("Creating liquidity pool...");
+    createLiquidityPool(accountTwo, new AssetTypeNative(), customAsset);
+
+    // Deploy a contract
+    System.out.println("Deploying contract...");
+    // Ensure you have the contract Wasm file compiled and saved in the specified path.
+    // Adjust this path as necessary
+    String contractWasmFilePath = "./target/wasm32v1-none/release/hello_world.wasm";
+    Deployment deployment = deployAndInvokeContract(accountOne, contractWasmFilePath);
+
+    System.out.println("Contract ID: " + deployment.contractId());
+    System.out.println("Return Values: " + String.join(", ", deployment.returnValues()));
+  }
+
+  public static void main(String[] args) {
+    try {
+      automateSetup();
+    } catch (Exception error) {
+      System.err.println("An error occurred: " + error);
+      System.exit(1);
+    }
+  }
+}
+```
+
+</CodeGroup>
+
 The code defines several asynchronous functions:
 
-1. `createAccount(networkURL)`:
+1. `createAccount(networkURL, secretKey)`:
 
-Generates a new Stellar keypair (public and secret keys). Uses FriendBot to fund the new account on the test network. Returns the created keypair.
+Generates a new Stellar keypair (public and secret keys), or restores one if you pass a secret key. Uses Friendbot to fund the account on the test network, because a reset deletes a restored account too. Returns the keypair.
 
 2. `issueAsset(issuerKeys, receivingKeys, customAsset)`:
 
@@ -345,7 +1580,7 @@ Creates a liquidity pool asset, Sets up a trust line for the pool and Deposits i
 
 4. `deployAndInvokeContract(deployer, contractWasmFilePath)`:
 
-Uploads the contract's WebAssembly (Wasm) code, creates and deploys the contract on the network, invokes the contract function and returns the contract ID and function return values
+Computes the contract's address from the deployer and a fixed salt. If no contract is at that address, uploads the contract's WebAssembly (Wasm) code and deploys the contract with that salt. Then invokes the contract function and returns the contract ID and function return values.
 
 5. `automateSetup()`:
 
@@ -353,9 +1588,21 @@ Initializes the Stellar server connection, Creates two accounts, Issues a custom
 
 **Helper functions**
 
-`sleep(ms)`: A utility function to introduce delays in asynchronous operations.
+`submitTx(tx)`: sends a signed transaction and waits for its result. [Submit a transaction to Stellar RPC](/docs/build/guides/transactions/submit-transaction-wait) explains each status it handles. Only the JavaScript version sends the transaction again after `TRY_AGAIN_LATER`. The others stop with an error, and you can run the script again.
 
-`submitTx(tx)`: a retry-enabled transaction submission function `submitTx` outlined in [another guide](../transactions/submit-transaction-wait-js)
+`contractAddressFor(deployer, salt)`: computes the address that a deployer and a salt give on the network, before the contract is deployed.
+
+### Run the script
+
+Set `SECRET_KEY` in your environment and run the script from the folder that has the contract's `target` folder. Save the JavaScript version as an `.mjs` file, because it uses `import`. The first run after a reset prints `Contract Deployed at C...`. A later run with the same key prints `Contract already deployed at` and the same address. Both end with `Return Values: Hello, World`.
+
+### Keep the same contract address
+
+A frontend or configuration file that holds your contract's address breaks if the address changes after each reset. A contract deployed from an account gets an address derived from the network ID, the deployer's address, and a 32-byte salt. The Wasm and constructor arguments don't affect it. See [Contract ID derivation](/docs/learn/fundamentals/contract-development/contract-interactions/stellar-transaction#contract-id-derivation).
+
+If you don't pass a salt, the JavaScript, Python, and Java SDKs pick a random one, so each run deploys the contract to a new address. In Go, you always set the salt yourself: one left out is 32 zero bytes, which gives the same address on every run. This script always uses the SHA-256 hash of `hello-world` as the salt and deploys from the same account. The contract then gets the same address after every reset. The address is different on Testnet and Futurenet, because each network has its own network ID.
+
+You can deploy to an address only once, so the script first checks for the contract's instance entry and deploys only if there is none. If you change the contract's code between resets, change the salt to deploy the new version at a new address.
 
 ### Conclusion
 

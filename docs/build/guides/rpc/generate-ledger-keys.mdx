@@ -1,0 +1,456 @@
+---
+title: Read a contract's storage from outside
+description: Read the values a smart contract stores, through its getter or straight from its ledger entries, with the Stellar SDKs, Stellar RPC, and the Stellar CLI.
+---
+
+An application, a script, or an indexer can read the values a contract stores without sending a transaction. This guide shows two ways: call the contract's getter by simulation, or build the key of the ledger entry that holds the value and read the entry with Stellar RPC's [`getLedgerEntries`](/docs/data/apis/rpc/api-reference/methods/getLedgerEntries) or the Stellar CLI. It also shows what a read returns when the entry is missing or archived.
+
+## Choose how to read
+
+- **Call a getter** when the contract has one. Simulation runs the contract's own code and returns its result: nothing is signed or sent, and no fee is paid. The read follows the contract's rules, such as a balance of 0 for an address that holds nothing, and keeps working when a new version of the contract stores the value differently. Prefer it.
+- **Read the entry** when the contract has no getter for the value, or to read many values in one request with each entry's lifetime. You build the key exactly as the contract writes it, so the read depends on the contract's storage layout, and a change of layout breaks it.
+
+## The example contract
+
+The examples on this page read this contract. It keeps one value in each [type of storage](/docs/build/guides/storage/choosing-the-right-storage):
+
+```rust
+#![no_std]
+use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
+
+#[contracttype]
+#[derive(Clone)]
+pub enum DataKey {
+    Admin,
+    Balance(Address),
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct AllowanceKey {
+    pub owner: Address,
+    pub spender: Address,
+}
+
+#[contract]
+pub struct Points;
+
+#[contractimpl]
+impl Points {
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage().instance().set(&DataKey::Admin, &admin);
+    }
+
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        let key = DataKey::Balance(to);
+        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        env.storage().persistent().set(&key, &(balance + amount));
+    }
+
+    pub fn balance(env: Env, user: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Balance(user))
+            .unwrap_or(0)
+    }
+
+    pub fn approve(env: Env, owner: Address, spender: Address, amount: i128) {
+        owner.require_auth();
+        let key = AllowanceKey { owner, spender };
+        env.storage().temporary().set(&key, &amount);
+    }
+
+    pub fn allowance(env: Env, owner: Address, spender: Address) -> i128 {
+        env.storage()
+            .temporary()
+            .get(&AllowanceKey { owner, spender })
+            .unwrap_or(0)
+    }
+}
+```
+
+| Value | Storage | Key in the contract | Where it is on the ledger |
+| --- | --- | --- | --- |
+| The admin | Instance | `DataKey::Admin` | Inside the contract instance entry, with every other instance value |
+| A user's balance | Persistent | `DataKey::Balance(user)` | A persistent entry of its own, one per user |
+| An allowance | Temporary | `AllowanceKey { owner, spender }` | A temporary entry of its own, one per pair |
+
+To run the examples, deploy this contract to testnet as [Deploy to testnet](/docs/build/smart-contracts/getting-started/deploy-to-testnet) shows, passing an `--admin` address to the constructor, then call `mint` and `approve`, and use the contract's address in place of `C...`. The runs below used such a deployment after a call to `mint` of 1000 for one user and a call to `approve` of 50.
+
+The example keeps the allowance in temporary storage to show all three types of storage, and the allowance is gone when that entry's lifetime ends. A token's allowance carries an expiration ledger, as [SEP-41](https://github.com/stellar/stellar-protocol/blob/8b1533dd56e35ba1d2504c4a778bbae62eddf621/ecosystem/sep-0041.md) describes.
+
+## Read through a getter
+
+The JavaScript SDK's `contract.Client` reads the contract's interface from the network and builds a method for each function. Calling a getter simulates it, and `result` holds the decoded return value. With no `publicKey`, the client needs no account.
+
+```js
+import { contract, Networks } from "@stellar/stellar-sdk";
+
+const CONTRACT = "C..."; // the contract's address
+const USER = "G..."; // the address whose balance you read
+
+const points = await contract.Client.from({
+  contractId: CONTRACT,
+  networkPassphrase: Networks.TESTNET,
+  rpcUrl: "https://soroban-testnet.stellar.org",
+});
+const { result } = await points.balance({ user: USER });
+console.log("balance:", result);
+```
+
+```text
+balance: 1000n
+```
+
+From the command line, `stellar contract invoke` simulates the call, and when the simulation shows no ledger write, no event, and no authorization, it prints the result and sends nothing. Since nothing is signed, `--source` can be any account's address, even one that does not exist on the network:
+
+```bash
+stellar contract invoke --id C... --source G... --network testnet -- balance --user G...
+```
+
+```text
+ℹ️  Simulation identified as read-only. Send by rerunning with `--send=yes`.
+"1000"
+```
+
+## Build the key
+
+A contract data entry is found by three parts: the contract's address, the key as a value (an `ScVal`), and the durability, persistent or temporary. The key is the value the contract passed to `set`, serialized, so the client builds the same value the contract's Rust type serializes to:
+
+| Key type in the contract | Serialized key |
+| --- | --- |
+| A variant of a `#[contracttype]` enum, such as `DataKey::Balance(user)` | A vector: the variant's name as a symbol, then its fields |
+| A variant of a `#[contracttype]` enum whose variants have integer values, such as `Kind::A = 1` | The value as a `u32` |
+| A `#[contracttype]` tuple struct, such as `Pair(owner, id)` | A vector of its fields |
+| A `#[contracttype]` struct with named fields, such as `AllowanceKey { owner, spender }` | A map from each field's name, as a symbol, to its value, in the order of the names, whatever the order of the fields in the struct |
+| A `Symbol`, such as `symbol_short!("COUNTER")` | The symbol itself |
+
+Instance storage has no entries of its own: every instance value is inside the contract instance entry, whose key is the special value `LedgerKeyContractInstance`, as [Read instance storage](#instance) shows.
+
+No method of Stellar RPC lists a contract's entries: you read an entry by its key, so you need to know the keys the contract writes. The Stellar CLI can list them from a history archive: `stellar snapshot create --address C... --network testnet --output json --out snapshot.json` saves every contract data entry of the contract that is still in the live ledger state, its instance entry included, as of the archive's latest checkpoint. An entry already evicted to the archive is not in the file. It saves no contract code and writes 4294967295 as the live-until ledger of every entry, so read the lifetimes with `getLedgerEntries`. It also downloads the archive's bucket files to the CLI's data folder and searches them; some are over a gigabyte on testnet.
+
+## Read the entry
+
+The JavaScript SDK's `getContractData` builds the ledger key from the three parts and calls `getLedgerEntries`, and `scValToNative` decodes the value. The Python and Java SDKs' `get_contract_data` and `getContractData` do the same, and return `None` or an empty `Optional` when there is no entry. In Go, build the ledger key with `SetContractData` and pass it to the RPC client's `GetLedgerEntries`.
+
+<CodeGroup>
+
+```js JavaScript
+import {
+  Address,
+  nativeToScVal,
+  rpc,
+  scValToNative,
+  xdr,
+} from "@stellar/stellar-sdk";
+
+const server = new rpc.Server("https://soroban-testnet.stellar.org");
+const CONTRACT = "C..."; // the contract's address
+const USER = "G...";
+const ADMIN = "G...";
+
+// DataKey::Balance(user): a vector holding the variant's name as a symbol, then its field
+const balanceKey = xdr.ScVal.scvVec([
+  xdr.ScVal.scvSymbol("Balance"),
+  new Address(USER).toScVal(),
+]);
+
+// AllowanceKey { owner, spender }: a map whose keys are the field names as symbols
+const allowanceKey = nativeToScVal(
+  { owner: new Address(USER), spender: new Address(ADMIN) },
+  { type: { owner: ["symbol", null], spender: ["symbol", null] } },
+);
+
+const entry = await server.getContractData(
+  CONTRACT,
+  balanceKey,
+  rpc.Durability.Persistent,
+);
+console.log("value:", scValToNative(entry.val.contractData.val));
+console.log("live until ledger:", entry.liveUntilLedgerSeq);
+```
+
+```python Python
+from stellar_sdk import SorobanServer, scval, xdr
+from stellar_sdk.soroban_server import Durability
+
+server = SorobanServer("https://soroban-testnet.stellar.org")
+CONTRACT = "C..."  # the contract's address
+USER = "G..."
+ADMIN = "G..."
+
+# DataKey::Balance(user): a vector holding the variant's name as a symbol, then its field
+balance_key = scval.to_vec([scval.to_symbol("Balance"), scval.to_address(USER)])
+
+# AllowanceKey { owner, spender }: a map whose keys are the field names as symbols
+allowance_key = scval.to_map(
+    {
+        scval.to_symbol("owner"): scval.to_address(USER),
+        scval.to_symbol("spender"): scval.to_address(ADMIN),
+    }
+)
+
+for key, durability in [
+    (balance_key, Durability.PERSISTENT),
+    (allowance_key, Durability.TEMPORARY),
+]:
+    entry = server.get_contract_data(CONTRACT, key, durability)
+    if entry is None:
+        print("no entry")
+        continue
+    data = xdr.LedgerEntryData.from_xdr(entry.xdr).contract_data
+    print(scval.to_native(data.val), "until", entry.live_until_ledger)
+```
+
+```go Go
+package main
+
+import (
+  "context"
+  "fmt"
+  "log"
+
+  "github.com/stellar/go-stellar-sdk/clients/rpcclient"
+  protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
+  "github.com/stellar/go-stellar-sdk/strkey"
+  "github.com/stellar/go-stellar-sdk/xdr"
+)
+
+const (
+  CONTRACT = "C..." // the contract's address
+  USER     = "G..."
+  ADMIN    = "G..."
+)
+
+func symbol(s string) xdr.ScVal {
+  sym := xdr.ScSymbol(s)
+  return xdr.ScVal{Type: xdr.ScValTypeScvSymbol, Sym: &sym}
+}
+
+func accountAddress(g string) xdr.ScVal {
+  accountID := xdr.MustAddress(g)
+  address := xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeAccount, AccountId: &accountID}
+  return xdr.ScVal{Type: xdr.ScValTypeScvAddress, Address: &address}
+}
+
+func main() {
+  client := rpcclient.NewClient("https://soroban-testnet.stellar.org", nil)
+
+  decoded, err := strkey.Decode(strkey.VersionByteContract, CONTRACT)
+  if err != nil {
+    log.Fatal(err)
+  }
+  var id xdr.ContractId
+  copy(id[:], decoded)
+  contract := xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeContract, ContractId: &id}
+
+  // DataKey::Balance(user): a vector holding the variant's name as a symbol, then its field
+  balanceVec := &xdr.ScVec{symbol("Balance"), accountAddress(USER)}
+  balanceKey := xdr.ScVal{Type: xdr.ScValTypeScvVec, Vec: &balanceVec}
+
+  // AllowanceKey { owner, spender }: a map whose keys are the field names as symbols,
+  // sorted by name
+  allowanceMap := &xdr.ScMap{
+    {Key: symbol("owner"), Val: accountAddress(USER)},
+    {Key: symbol("spender"), Val: accountAddress(ADMIN)},
+  }
+  allowanceKey := xdr.ScVal{Type: xdr.ScValTypeScvMap, Map: &allowanceMap}
+
+  for _, read := range []struct {
+    key        xdr.ScVal
+    durability xdr.ContractDataDurability
+  }{
+    {balanceKey, xdr.ContractDataDurabilityPersistent},
+    {allowanceKey, xdr.ContractDataDurabilityTemporary},
+  } {
+    var ledgerKey xdr.LedgerKey
+    if err := ledgerKey.SetContractData(contract, read.key, read.durability); err != nil {
+      log.Fatal(err)
+    }
+    keyXDR, err := xdr.MarshalBase64(ledgerKey)
+    if err != nil {
+      log.Fatal(err)
+    }
+    resp, err := client.GetLedgerEntries(context.Background(),
+      protocol.GetLedgerEntriesRequest{Keys: []string{keyXDR}})
+    if err != nil {
+      log.Fatal(err)
+    }
+    if len(resp.Entries) == 0 {
+      fmt.Println("no entry")
+      continue
+    }
+    var data xdr.LedgerEntryData
+    if err := xdr.SafeUnmarshalBase64(resp.Entries[0].DataXDR, &data); err != nil {
+      log.Fatal(err)
+    }
+    fmt.Println(data.MustContractData().Val, "until", *resp.Entries[0].LiveUntilLedgerSeq)
+  }
+}
+```
+
+```java Java
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import org.stellar.sdk.SorobanServer;
+import org.stellar.sdk.responses.sorobanrpc.GetLedgerEntriesResponse.LedgerEntryResult;
+import org.stellar.sdk.scval.Scv;
+import org.stellar.sdk.xdr.SCVal;
+
+public class ReadStorage {
+  static final String CONTRACT = "C..."; // the contract's address
+  static final String USER = "G...";
+  static final String ADMIN = "G...";
+
+  public static void main(String[] args) throws Exception {
+    SorobanServer server = new SorobanServer("https://soroban-testnet.stellar.org");
+
+    // DataKey::Balance(user): a vector holding the variant's name as a symbol, then its field
+    SCVal balanceKey = Scv.toVec(List.of(Scv.toSymbol("Balance"), Scv.toAddress(USER)));
+
+    // AllowanceKey { owner, spender }: a map whose keys are the field names as symbols
+    SCVal allowanceKey = Scv.toMap(Map.of(
+      Scv.toSymbol("owner"), Scv.toAddress(USER),
+      Scv.toSymbol("spender"), Scv.toAddress(ADMIN)));
+
+    Object[][] reads = {
+      {balanceKey, SorobanServer.Durability.PERSISTENT},
+      {allowanceKey, SorobanServer.Durability.TEMPORARY},
+    };
+    for (Object[] read : reads) {
+      Optional<LedgerEntryResult> entry =
+        server.getContractData(CONTRACT, (SCVal) read[0], (SorobanServer.Durability) read[1]);
+      if (entry.isEmpty()) {
+        System.out.println("no entry");
+        continue;
+      }
+      SCVal value = entry.get().parseXdr().getContractData().getVal();
+      System.out.println(Scv.fromInt128(value) + " until " + entry.get().getLiveUntilLedger());
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+The JavaScript code prints the balance; the Python, Go, and Java code print the balance and the allowance, each with the last ledger of its lifetime. The output of one JavaScript run; the ledger number is that run's:
+
+```text
+value: 1000n
+live until ledger: 6408751
+```
+
+A struct key's field names must be symbols. `nativeToScVal` turns a plain object's keys into strings unless the `type` option names them as symbols, and a key with string field names finds no entry.
+
+From the command line, `stellar xdr encode` builds the key from its JSON form, and `stellar contract read` reads the entry. `--key-xdr` takes the key alone, as a base64 `ScVal`, not a whole ledger key; `--key` takes a key that is a single symbol. `--durability` is `persistent` unless you pass `temporary`.
+
+```bash
+KEY=$(echo '{"vec":[{"symbol":"Balance"},{"address":"G..."}]}' | stellar xdr encode --type ScVal)
+stellar contract read --id C... --key-xdr "$KEY" --network testnet
+```
+
+`stellar contract read` prints one comma-separated line per entry: the key, the value, the ledger that last changed the entry, and the last ledger the entry is live in. The line below is from one run, with its address and ledger numbers:
+
+```text
+"[""Balance"",""GBUWCROP3OB5NVSI6MVTHJUVKITP6WK7XFBLBMYPMBHTGBJ6Y23K5JP4""]","""1000""",6287792,6408751
+```
+
+With `--output json` the output keeps that comma-separated form, with each field as JSON. For a JSON document of a persistent entry, use `stellar ledger entry fetch contract-data`, which takes the same `--key-xdr` and prints the RPC response. It builds a persistent key whatever `--durability` says, so read a temporary entry with `stellar contract read --durability temporary`:
+
+```bash
+stellar ledger entry fetch contract-data --contract C... --key-xdr "$KEY" --network testnet --output json-formatted
+```
+
+## Read several entries in one request
+
+`getLedgerEntries` takes a list of up to [200 ledger keys](/docs/data/apis/rpc/api-reference/methods/getLedgerEntries), and returns the entries it finds with the `latestLedger` it read them at. A server can also cap the size of a response, and then rejects a request whose entries exceed the cap with "request fewer keys". The entries come back in the order of the keys, and a key with no entry is left out, so match each entry to its key rather than to its position. Each key may appear only once: a request that repeats a key fails as a whole. This code goes on from the JavaScript code above, with its `server` and its two keys:
+
+```js
+function contractDataKey(contractId, key, durability) {
+  return xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: new Address(contractId).toScAddress(),
+      key,
+      durability,
+    }),
+  );
+}
+
+// The base64 form, for the `keys` parameter of a JSON-RPC request
+console.log(
+  contractDataKey(
+    CONTRACT,
+    balanceKey,
+    xdr.ContractDataDurability.persistent,
+  ).toXdr("base64"),
+);
+
+const { entries, latestLedger } = await server.getLedgerEntries(
+  contractDataKey(CONTRACT, balanceKey, xdr.ContractDataDurability.persistent),
+  contractDataKey(CONTRACT, allowanceKey, xdr.ContractDataDurability.temporary),
+);
+for (const e of entries) {
+  const data = e.val.contractData;
+  const key = JSON.stringify(scValToNative(data.key));
+  console.log(key, "=", scValToNative(data.val), "until", e.liveUntilLedgerSeq);
+}
+console.log("latest ledger:", latestLedger);
+```
+
+The output of one run, with its addresses and ledger numbers:
+
+```text
+["Balance","GBUWCROP3OB5NVSI6MVTHJUVKITP6WK7XFBLBMYPMBHTGBJ6Y23K5JP4"] = 1000n until 6408751
+{"owner":"GBUWCROP3OB5NVSI6MVTHJUVKITP6WK7XFBLBMYPMBHTGBJ6Y23K5JP4","spender":"GAFPLGEQCRL7BJZXD3QVWZRWVVOFUKOGW5U35OLIKCEDNCOAUL42763J"} = 50n until 6288512
+latest ledger: 6287796
+```
+
+The allowance, in temporary storage, lives until an earlier ledger than the balance: each entry has a lifetime of its own, which [State Archival](/docs/learn/fundamentals/contract-development/storage/state-archival) explains.
+
+## Read instance storage {#instance}
+
+Read the contract instance entry and look inside its storage map, again with the `server` of the code above:
+
+```js
+const instance = await server.getContractData(
+  CONTRACT,
+  xdr.ScVal.scvLedgerKeyContractInstance(),
+  rpc.Durability.Persistent,
+);
+for (const { key, val } of instance.val.contractData.val.instance.storage ??
+  []) {
+  console.log(JSON.stringify(scValToNative(key)), "=", scValToNative(val));
+}
+```
+
+The output of one run, with its address:
+
+```text
+["Admin"] = GAFPLGEQCRL7BJZXD3QVWZRWVVOFUKOGW5U35OLIKCEDNCOAUL42763J
+```
+
+On the command line, `stellar ledger entry fetch contract-data --contract C... --instance` prints the instance entry, its storage included. `stellar contract read --id C...` with no key reads the same entry, but prints only the hash of its Wasm, not its storage. The same entry names the contract's code, which [Retrieve a contract code ledger entry](/docs/build/guides/rpc/retrieve-contract-code) reads.
+
+## When the entry is missing or archived
+
+**No entry.** A key the contract never wrote, a key built differently from the contract's, or the right key with the wrong durability finds nothing. A temporary entry whose lifetime has ended is gone as well, and its getter returns the default. Each tool reports it in its own way:
+
+| Read | Result when there is no entry |
+| --- | --- |
+| `getLedgerEntries` | The key is left out of `entries` |
+| `getContractData` (JavaScript) | Rejects with `code: 404` and "Contract data not found for …" |
+| `get_contract_data` (Python) | Returns `None` |
+| `getContractData` (Java) | Returns an empty `Optional` |
+| `stellar contract read` | Exits with "error: no matching contract data entries were found for the specified contract id" |
+| `stellar ledger entry fetch contract-data` | Prints `"entries": []` |
+| The getter, by simulation | Whatever the contract returns when nothing is stored: 0 for `balance` |
+
+**An archived entry.** When the lifetime of a persistent entry, or of the instance entry, ends, the entry is archived and stays readable: `getLedgerEntries` returns it with its value and a `liveUntilLedgerSeq` of 0. A getter still returns its value by simulation. The simulation marks the archived entries for restoration, so a transaction built from it restores them before the call runs, as [State Archival](/docs/learn/fundamentals/contract-development/storage/state-archival#contract-data-automatic-restoration) describes. For that reason `stellar contract invoke` sends a getter of an archived contract as a transaction, which needs a signing key and pays a fee; pass `--send=no` to print the simulated value and send nothing. Sent, the transaction restores the contract's instance and code entries with the [minimum TTL](/docs/learn/fundamentals/contract-development/storage/state-archival#minimum-ttl), and most of its fee is the rent of that restoration; after it the getter is read-only again.
+
+## Past values
+
+`getLedgerEntries` has no ledger parameter: it returns each entry as of the latest ledger. To follow how a value changed, have the contract publish an event each time it changes the value, and read the events, as [Publish events from a Rust contract](/docs/build/guides/events/publish) and [Ingest events published from a contract](/docs/build/guides/events/ingest) describe.

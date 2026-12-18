@@ -64,8 +64,6 @@ If you have questions, feel free to ask in the [Stellar Developer Discord](https
 
 [![Open in Codespaces](https://github.com/codespaces/badge.svg)][open-in-github-codespaces]
 
-[![Open in Codeanywhere](https://codeanywhere.com/img/open-in-codeanywhere-btn.svg)][open-in-code-anywhere]
-
 ### Prerequisites
 
 To work on the documentation, you'll need:
@@ -92,7 +90,7 @@ Before you open a PR, fix formatting and run the checks CI runs:
 
 ```bash
 pnpm format:mdx   # fix formatting (and the blank lines around component tags)
-pnpm check        # formatting, component padding, and `mint validate`
+pnpm check        # formatting, component padding, `mint validate`, and links
 pnpm check:links  # broken links, anchors, redirects, and snippets
 ```
 
@@ -114,7 +112,7 @@ link. For PRs from forks, a maintainer approves the preview first.
 - `docs.json` is the site configuration: theme, navigation (the sidebar and
   tabs), SEO, integrations, and so on. **Every page needs an entry in
   `navigation`** to appear in the sidebar.
-- `redirects.json` holds the redirect rules (referenced from `docs.json`). If you
+- `config/redirects.json` holds the redirect rules (referenced from `docs.json`). If you
   find a broken link out in the wilds of the internet, and there's no way for it
   to be changed, a redirect could be a useful tool. (Note our aim isn't to
   _completely_ avoid 404 pages for a user. That would be impossible and
@@ -222,4 +220,3 @@ documentation][mintlify-code] for titles, line highlighting, and other options.
 [tutorial]: https://www.markdowntutorial.com/
 [guide]: https://www.markdownguide.org/
 [open-in-github-codespaces]: https://github.com/codespaces/new?repo=stellar/stellar-docs&editor=web
-[open-in-code-anywhere]: https://app.codeanywhere.com/#https://github.com/stellar/stellar-docs

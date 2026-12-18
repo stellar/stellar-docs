@@ -5,7 +5,7 @@
   if (window.__forAgentsPanelLoaded) return;
   window.__forAgentsPanelLoaded = true;
 
-  var RAVEN_MCP_URL = "https://raven.stellar.buzz/mcp";
+  var RAVEN_MCP_URL = "https://raven.stellar.org/mcp";
   var DOCS_MCP_URL = "https://developers.stellar.org/mcp";
   var SKILL_REPO_URL = "https://github.com/stellar/stellar-dev-skill";
 
@@ -33,7 +33,7 @@
       raven: { snippets: ['codex mcp add stellar-raven --url "' + RAVEN_MCP_URL + '"\ncodex mcp login stellar-raven  # opens your browser'] },
       docsMcp: { snippets: ['codex mcp add stellar-docs --url "' + DOCS_MCP_URL + '"'] },
       skills: {
-        install: { note: "Codex reads skills from ~/.codex/skills/.", snippets: ["git clone " + SKILL_REPO_URL + " ~/.codex/skills/stellar-dev-skill"] },
+        install: { note: "Codex reads skills from ~/.agents/skills/.", snippets: ["git clone " + SKILL_REPO_URL + " ~/.agents/skills/stellar-dev-skill"] },
         tryWithoutInstalling: browseSkillsInstead
       }
     },
@@ -89,7 +89,7 @@
       description: "Connect your AI agent to Stellar data and tooling.",
       guide: { label: "Full guide", href: "/docs/build/building-with-ai" },
       links: [
-        { label: "Try in chat", href: "https://raven.stellar.buzz/playground" },
+        { label: "Try in chat", href: "https://raven.stellar.org/playground" },
         { label: "View source", href: "https://github.com/stellar-experimental/stellar-raven" }
       ]
     },
