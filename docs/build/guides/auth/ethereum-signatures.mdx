@@ -1,0 +1,1029 @@
+---
+title: Signed messages from Ethereum
+sidebarTitle: Ethereum signatures
+description: "How a Stellar smart contract checks a message signed by an Ethereum wallet (personal_sign and EIP-712), what the host does and doesn't check for you, and when an authorization entry does the whole job instead."
+---
+
+If you've built on Ethereum, you've almost certainly verified a signature in a contract. A `permit`, a meta-transaction, an off-chain order, a "sign this message to claim": they come down to `ecrecover` over a hash of what was signed, usually under an EIP-712 domain, and a record your contract keeps so the signature can't be used twice (a nonce, or the order's hash). Stellar smart contracts can do the same thing. The SDK has `keccak256` and `secp256k1_recover`, so a contract can recover the Ethereum address that signed a message and act on it.
+
+Before you reach for them, though, it's worth knowing that you often don't need to. On Stellar, a user can sign an _authorization entry_ for a contract call, and the host checks the signature, the nonce, the expiry, and the network for you. Your contract just calls `require_auth()`. Verifying an Ethereum signature yourself is the right tool when the signer only has an Ethereum key: a MetaMask user who has no Stellar account yet, an address from an Ethereum snapshot, or a message that was signed for another chain.
+
+In this guide, we'll help you pick between the two. Then we'll port a relayed deposit and a signed order to authorization entries, and build a contract that verifies `personal_sign` and EIP-712 signatures from an Ethereum wallet, safely.
+
+## Before you start {#before-you-start}
+
+- The Stellar CLI and a Rust contract project, as the [setup guide](/docs/build/smart-contracts/getting-started/setup) installs them. The code on this page uses soroban-sdk `30.0.0`.
+- A rough idea of what an authorization entry holds. [The signed call tree](/docs/learn/migrate/evm/design/authorization#signed-call-tree) explains it from a Solidity developer's point of view.
+- An Ethereum tool that signs messages and EIP-712 typed data, to make test signatures. We use Foundry's `cast` below.
+
+## Choosing a design {#paths}
+
+EIP-712 leaves repeated use up to the application, so a Solidity contract can act on one signed order as often as it likes, or fill it over several calls. An authorization entry is stricter: it authorizes one call tree, once, with every argument fixed when it's signed. And a Stellar account signs with ed25519 keys. It can't hold a secp256k1 key as a signer, though a contract account can verify one.
+
+So the right design depends on who signs, and on when the arguments are known:
+
+| If | Do this |
+| --- | --- |
+| The signer has a Stellar account, every argument is known when they sign, and the action runs once | [Sign the call](#signed-call): the user signs the entry for the vault's `deposit`, and a relayer submits it |
+| The signer has a Stellar account, but the fill is chosen later or happens in parts | [Register the order](#register-order): the user signs one entry for `register_order`, and a keeper calls `fill` with no entry from the user |
+| The signer only has an Ethereum key | [Verify the signature](#verify) in your contract, which then keeps its own nonces and deadlines |
+| An Ethereum key should act as a full Stellar signer, for any contract | [A contract account](#eth-account) whose `__check_auth` verifies the Ethereum signature |
+
+## EIP-712 and Stellar authorization entries {#eip-712}
+
+If you're porting a contract that verifies EIP-712 signatures, and your users can sign Stellar authorization entries, most of the signature code goes away. Here's where each part of an EIP-712, ERC-2612, or `personal_sign` signature ends up:
+
+| On Ethereum | In a Stellar authorization entry |
+| --- | --- |
+| Domain `chainId` | The network ID, which is part of the payload the user signs |
+| Domain `verifyingContract` | The contract address of each call in the entry's tree |
+| Domain `name` and `version` | Nothing. An entry signed before the contract at an address was upgraded still passes after the upgrade |
+| The type hash and the struct | The function name and its argument values, in the tree. There's no type string |
+| `nonces(owner)`, used in order | A nonce of any value, which the host refuses for that address while it holds the used nonce ([`require_auth` implementation details](/docs/learn/fundamentals/contract-development/authorization#require_auth-implementation-details)) |
+| `deadline`, a block timestamp | The expiration ledger, a [ledger](/docs/learn/glossary#ledger) number, at most the network's [maximum entry lifetime](/docs/networks/resource-limits-fees#lifetimes) ahead. Unlike a `permit` with `type(uint256).max` as its deadline, no entry can be signed to last forever |
+| `ecrecover` in the contract | `require_auth()`: the host checks the signature, the nonce, and the expiration ledger |
+| `keccak256("\x19\x01" ‖ domainSeparator ‖ hashStruct(message))` | The SHA-256 hash of the entry's authorization preimage ([auth entry structure](/docs/build/guides/transactions/signing-soroban-invocations#auth-entry-structure)) |
+| `personal_sign` (EIP-191) | [SEP-53](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0053.md), signed with [`stellar message sign`](/docs/tools/cli/agent-cli/guides/sign-messages). It proves control of a key, not of an account, so it doesn't authorize a contract call |
+| Anyone who holds the signature can submit it | Anyone who holds the entry can submit it, until its expiration ledger |
+
+That upgrade row deserves a second look. EIP-712 says signatures from different domain versions aren't compatible, so on Ethereum, bumping `version` invalidates every outstanding signature. An authorization entry has no version in it, so an upgrade can't do that. If an upgrade has to invalidate outstanding entries, keep their expiration ledgers short.
+
+## Meta-transactions: a vault deposit sent by a relayer {#signed-call}
+
+Let's start with the classic meta-transaction. The Solidity vault's `depositWithSig` hashes a `Deposit` struct under its EIP-712 domain, recovers the signer with OpenZeppelin's `ECDSA.recover`, uses up the owner's nonce, and checks the deadline. The Stellar vault's `deposit` calls `user.require_auth()`, and that's the whole signature story:
+
+<CodeGroup>
+
+```solidity Solidity
+// OpenZeppelin Contracts 5.x imports (IERC20, EIP712, ECDSA, Nonces) left out.
+contract SignedDepositVault is EIP712, Nonces {
+    bytes32 public constant DEPOSIT_TYPEHASH =
+        keccak256("Deposit(address owner,uint256 assets,uint256 minShares,uint256 nonce,uint256 deadline)");
+
+    // ... token, shares, errors, constructor with EIP712("SignedDepositVault", "1")
+
+    function depositWithSig(
+        address owner,
+        uint256 assets,
+        uint256 minShares,
+        uint256 nonce,
+        uint256 deadline,
+        bytes calldata signature
+    ) external returns (uint256 issued) {
+        if (block.timestamp > deadline) revert ExpiredSignature(deadline);
+        bytes32 structHash = keccak256(abi.encode(DEPOSIT_TYPEHASH, owner, assets, minShares, nonce, deadline));
+        address signer = ECDSA.recover(_hashTypedDataV4(structHash), signature);
+        if (signer != owner) revert InvalidSigner(signer, owner);
+        _useCheckedNonce(owner, nonce);
+
+        issued = previewDeposit(assets);
+        if (issued < minShares) revert SharesBelowMinimum(issued, minShares);
+        require(token.transferFrom(owner, address(this), assets), "transfer failed");
+        shares[owner] += issued;
+        totalShares += issued;
+    }
+}
+```
+
+```rust Rust
+// The vault's storage helpers, token, and VaultError are left out.
+#[contractimpl]
+impl Vault {
+    /// Pulls `amount` of the token from `user` and issues shares to `user`. Fails with
+    /// `SharesBelowMinimum` when the shares would be fewer than `min_shares`.
+    pub fn deposit(
+        env: Env,
+        user: Address,
+        amount: i128,
+        min_shares: i128,
+    ) -> Result<i128, VaultError> {
+        user.require_auth();
+        if amount <= 0 {
+            return Err(VaultError::NonPositiveAmount);
+        }
+        let shares = Self::shares_for(&env, amount);
+        if shares < min_shares {
+            return Err(VaultError::SharesBelowMinimum);
+        }
+        Self::token(&env).transfer(&user, env.current_contract_address(), &amount);
+        Self::credit(&env, &user, shares);
+        Ok(shares)
+    }
+}
+```
+
+</CodeGroup>
+
+The token `transfer` runs under the signed `deposit`, so the user's one entry covers it too. There's no `approve` beforehand and no [`permit`](/docs/learn/migrate/evm/standards/erc-2612#permit) ([`approve` and `transferFrom`](/docs/learn/migrate/evm/design/authorization#approve-transferfrom)). You don't need an ERC-2771 forwarder either: the relayer puts the user's entry into a transaction of its own and pays the fee ([fees](/docs/learn/migrate/evm/start/platform#fees)).
+
+<Steps>
+
+<Step title="Simulate the deposit">
+
+The client [simulates](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation) `deposit(user, 1000, 1000)` in a transaction whose source is some account other than the user's, such as the relayer's. Simulation returns the entry the user needs to sign. If the user's own account is the source, the entry comes back with source-account credentials instead, which only a transaction from the user's account can satisfy ([simulate from another source account](/docs/build/guides/transactions/signing-soroban-invocations#simulate-from-another-source-account)).
+
+</Step>
+
+<Step title="Set the expiration ledger and sign">
+
+The client sets the entry's expiration ledger, and the user signs it. The signing guide suggests 12 to 60 ledgers, roughly one to five minutes, as a typical window ([auth entry structure](/docs/build/guides/transactions/signing-soroban-invocations#auth-entry-structure)).
+
+</Step>
+
+<Step title="Hand the entry to the relayer">
+
+The relayer can submit only what the user signed. If it changes the amount to 1,001, the call fails with `Error(Auth, InvalidAction)`.
+
+</Step>
+
+<Step title="Submit and pay">
+
+The relayer builds the transaction with its own account as the source, simulates it again with the signed entry, then pays and submits. Before it signs anything, it should check what it's about to pay for ([what the fee-payer checks before signing](/docs/build/guides/transactions/signing-soroban-invocations#fee-payer-checks)).
+
+</Step>
+
+</Steps>
+
+Here's the deposit in a unit test, with the relayer's account as the transaction's source. In this test the user is a contract account whose `__check_auth` accepts any signature, and the entry is passed with `set_auths()`, so it shows the entry being accepted rather than a signature being verified ([test authorization](/docs/build/guides/testing/test-contract-auth#modes)):
+
+```text wrap
+test test::relayer_submits_user_entry ... transaction source account: the relayer's account; the relayer supplies no entry
+user's entry: nonce 1, expiration ledger 1059
+deposit(user, 1000, 1000) at ledger 1000: Ok
+user balance 9000, vault balance 1000, user shares 1000
+```
+
+Two things to keep in mind. `min_shares` protects the user if the share price moves before the relayer submits: the vault's own error stops the call, and the user signs again at the new price. And until the expiration ledger passes, anyone who holds the entry can submit it, so keep that ledger close. If the user changes their mind sooner, they can [withdraw the signed entry](/docs/build/guides/transactions/signing-soroban-invocations#withdraw-a-signed-entry) by using its nonce first.
+
+## Signed orders filled later {#register-order}
+
+Now for the order that gets filled later. The Solidity `fillOrder(order, signature, assets)` recovers the owner from the EIP-712 signature on every fill, and records how much has been filled under the order's hash. An authorization entry can't be reused like that, so the Stellar version flips it around: the owner signs one entry to _register_ the order, the vault stores it, and keepers fill it from storage with no signature at all.
+
+```rust
+// DepositOrder, StoredOrder, Key, OrderError, and the storage helpers are left out.
+// shares_for prices against the token balance minus Key::Escrowed, so escrow never counts as the vault's assets.
+#[contractimpl]
+impl Vault {
+    /// The owner's one signed entry covers this call and the token `transfer` into escrow.
+    pub fn register_order(env: Env, order: DepositOrder) -> Result<u32, OrderError> {
+        order.owner.require_auth();
+        if order.assets <= 0 {
+            return Err(OrderError::NonPositiveAmount);
+        }
+        Self::token(&env).transfer(&order.owner, env.current_contract_address(), &order.assets);
+        Self::add(&env, &Key::Escrowed, order.assets);
+        let id: u32 = env.storage().instance().get(&Key::NextId).unwrap_or(0);
+        env.storage().instance().set(&Key::NextId, &(id + 1));
+        env.storage()
+            .persistent()
+            .set(&Key::Order(id), &StoredOrder { order, filled: 0 });
+        Ok(id)
+    }
+
+    /// Anyone may call it; it needs no authorization.
+    pub fn fill(env: Env, order_id: u32, assets: i128) -> Result<i128, OrderError> {
+        let mut stored = Self::order(env.clone(), order_id)?;
+        let order = &stored.order;
+        if env.ledger().timestamp() > order.deadline {
+            return Err(OrderError::OrderExpired);
+        }
+        if assets <= 0 {
+            return Err(OrderError::NonPositiveAmount);
+        }
+        if stored.filled + assets > order.assets {
+            return Err(OrderError::FillAboveRemaining);
+        }
+        // The order's minimum, pro rata: min_shares for all of `assets`, a share of it for a part.
+        let shares = Self::shares_for(&env, assets);
+        if shares * order.assets < order.min_shares * assets {
+            return Err(OrderError::SharesBelowMinimum);
+        }
+        Self::add(&env, &Key::Escrowed, -assets);
+        Self::add(&env, &Key::TotalShares, shares);
+        Self::add(&env, &Key::Shares(order.owner.clone()), shares);
+        stored.filled += assets;
+        env.storage()
+            .persistent()
+            .set(&Key::Order(order_id), &stored);
+        Ok(shares)
+    }
+
+    /// Returns the unfilled escrow to the owner and removes the order.
+    pub fn cancel(env: Env, order_id: u32) -> Result<i128, OrderError> {
+        let stored = Self::order(env.clone(), order_id)?;
+        stored.order.owner.require_auth();
+        let rest = stored.order.assets - stored.filled;
+        Self::token(&env).transfer(&env.current_contract_address(), &stored.order.owner, &rest);
+        Self::add(&env, &Key::Escrowed, -rest);
+        env.storage().persistent().remove(&Key::Order(order_id));
+        Ok(rest)
+    }
+}
+```
+
+The owner signs one entry for `register_order`, which also covers the `transfer` of the order's tokens into the vault's escrow. After that, each `fill` checks the stored deadline, that the amount is positive, the amount left, and the order's minimum price, failing with `OrderExpired`, `NonPositiveAmount`, `FillAboveRemaining`, or `SharesBelowMinimum`. Those checks are all that stand between a keeper and the owner's escrow, since `fill` takes no authorization. The escrow also stays out of the share price: the vault counts its assets as its token balance minus `Escrowed`. `cancel` needs the owner's authorization: a keeper who calls it without an entry from the owner gets `Error(Auth, InvalidAction)`. Two fills, with no authorization entries in the transaction at all:
+
+```text wrap
+test test::keeper_fills_in_two_parts ... authorization: enforcing, no entries; the keeper's calls carry none
+fill(0, 400): Ok(Ok(400)); filled 400
+fill(0, 600): Ok(Ok(600)); filled 1000
+owner shares 1000
+```
+
+The order lives in persistent storage. If its lifetime runs out before it's filled, it's archived rather than lost, and the next transaction that needs it restores it ([how storage works on Stellar](/docs/learn/migrate/evm/design/storage#the-rule)).
+
+A few variations work the same way:
+
+- To keep the funds with the user until each fill, the user can sign the token's `approve` with an expiration ledger, and `fill` pulls with `transfer_from` ([`approve` and `transferFrom`](/docs/learn/migrate/evm/design/authorization#approve-transferfrom)).
+- To register a batch, check each order with `require_auth_for_args((order.clone(),).into_val(&env))`. Each order needs its own entry from its owner, so two orders from the same owner need two entries ([batches of signed orders](/docs/learn/migrate/evm/design/authorization#batches)).
+- The [atomic swap example](/docs/build/smart-contracts/example-contracts/atomic-swap#swap-authorization) checks each of its two parties with `require_auth_for_args` over the terms that party agreed to.
+
+## Verifying an Ethereum signature in a contract {#verify}
+
+Sometimes the signer only has an Ethereum key, and asking them to make a Stellar account first isn't an option. In that case your contract verifies the signature itself, just like a Solidity contract does. It's very doable, and the rest of this guide walks through it, for a key held in a wallet like MetaMask. (A contract wallet such as a Safe has no key to recover. OpenZeppelin's `SignatureChecker` accepts its signatures on Ethereum through ERC-1271's `isValidSignature`, but nothing on this page verifies them.) First, though, let's be clear about what you're signing up for.
+
+<Warning>
+
+**A recovered Ethereum address is not a Stellar `Address`.** The 20 bytes your contract recovers are just data. `require_auth()` has nothing to check them against, the host keeps no nonce for them, and no other contract will treat them as an account. Your contract's own comparison is the only thing standing between a forged message and whatever the message unlocks. So the safety work is all yours: nonces and deadlines (EIP-712 has no replay protection of its own), and binding the signature to one contract on one network. If you want an Ethereum key to act as a real Stellar signer instead, one that any contract can `require_auth()`, put it behind a [contract account](#eth-account).
+
+</Warning>
+
+The SDK's `Crypto` functions line up with the Ethereum tools you already know:
+
+| Soroban SDK | Ethereum |
+| --- | --- |
+| `env.crypto().keccak256(&bytes)` | The `keccak256` built-in |
+| `env.crypto().secp256k1_recover(&digest, &signature, recovery_id)` | `ecrecover` (the precompile at `0x01`), except that it returns the public key, not the address |
+| `env.crypto().secp256r1_verify(...)` | The P-256 precompile at `0x100` (EIP-7951), except that the precompile returns nothing for a bad signature, where the host stops the call |
+| `env.crypto().sha256(&bytes)` | The SHA-256 precompile at `0x02` |
+
+### What the host checks, and what it leaves to you {#host-checks}
+
+`secp256k1_recover` is close to `ecrecover`, but not identical, and the differences matter when you port code. Here's what the host does with the signature you hand it:
+
+| The host | Compared with `ecrecover` |
+| --- | --- |
+| Takes a recovery ID of 0 to 3, and stops the call with `Error(Crypto, InvalidInput)` for anything higher | `ecrecover` takes `v` as 27 or 28 and returns `address(0)` for anything else. Pass a wallet's 27 to the host as is, and the call fails |
+| Refuses a signature whose `s` is in the upper half of the curve order | `ecrecover` accepts it, so every signature has a second valid form ([EIP-2](https://eips.ethereum.org/EIPS/eip-2)). OpenZeppelin's `ECDSA` refuses it, as the host does |
+| Stops the whole call when the signature is malformed (an `r` or `s` of zero, for example) or no key can be recovered | `ecrecover` returns `address(0)`, and the contract has to check for it |
+| Returns the 65-byte uncompressed public key: `0x04`, then 32 bytes of x and 32 bytes of y | `ecrecover` returns the 20-byte address |
+| Accepts the digest only as a `Hash<32>`, which a contract gets from `keccak256` or `sha256` (or as the payload `__check_auth` receives) | `ecrecover` takes any 32 bytes |
+
+That last row is the SDK's doing, not the host's, and it's a good one: you can't accidentally recover over 32 bytes a caller handed you, and a contract function can't take a `Hash<32>` as an argument. (The `hazmat-crypto` feature has a variant that takes raw bytes. You won't need it here.)
+
+And here's what the host doesn't do, which is everything that makes the signature mean something:
+
+- **Build the digest from the values you act on.** If the contract pays `amount` to `to`, both have to be inside what was signed.
+- **Compare the recovered address with the one you expect.** Plenty of damaged or made-up signatures still recover _some_ public key, for an address nobody chose. A signature that doesn't match isn't an error to the host. It's just a different address.
+- **Keep a nonce and a deadline,** so a signature works once and not forever.
+- **Bind the signature to your contract and your network,** so it can't be replayed somewhere else.
+
+We'll do each of these below.
+
+### From a signature to an Ethereum address {#recover-address}
+
+An Ethereum wallet returns a 65-byte signature, `r ‖ s ‖ v`, with `v` as 27 or 28 (some tools give 0 or 1). The address is the last 20 bytes of the `keccak256` hash of the public key's x and y coordinates. This helper does all of that:
+
+```rust
+/// Recovers the 20-byte Ethereum address that signed `digest`.
+///
+/// `signature` is `r ‖ s ‖ v`, 65 bytes, as Ethereum wallets return it. The host stops the call
+/// if the signature is malformed, has a high `s`, or recovers no key.
+pub fn recover_eth_address(
+    env: &Env,
+    digest: &Hash<32>,
+    signature: &BytesN<65>,
+) -> Result<BytesN<20>, Error> {
+    let sig = signature.to_array();
+    // Wallets give `v` as 27 or 28; the host wants a recovery ID of 0 or 1.
+    let recovery_id = match sig[64] {
+        27 | 28 => sig[64] - 27,
+        0 | 1 => sig[64],
+        _ => return Err(Error::BadRecoveryId),
+    };
+    let mut rs = [0u8; 64];
+    rs.copy_from_slice(&sig[..64]);
+    let rs = BytesN::from_array(env, &rs);
+
+    // 65 bytes: 0x04, then the 32-byte x and the 32-byte y coordinates.
+    let public_key = env
+        .crypto()
+        .secp256k1_recover(digest, &rs, recovery_id as u32);
+
+    // The address is the last 20 bytes of keccak256(x ‖ y).
+    let xy = Bytes::from(public_key).slice(1..);
+    let hash = env.crypto().keccak256(&xy).to_array();
+    let mut address = [0u8; 20];
+    address.copy_from_slice(&hash[12..]);
+    Ok(BytesN::from_array(env, &address))
+}
+```
+
+The function only accepts recovery IDs 0 and 1. IDs 2 and 3 exist for a rare edge case of the curve, and Ethereum's `v` can't express them either.
+
+### `personal_sign` messages (EIP-191) {#eip-191}
+
+When a dapp calls `personal_sign`, the wallet doesn't sign your message directly. It signs `keccak256("\x19Ethereum Signed Message:\n" ‖ len(message) ‖ message)`, where the length is the number of bytes in decimal ASCII, with no leading zeros ([EIP-191](https://eips.ethereum.org/EIPS/eip-191), version `0x45`; EIP-712 uses version `0x01` of the same scheme). The prefix is what keeps a signed message from doubling as a signed Ethereum transaction. Your contract rebuilds exactly those bytes:
+
+```rust
+/// The EIP-191 hash a wallet signs for `personal_sign`:
+/// keccak256("\x19Ethereum Signed Message:\n" ‖ len(message) ‖ message).
+pub fn eth_signed_message_hash(env: &Env, message: &Bytes) -> Hash<32> {
+    let mut data = Bytes::from_slice(env, b"\x19Ethereum Signed Message:\n");
+    // The length in decimal ASCII, with no leading zeros.
+    let mut digits = [0u8; 10];
+    let mut n = message.len();
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    data.extend_from_slice(&digits[i..]);
+    data.append(message);
+    env.crypto().keccak256(&data)
+}
+```
+
+`recover_eth_address(&env, &eth_signed_message_hash(&env, &message), &signature)` then gives you the signer. A common Solidity pattern signs a 32-byte hash of the real data this way (OpenZeppelin's `MessageHashUtils.toEthSignedMessageHash(bytes32)`), and that works here too: the message is the 32 bytes, and the length is `32`. Hand the 32 bytes to the signer as bytes, though. `cast wallet sign 0x...` decodes the hex, but viem's `signMessage({ message: '0x...' })` and ethers' `signMessage('0x...')` sign the 66 characters as text. Use `{ raw: hash }` in viem and `getBytes(hash)` in ethers.
+
+`personal_sign` has no domain, though. If your contract acts on the message, the message itself has to name your contract, the network, a nonce, and everything the contract will do with it, and your contract has to check all of them. And when the message is a hash, the user has nothing readable to check before they sign. For anything that moves value, EIP-712 is the better fit.
+
+### EIP-712 typed data {#eip-712-typed-data}
+
+EIP-712 is what you'd use on Ethereum for anything serious, and it works the same way here. The wallet signs `keccak256("\x19\x01" ‖ domainSeparator ‖ hashStruct(message))`, and because the data is typed, a wallet can show the user each field of the message before they sign.
+
+The interesting part on Stellar is the domain. On Ethereum, `chainId` and `verifyingContract` are what stop a signature for one contract on one chain from working on another. Neither fits here:
+
+- `chainId` is an EIP-155 chain ID, and a Stellar network doesn't have one. EIP-712 also says a wallet _should_ refuse to sign when `chainId` doesn't match the chain it's connected to, so a made-up value is asking for trouble.
+- `verifyingContract` is a 20-byte `address`. A Stellar contract address is 32 bytes.
+
+EIP-712 lets you leave out any domain field you don't use, and it offers `salt`, a `bytes32`, as a domain separator of last resort. This guide recommends using it. That's our own choice, not an established Stellar convention: the domain is `name`, `version`, and `salt`, and the salt holds the contract's own 32-byte ID. A contract ID is the SHA-256 hash of a preimage that includes the network ID, so a contract deployed on Testnet and on Mainnet from the same deployer and salt gets two different IDs. One `bytes32` binds the signature to both the contract and the network. (One exception: Testnet keeps its network passphrase through a [reset](/docs/networks#testnet-and-futurenet-data-reset). Redeploy from the same deployer with the same salt after a reset, and the contract gets the same ID with empty storage, so an old Testnet signature works again until its deadline.)
+
+Please don't invent new domain fields (say, a `bytes32 verifyingContract`). EIP-712 tells applications not to add private fields, so you can't count on wallets and libraries to handle one.
+
+This domain changes what the person signing sees, though. With no `verifyingContract`, the wallet has no contract to show or check, and with no `chainId`, it has no network to hold the request to. MetaMask's browser extension, for one, signs such a request, and shows the site that asked, the network the wallet is connected to (an Ethereum network, not Stellar), the primary type, and the message's fields, but not the domain's name, version, or salt. Other wallets weren't checked for this guide, so try the ones your users have. Either way, the message has to say enough on its own for the user to decide, which is one more reason to put the recipient in as readable text, and your dapp should tell the user which contract and network they're signing for.
+
+Let's put it together. This contract holds token balances for Ethereum addresses and pays one out when the Ethereum key signs a `Withdraw` message. The digest code:
+
+```rust
+/// The EIP-712 domain: a name, a version, and a salt that holds this contract's 32-byte ID.
+const DOMAIN_TYPE: &[u8] = b"EIP712Domain(string name,string version,bytes32 salt)";
+const DOMAIN_NAME: &[u8] = b"Withdrawals";
+const DOMAIN_VERSION: &[u8] = b"1";
+
+/// The message the Ethereum key signs, with the Solidity type names.
+const WITHDRAW_TYPE: &[u8] = b"Withdraw(string to,uint256 amount,uint64 nonce,uint64 deadline)";
+
+fn keccak(env: &Env, data: &[u8]) -> [u8; 32] {
+    env.crypto()
+        .keccak256(&Bytes::from_slice(env, data))
+        .to_array()
+}
+
+/// A number as a 32-byte big-endian word, as EIP-712 encodes a `uint256` or a `uint64`.
+fn word(value: u128) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[16..].copy_from_slice(&value.to_be_bytes());
+    word
+}
+
+/// hashStruct(EIP712Domain), computed from the address this code runs at.
+fn domain_separator(env: &Env) -> [u8; 32] {
+    let contract_id = match env.current_contract_address().to_payload() {
+        Some(AddressPayload::ContractIdHash(id)) => id.to_array(),
+        _ => unreachable!(),
+    };
+    let mut data = Bytes::new(env);
+    data.extend_from_array(&keccak(env, DOMAIN_TYPE));
+    data.extend_from_array(&keccak(env, DOMAIN_NAME));
+    data.extend_from_array(&keccak(env, DOMAIN_VERSION));
+    data.extend_from_array(&contract_id);
+    env.crypto().keccak256(&data).to_array()
+}
+
+/// keccak256("\x19\x01" ‖ domainSeparator ‖ hashStruct(Withdraw)).
+fn withdraw_digest(env: &Env, to: &Address, amount: i128, nonce: u64, deadline: u64) -> Hash<32> {
+    let mut fields = Bytes::new(env);
+    fields.extend_from_array(&keccak(env, WITHDRAW_TYPE));
+    // A `string` is encoded as the keccak256 hash of its bytes: here the G... or C... address.
+    fields.extend_from_array(&env.crypto().keccak256(&to.to_string().to_bytes()).to_array());
+    fields.extend_from_array(&word(amount as u128)); // amount > 0, checked by the caller
+    fields.extend_from_array(&word(nonce.into()));
+    fields.extend_from_array(&word(deadline.into()));
+    let struct_hash = env.crypto().keccak256(&fields).to_array();
+
+    let mut data = Bytes::from_slice(env, b"\x19\x01");
+    data.extend_from_array(&domain_separator(env));
+    data.extend_from_array(&struct_hash);
+    env.crypto().keccak256(&data)
+}
+```
+
+A few choices in there are worth calling out:
+
+- **The contract computes its domain separator from `env.current_contract_address()` on every call,** rather than storing one. A copy of the code deployed at another address, or on another network, computes a different separator, and the signature doesn't recover to the right address there.
+- **`Address::to_payload()` sits behind the SDK's `hazmat-address` feature,** so the contract's `Cargo.toml` turns it on: `soroban-sdk = { version = "30.0.0", features = ["hazmat-address"] }`. The feature's warning is about account addresses, whose 32 bytes are a key that may not even be a signer of the account. We only read our own contract ID.
+- **The recipient is a `string` holding the Stellar address,** like `GCSA...BO4`. A wallet that displays typed data shows the user that text, so they can see where the funds are going, and the contract hashes `to.to_string()` the same way. A `bytes32` would work too, but the user would see hex.
+- **The type string uses Solidity type names,** since the type hash is computed from it. We picked `uint64` for the nonce and deadline because they're `u64` in Rust. If you're matching an existing Ethereum type that says `uint40` or `uint256`, keep its names (see [integers that widen](#widened-integers)).
+
+On the client side, this is the typed data the user signs, with the deployed contract's ID as the salt. It's the JSON that `eth_signTypedData_v4` and `cast wallet sign --data` take. Libraries split it up: viem's `signTypedData` takes the domain, types, primary type, and message as separate fields, and ethers' `signTypedData(domain, types, value)` refuses a `types` object that still holds `EIP712Domain`, so drop that entry first:
+
+```json withdraw.json
+{
+  "types": {
+    "EIP712Domain": [
+      { "name": "name", "type": "string" },
+      { "name": "version", "type": "string" },
+      { "name": "salt", "type": "bytes32" }
+    ],
+    "Withdraw": [
+      { "name": "to", "type": "string" },
+      { "name": "amount", "type": "uint256" },
+      { "name": "nonce", "type": "uint64" },
+      { "name": "deadline", "type": "uint64" }
+    ]
+  },
+  "primaryType": "Withdraw",
+  "domain": {
+    "name": "Withdrawals",
+    "version": "1",
+    "salt": "0x59582992bff4e13477446cbd031b2fbf4af7de406c0e35e44f6a97c9ee24e869"
+  },
+  "message": {
+    "to": "CCLOJ2E65XRR3A5Q7C25ADTO4O4IPMDVWMZDS4T6R4KKSLJAYDOTVOQ5",
+    "amount": "250",
+    "nonce": 0,
+    "deadline": 1798761600
+  }
+}
+```
+
+The salt is the 32 bytes behind the contract's `C...` address, which the JavaScript SDK gives you with `StrKey.decodeContract(contractId)`. The example contract also has a `domain_separator()` function, so a client can compare its own value with the contract's before it asks anyone to sign.
+
+### Replay protection {#replay}
+
+EIP-712 says it plainly: it "does not include replay protection." That part is up to the contract, on Stellar as on Ethereum. Here's the contract's `withdraw`:
+
+```rust
+/// Pays `amount` from `eth_owner`'s balance to `to`, if `eth_owner` signed a `Withdraw`
+/// message for exactly these values. Anyone can submit it.
+pub fn withdraw(
+    env: Env,
+    eth_owner: BytesN<20>,
+    to: Address,
+    amount: i128,
+    nonce: u64,
+    deadline: u64,
+    signature: BytesN<65>,
+) -> Result<(), Error> {
+    if env.ledger().timestamp() > deadline {
+        return Err(Error::Expired);
+    }
+    if amount <= 0 {
+        return Err(Error::NonPositiveAmount);
+    }
+    let expected_nonce = Self::nonce(env.clone(), eth_owner.clone());
+    if nonce != expected_nonce {
+        return Err(Error::WrongNonce);
+    }
+
+    let digest = withdraw_digest(&env, &to, amount, nonce, deadline);
+    if recover_eth_address(&env, &digest, &signature)? != eth_owner {
+        return Err(Error::WrongSigner);
+    }
+
+    let balance = Self::balance(env.clone(), eth_owner.clone());
+    if balance < amount {
+        return Err(Error::InsufficientBalance);
+    }
+
+    // Use up the nonce and the balance before any call out of the contract.
+    env.storage()
+        .persistent()
+        .set(&Key::Nonce(eth_owner.clone()), &(nonce + 1));
+    env.storage()
+        .persistent()
+        .set(&Key::Balance(eth_owner), &(balance - amount));
+    Self::token(&env).transfer(&env.current_contract_address(), &to, &amount);
+    Ok(())
+}
+```
+
+What keeps one signature from being used twice, or somewhere it wasn't meant for:
+
+- **A nonce per Ethereum address,** in the order OpenZeppelin's `Nonces` uses them. The signed message carries the nonce, the contract only accepts the next one, and it stores `nonce + 1` before it pays. Notice there's no `require_auth()` anywhere in `withdraw`: anyone can submit the signed message, which is fine, because the funds go only to the `to` the owner signed.
+- **Nonces live in persistent storage.** When a persistent entry's lifetime runs out, it's archived, and it has to be restored before anything can read it, so a nonce never quietly resets to zero. A temporary entry, on the other hand, is deleted when it expires, and then looks like it was never written. Keep nonces out of temporary storage ([how storage works on Stellar](/docs/learn/migrate/evm/design/storage#the-rule)).
+- **A deadline,** compared with `env.ledger().timestamp()`, the Unix time in seconds at which the ledger closed. That's the closest match to `block.timestamp`, and like the Solidity `block.timestamp > deadline` check, the deadline itself still counts.
+- **The domain** ties the signature to this contract on this network, as we covered above.
+
+When `withdraw` returns an error, the whole call fails, and none of its storage writes stick ([errors](/docs/build/smart-contracts/example-contracts/errors)). So the order of the checks is about clarity, not safety. Still, using up the nonce before the token call is a habit worth keeping.
+
+### Signature malleability {#malleability}
+
+On Ethereum, `(r, s, v)` and `(r, n - s, v')` are both valid signatures for the same message and key, where `n` is the curve order. EIP-2 made the high-`s` form invalid for transactions, but `ecrecover` still accepts it, which is why OpenZeppelin's `ECDSA` checks `s` itself. The Stellar host makes that check for you: it refuses the high-`s` form outright.
+
+That doesn't make signatures unique, though. Every ECDSA signature depends on a secret value the signer picks along with it. Many signing libraries derive that value from the key and the message (RFC 6979), so they give the same signature every time (`cast` and viem produced identical bytes for our message). Nothing forces a signer to, though, and each different value gives another valid signature. So never use the signature bytes as a replay key (a "used signatures" map, say). The helper above makes the point on its own: it accepts the same signature with `v` as 27 or as 0. Key replay protection on what was signed: the nonce, or the message's hash.
+
+If an Ethereum tool hands you a high-`s` signature, the client can normalize it before submitting: replace `s` with `n - s`, and flip `v` between 27 and 28.
+
+### A contract account with an Ethereum signer {#eth-account}
+
+Everything above keeps the Ethereum key inside one contract. If you want the key to be a real Stellar signer, one that can authorize calls to _any_ contract, make it the signer of a [contract account](/docs/learn/fundamentals/contract-development/authorization#contract-account). When any contract calls `require_auth()` on the account's address, the host calls the account's `__check_auth` with a 32-byte signature payload, and the account decides whether the signature is good. From then on the host does the nonce, expiry, and network work for you, as it does for any authorization entry.
+
+Here's a minimal one, using the two helpers from above:
+
+```rust
+// Imports left out. recover_eth_address and eth_signed_message_hash are the helpers from above,
+// and they return the withdrawals contract's Error, which is in the whole contract below.
+#[contracttype]
+enum Key {
+    Owner,
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum AccountError {
+    WrongSigner = 1,
+}
+
+#[contract]
+pub struct EthAccount;
+
+#[contractimpl]
+impl EthAccount {
+    pub fn __constructor(env: Env, owner: BytesN<20>) {
+        env.storage().instance().set(&Key::Owner, &owner);
+    }
+}
+
+#[contractimpl]
+impl CustomAccountInterface for EthAccount {
+    type Signature = BytesN<65>;
+    type Error = AccountError;
+
+    fn __check_auth(
+        env: Env,
+        signature_payload: Hash<32>,
+        signature: BytesN<65>,
+        _auth_contexts: Vec<Context>,
+    ) -> Result<(), AccountError> {
+        let owner: BytesN<20> = env.storage().instance().get(&Key::Owner).unwrap();
+        // A wallet's personal_sign signs the EIP-191 hash of the 32 payload bytes.
+        let digest = eth_signed_message_hash(&env, &signature_payload.into());
+        // The helper returns its own Error; this contract reports WrongSigner.
+        let signer = recover_eth_address(&env, &digest, &signature)
+            .map_err(|_| AccountError::WrongSigner)?;
+        if signer != owner {
+            return Err(AccountError::WrongSigner);
+        }
+        Ok(())
+    }
+}
+```
+
+When the host calls `__check_auth`, `signature_payload` is the SHA-256 hash of the entry's authorization preimage, the same 32 bytes a Stellar key signs ([auth entry structure](/docs/build/guides/transactions/signing-soroban-invocations#auth-entry-structure)). The user signs those bytes with `personal_sign`, passed as bytes (`signMessage({ message: { raw: payload } })` in viem), and the client puts the 65-byte result into the entry's credentials as `Bytes`. The JavaScript SDK's `authorizeEntry` takes a callback for this: it receives the preimage and the payload, and it can return `{ signatureScVal }`, which the SDK writes into the credentials as is. A signature over anything else, including the same payload signed without the `personal_sign` prefix, recovers another address, and `__check_auth` returns `WrongSigner`.
+
+<Warning>
+
+**This account authorizes whatever its key signs.** It's a sketch, not a wallet: it has one signer and no policy on what it authorizes, and what the user signs is a 32-byte hash, so their wallet can't show them the call they're approving. That cuts both ways. Any site that gets the owner to sign 32 bytes of its choosing with `personal_sign`, shown as hex or dressed up as a login, can authorize any call this account can make, to any contract. The host's nonce and expiration ledger keep that entry to one use before it expires. They don't limit what it authorizes.
+
+It also doesn't put its own address into what the key signs. An entry with the older `SOROBAN_CREDENTIALS_ADDRESS` credentials has a payload without the account's address, and Stellar RPC's `simulateTransaction` returns that kind unless the request sets `useUpgradedAuth`. The JavaScript, Python, and Java SDKs set it by default; the Stellar CLI doesn't ([simulate from another source account](/docs/build/guides/transactions/signing-soroban-invocations#simulate-from-another-source-account)). So if one Ethereum key owns two of these accounts, a signature made for one of them also passes as the other's, for a call that doesn't name the account (one that checks an admin address it reads from storage, say). With `SOROBAN_CREDENTIALS_ADDRESS_V2` credentials, whose payload includes the address, it fails. Give each account its own key, or sign only V2 entries.
+
+</Warning>
+
+The [Simple Account example](/docs/build/smart-contracts/example-contracts/simple-account) and the [smart wallets guide](/docs/build/guides/contract-accounts/smart-wallets) cover building a real contract account.
+
+<Accordion title="The whole withdrawals contract">
+
+```rust
+#![no_std]
+//! A contract that holds token balances for Ethereum addresses and pays them out when the
+//! Ethereum key signs an EIP-712 `Withdraw` message.
+
+use soroban_sdk::{
+    address_payload::AddressPayload, contract, contracterror, contractimpl, contracttype,
+    crypto::Hash, token, Address, Bytes, BytesN, Env,
+};
+
+#[contracttype]
+enum Key {
+    Token,
+    Balance(BytesN<20>),
+    Nonce(BytesN<20>),
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    Expired = 1,
+    WrongNonce = 2,
+    WrongSigner = 3,
+    BadRecoveryId = 4,
+    InsufficientBalance = 5,
+    NonPositiveAmount = 6,
+}
+
+/// The EIP-712 domain: a name, a version, and a salt that holds this contract's 32-byte ID.
+const DOMAIN_TYPE: &[u8] = b"EIP712Domain(string name,string version,bytes32 salt)";
+const DOMAIN_NAME: &[u8] = b"Withdrawals";
+const DOMAIN_VERSION: &[u8] = b"1";
+
+/// The message the Ethereum key signs, with the Solidity type names.
+const WITHDRAW_TYPE: &[u8] = b"Withdraw(string to,uint256 amount,uint64 nonce,uint64 deadline)";
+
+/// Recovers the 20-byte Ethereum address that signed `digest`.
+///
+/// `signature` is `r ‖ s ‖ v`, 65 bytes, as Ethereum wallets return it. The host stops the call
+/// if the signature is malformed, has a high `s`, or recovers no key.
+pub fn recover_eth_address(
+    env: &Env,
+    digest: &Hash<32>,
+    signature: &BytesN<65>,
+) -> Result<BytesN<20>, Error> {
+    let sig = signature.to_array();
+    // Wallets give `v` as 27 or 28; the host wants a recovery ID of 0 or 1.
+    let recovery_id = match sig[64] {
+        27 | 28 => sig[64] - 27,
+        0 | 1 => sig[64],
+        _ => return Err(Error::BadRecoveryId),
+    };
+    let mut rs = [0u8; 64];
+    rs.copy_from_slice(&sig[..64]);
+    let rs = BytesN::from_array(env, &rs);
+
+    // 65 bytes: 0x04, then the 32-byte x and the 32-byte y coordinates.
+    let public_key = env
+        .crypto()
+        .secp256k1_recover(digest, &rs, recovery_id as u32);
+
+    // The address is the last 20 bytes of keccak256(x ‖ y).
+    let xy = Bytes::from(public_key).slice(1..);
+    let hash = env.crypto().keccak256(&xy).to_array();
+    let mut address = [0u8; 20];
+    address.copy_from_slice(&hash[12..]);
+    Ok(BytesN::from_array(env, &address))
+}
+
+/// The EIP-191 hash a wallet signs for `personal_sign`:
+/// keccak256("\x19Ethereum Signed Message:\n" ‖ len(message) ‖ message).
+pub fn eth_signed_message_hash(env: &Env, message: &Bytes) -> Hash<32> {
+    let mut data = Bytes::from_slice(env, b"\x19Ethereum Signed Message:\n");
+    // The length in decimal ASCII, with no leading zeros.
+    let mut digits = [0u8; 10];
+    let mut n = message.len();
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    data.extend_from_slice(&digits[i..]);
+    data.append(message);
+    env.crypto().keccak256(&data)
+}
+
+fn keccak(env: &Env, data: &[u8]) -> [u8; 32] {
+    env.crypto()
+        .keccak256(&Bytes::from_slice(env, data))
+        .to_array()
+}
+
+/// A number as a 32-byte big-endian word, as EIP-712 encodes a `uint256` or a `uint64`.
+fn word(value: u128) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[16..].copy_from_slice(&value.to_be_bytes());
+    word
+}
+
+/// hashStruct(EIP712Domain), computed from the address this code runs at.
+fn domain_separator(env: &Env) -> [u8; 32] {
+    let contract_id = match env.current_contract_address().to_payload() {
+        Some(AddressPayload::ContractIdHash(id)) => id.to_array(),
+        _ => unreachable!(),
+    };
+    let mut data = Bytes::new(env);
+    data.extend_from_array(&keccak(env, DOMAIN_TYPE));
+    data.extend_from_array(&keccak(env, DOMAIN_NAME));
+    data.extend_from_array(&keccak(env, DOMAIN_VERSION));
+    data.extend_from_array(&contract_id);
+    env.crypto().keccak256(&data).to_array()
+}
+
+/// keccak256("\x19\x01" ‖ domainSeparator ‖ hashStruct(Withdraw)).
+fn withdraw_digest(env: &Env, to: &Address, amount: i128, nonce: u64, deadline: u64) -> Hash<32> {
+    let mut fields = Bytes::new(env);
+    fields.extend_from_array(&keccak(env, WITHDRAW_TYPE));
+    // A `string` is encoded as the keccak256 hash of its bytes: here the G... or C... address.
+    fields.extend_from_array(&env.crypto().keccak256(&to.to_string().to_bytes()).to_array());
+    fields.extend_from_array(&word(amount as u128)); // amount > 0, checked by the caller
+    fields.extend_from_array(&word(nonce.into()));
+    fields.extend_from_array(&word(deadline.into()));
+    let struct_hash = env.crypto().keccak256(&fields).to_array();
+
+    let mut data = Bytes::from_slice(env, b"\x19\x01");
+    data.extend_from_array(&domain_separator(env));
+    data.extend_from_array(&struct_hash);
+    env.crypto().keccak256(&data)
+}
+
+#[contract]
+pub struct Withdrawals;
+
+#[contractimpl]
+impl Withdrawals {
+    pub fn __constructor(env: Env, token: Address) {
+        env.storage().instance().set(&Key::Token, &token);
+    }
+
+    /// Credits `amount` of the token, paid by `from`, to an Ethereum address.
+    pub fn deposit(
+        env: Env,
+        from: Address,
+        eth_owner: BytesN<20>,
+        amount: i128,
+    ) -> Result<(), Error> {
+        from.require_auth();
+        if amount <= 0 {
+            return Err(Error::NonPositiveAmount);
+        }
+        Self::token(&env).transfer(&from, env.current_contract_address(), &amount);
+        let balance = Self::balance(env.clone(), eth_owner.clone());
+        env.storage()
+            .persistent()
+            .set(&Key::Balance(eth_owner), &(balance + amount));
+        Ok(())
+    }
+
+    pub fn balance(env: Env, eth_owner: BytesN<20>) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&Key::Balance(eth_owner))
+            .unwrap_or(0)
+    }
+
+    /// The nonce the next `Withdraw` message from `eth_owner` must carry.
+    pub fn nonce(env: Env, eth_owner: BytesN<20>) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&Key::Nonce(eth_owner))
+            .unwrap_or(0)
+    }
+
+    /// The EIP-712 domain separator, for a client to compare with its own.
+    pub fn domain_separator(env: Env) -> BytesN<32> {
+        BytesN::from_array(&env, &domain_separator(&env))
+    }
+
+    /// Pays `amount` from `eth_owner`'s balance to `to`, if `eth_owner` signed a `Withdraw`
+    /// message for exactly these values. Anyone can submit it.
+    pub fn withdraw(
+        env: Env,
+        eth_owner: BytesN<20>,
+        to: Address,
+        amount: i128,
+        nonce: u64,
+        deadline: u64,
+        signature: BytesN<65>,
+    ) -> Result<(), Error> {
+        if env.ledger().timestamp() > deadline {
+            return Err(Error::Expired);
+        }
+        if amount <= 0 {
+            return Err(Error::NonPositiveAmount);
+        }
+        let expected_nonce = Self::nonce(env.clone(), eth_owner.clone());
+        if nonce != expected_nonce {
+            return Err(Error::WrongNonce);
+        }
+
+        let digest = withdraw_digest(&env, &to, amount, nonce, deadline);
+        if recover_eth_address(&env, &digest, &signature)? != eth_owner {
+            return Err(Error::WrongSigner);
+        }
+
+        let balance = Self::balance(env.clone(), eth_owner.clone());
+        if balance < amount {
+            return Err(Error::InsufficientBalance);
+        }
+
+        // Use up the nonce and the balance before any call out of the contract.
+        env.storage()
+            .persistent()
+            .set(&Key::Nonce(eth_owner.clone()), &(nonce + 1));
+        env.storage()
+            .persistent()
+            .set(&Key::Balance(eth_owner), &(balance - amount));
+        Self::token(&env).transfer(&env.current_contract_address(), &to, &amount);
+        Ok(())
+    }
+}
+
+impl Withdrawals {
+    fn token(env: &Env) -> token::Client<'_> {
+        let address: Address = env.storage().instance().get(&Key::Token).unwrap();
+        token::Client::new(env, &address)
+    }
+}
+```
+
+</Accordion>
+
+<Note>
+
+**This is an example, not an audited contract.** It shows the checks a contract that verifies Ethereum signatures needs. A production version needs more: a way to fund balances that fits your application, events, storage lifetime management, and a review.
+
+</Note>
+
+## Integers that widen: uint8 and uint40 in a hash {#widened-integers}
+
+There's one more trap, and it bites when a hash has to match Ethereum's byte for byte. Say an off-chain order book identifies each order by its EIP-712 `hashStruct`, and the Stellar vault has to compute the same hash as the Ethereum vault. Contract types have no 8-, 16-, or 40-bit integers, so the port holds the order's `uint40 deadline` in a `u64` ([small integers](/docs/learn/migrate/evm/lookup/solidity-constructs#small-integers)).
+
+EIP-712 encodes every integer as a 32-byte big-endian word, so a `u64` written as a word gives exactly the same 32 bytes as the `uint40`. Three things still change the hash:
+
+- **The type string.** The type hash is computed from it, so it has to say `uint40`. Write `uint64` and you get a different hash.
+- **Packed bytes.** `abi.encodePacked` writes a `uint40` in 5 bytes. Write the deadline from the `u64` at its full 8 bytes, and every byte after it moves.
+- **XDR.** `to_xdr()` serializes the struct as [XDR](/docs/learn/fundamentals/data-format/xdr), 172 bytes with a contract owner against the ABI's 160, and its hash never matches.
+
+So check each value against the Solidity type's range before you encode it: reject a deadline at or above 2^40, which no `uint40` holds, and a negative `i128` amount, which no `uint256` holds ([choosing an integer type](/docs/learn/migrate/evm/lookup/porting-solidity-math#integer-types)). A Stellar address goes in as a `bytes32`: its 32 bytes are an account's ed25519 key or a contract's ID, which `Address::to_payload()` returns behind the `hazmat-address` feature.
+
+<CodeGroup>
+
+```solidity Solidity
+struct DepositOrder {
+    bytes32 owner;
+    uint256 assets;
+    uint256 minShares;
+    uint40 deadline;
+}
+
+library OrderHash {
+    bytes32 internal constant TYPEHASH =
+        keccak256("DepositOrder(bytes32 owner,uint256 assets,uint256 minShares,uint40 deadline)");
+
+    /// The 160 bytes `hashStruct` hashes, `typeHash ‖ owner ‖ assets ‖ minShares ‖ deadline`, each a
+    /// 32-byte word. EIP-712's own `encodeData` is the 128 bytes after the type hash.
+    function hashInput(DepositOrder memory order) internal pure returns (bytes memory) {
+        return abi.encode(TYPEHASH, order.owner, order.assets, order.minShares, order.deadline);
+    }
+
+    function hash(DepositOrder memory order) internal pure returns (bytes32) {
+        return keccak256(hashInput(order));
+    }
+}
+```
+
+```rust Rust
+// DepositOrder (a contract type with these four fields), OrderHashError, and imports are left out.
+/// The EIP-712 type string, with the Solidity type names.
+pub const TYPE_STRING: &str =
+    "DepositOrder(bytes32 owner,uint256 assets,uint256 minShares,uint40 deadline)";
+
+/// The largest value a `uint40` holds, 2^40 - 1.
+pub const MAX_UINT40: u64 = (1 << 40) - 1;
+
+/// `keccak256` of the type string.
+pub fn type_hash(env: &Env) -> BytesN<32> {
+    env.crypto()
+        .keccak256(&Bytes::from_slice(env, TYPE_STRING.as_bytes()))
+        .to_bytes()
+}
+
+/// The 160 bytes `hashStruct` hashes for one order: the type hash, then one word per field. EIP-712's
+/// own `encodeData` is the 128 bytes after the type hash.
+pub fn hash_input(env: &Env, order: &DepositOrder) -> Result<Bytes, OrderHashError> {
+    if order.deadline > MAX_UINT40 {
+        return Err(OrderHashError::DeadlineAboveUint40);
+    }
+    let mut data = Bytes::new(env);
+    data.append(&type_hash(env).into());
+    data.extend_from_array(&owner_word(&order.owner)?);
+    data.extend_from_array(&uint256_word(order.assets)?);
+    data.extend_from_array(&uint256_word(order.min_shares)?);
+    data.extend_from_array(&u64_word(order.deadline));
+    Ok(data)
+}
+
+/// The owner's 32 bytes: an account's ed25519 key or a contract's hash.
+pub fn owner_word(owner: &Address) -> Result<[u8; 32], OrderHashError> {
+    match owner.to_payload() {
+        Some(AddressPayload::AccountIdPublicKeyEd25519(key)) => Ok(key.to_array()),
+        Some(AddressPayload::ContractIdHash(hash)) => Ok(hash.to_array()),
+        None => Err(OrderHashError::UnknownAddressType),
+    }
+}
+
+/// A non-negative `i128` as a `uint256` word: 16 zero bytes, then its 16 big-endian bytes.
+pub fn uint256_word(value: i128) -> Result<[u8; 32], OrderHashError> {
+    if value < 0 {
+        return Err(OrderHashError::NegativeAmount);
+    }
+    let mut word = [0u8; 32];
+    word[16..].copy_from_slice(&value.to_be_bytes());
+    Ok(word)
+}
+
+/// A `u64` as a 32-byte word: 24 zero bytes, then its 8 big-endian bytes.
+pub fn u64_word(value: u64) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[24..].copy_from_slice(&value.to_be_bytes());
+    word
+}
+```
+
+</CodeGroup>
+
+For an order with the owner `0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20`, assets of 250 × 10^18, `minShares` of 245 × 10^18, and the deadline at 2^40 - 1, the Rust `hashStruct` equals the one Foundry computes, `0x6ca124d7640b0e81d73574108d79840c0c7f9a1a284da7e0d0963f32cf6d772a`. Packed bytes, `abi.encodePacked(owner, assets, minShares, deadline)` with no type hash, are where the widening shows:
+
+```text wrap
+test test::packed_u64_hash_differs ... Foundry encodePacked, uint40 deadline: 101 bytes, deadline at bytes 96 to 100; hash 0x455be99e4e30bac2d19a747e7225682d8b7856a2bc93f38a2ca3a0081c15f899
+Rust, deadline written from the u64 at 8 bytes: 104 bytes, deadline at bytes 96 to 103; hash 0x04d66b165df3ab52c9c5e584f08b1bf2062cca116d087789426b57073fee06d5
+Rust, deadline written in 5 bytes: 101 bytes; hash 0x455be99e4e30bac2d19a747e7225682d8b7856a2bc93f38a2ca3a0081c15f899
+```
+
+## Check that it works {#check}
+
+The best test for signature code uses signatures a real Ethereum tool made, so you know your contract agrees with the wallets, not just with itself. Any tool that signs `personal_sign` messages and EIP-712 typed data will do. We used Foundry's `cast`, and checked its output against viem (both are examples, not recommendations). The key below is the first of Anvil's well-known development keys, which is public, so never send anything real to its address.
+
+```bash
+KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+
+# The address for the key: 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+cast wallet address --private-key $KEY
+
+# An EIP-712 signature over the typed data in withdraw.json
+cast wallet sign --private-key $KEY --data --from-file withdraw.json
+
+# A personal_sign signature over a text message
+cast wallet sign --private-key $KEY "Hello from Stellar"
+```
+
+Then put the signatures in a unit test. The test registers the contract at the address whose ID is the salt in `withdraw.json`, so the domain matches. Here's one test from the suite (`setup()` registers a token, registers the contract with `env.register_at(&Address::from_str(&env, CONTRACT), Withdrawals, (token,))` so that its ID is the salt, and deposits 1000 for `SIGNER`; `sig()` decodes the hex):
+
+```rust
+const CONTRACT: &str = "CBMVQKMSX72OCNDXIRWL2AY3F67UV566IBWA4NPEJ5VJPSPOETUGTJAX";
+const RECIPIENT: &str = "CCLOJ2E65XRR3A5Q7C25ADTO4O4IPMDVWMZDS4T6R4KKSLJAYDOTVOQ5";
+const SIGNER: &str = "f39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+const DEADLINE: u64 = 1798761600;
+const SIG_WITHDRAW: &str = "06420a6568005c485f45dbc69b84307971834a20f155d60ba834bd48d9c1df90127ab5d084d2fc4db0483dd9baf621a541c691f9e1e3636659f627111f4b57841b";
+
+#[test]
+fn same_signature_twice_fails() {
+    let s = setup(); // registers the contract at CONTRACT and deposits 1000 for SIGNER
+    let sg = sig(&s.env, SIG_WITHDRAW);
+    s.client.withdraw(&s.signer, &s.to, &250, &0, &DEADLINE, &sg);
+    let r = s.client.try_withdraw(&s.signer, &s.to, &250, &0, &DEADLINE, &sg);
+    assert_eq!(r, Err(Ok(Error::WrongNonce)));
+}
+```
+
+Here are selected lines of what the suite printed:
+
+```text wrap
+recovered 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266, signer 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
+withdraw(signer, to, 250, nonce 0, deadline 1798761600): Ok(Ok(()))
+the same signed withdrawal again: Err(Ok(WrongNonce))
+amount changed to 251: Err(Ok(WrongSigner))
+recipient changed: Err(Ok(WrongSigner))
+the same signature at another contract: Err(Ok(WrongSigner))
+ledger timestamp deadline + 1: Err(Ok(Expired))
+last byte of r xor 3: recovers 0x2ca232c8d714363f012b471ced22d81ed7357551
+withdraw with that signature: Err(Ok(WrongSigner))
+v = 29: Err(Ok(BadRecoveryId))
+high-s twin: Err(Err(Abort))
+```
+
+The two lines about `r` are the ones to remember: a damaged signature recovered to a perfectly valid-looking address, and only the comparison caught it. The high-`s` twin of the good signature, which `ecrecover` accepts, stopped the call in the host with "ECDSA signature 's' part is not normalized to low form".
+
+The same contract also worked on Testnet. We deployed it with the native XLM token, deposited for the Ethereum address, signed a `Withdraw` with `cast` using the deployed contract's ID as the salt, and submitted it from a third account. The recipient received the XLM, and sending the same signed withdrawal again failed in simulation with `Error(Contract, #2)`, the contract's `WrongNonce`.
+
+## What can go wrong {#troubleshooting}
+
+| You see | What it means, and what to do |
+| --- | --- |
+| `Error(Auth, ExistingValue)`, "nonce already exists for address" | **The entry was used already,** or the signer used its nonce in another entry first. Sign a new entry with a new nonce |
+| `Error(Auth, InvalidInput)`, "signature has expired" | **The ledger is past the entry's expiration ledger.** Sign again with a later one |
+| `Error(Auth, InvalidInput)`, "signature expiration is too late" | **The expiration ledger is further ahead than the network allows** ([`require_auth` implementation details](/docs/learn/fundamentals/contract-development/authorization#require_auth-implementation-details)). Set it closer |
+| `Error(Auth, InvalidAction)`, "Unauthorized function call for address", on a relayed call | **The call doesn't match the entry the user signed.** The relayer changed an argument, the user signed the `deposit` without the token `transfer` under it, or the entry was simulated with the user as the transaction's source. Submit the signed arguments, or simulate again from another account and sign the whole tree |
+| `Error(Crypto, InvalidInput)`, "invalid ECDSA-secp256k1 recovery ID" | **`v` reached the host as 27 or 28.** Subtract 27 first |
+| `Error(Crypto, InvalidInput)`, "ECDSA signature 's' part is not normalized to low form" | **The signature has a high `s`.** Normalize it on the client: `s` becomes `n - s`, and `v` flips between 27 and 28 |
+| `Error(Crypto, InvalidInput)`, "ECDSA-secp256k1 signature recovery failed" | **No public key fits this signature and digest.** The signature is damaged, or it wasn't made over this digest |
+| `Error(Crypto, InvalidInput)`, "invalid ECDSA sinature" (the host's spelling) | **The signature's `r` or `s` is zero, or not below the curve order.** The bytes are damaged, or they aren't `r ‖ s` |
+| The recovered address is wrong, every time | **The contract's digest differs from the wallet's.** Compare the contract's `domain_separator()` with your client's, then check the type string, the field order, and the salt. A `string` field is hashed, not padded |
+| The recovered address is wrong for a `personal_sign` of a hash | **The client signed the hex as text.** Pass the 32 bytes as bytes: `{ raw: hash }` in viem, `getBytes(hash)` in ethers |
+| `Error(Auth, InvalidAction)`, "failed account authentication with error", for a contract account | **The account's `__check_auth` returned an error,** which the diagnostic event shows (`Error(Contract, #1)` is `WrongSigner` in the account above). Check that the user signed this entry's payload, as bytes, with the account's owner key |
+| The order hash differs from the Ethereum side | **The bytes differ.** The deadline was written at 8 bytes in packed bytes, the type string says `uint64` where Solidity says `uint40`, or the bytes came from `to_xdr()`. Write 32-byte words and keep the Solidity type names |
+
+## Where to go next {#next}
+
+- [Authorization for Solidity developers](/docs/learn/migrate/evm/design/authorization) covers `require_auth()`, the signed call tree, and the patterns that replace `msg.sender` checks.
+- [Signing Soroban invocations](/docs/build/guides/transactions/signing-soroban-invocations) shows the client side of authorization entries, including a fee-payer that submits for the user.
+- [Tokens and value](/docs/learn/migrate/evm/design/tokens-and-value) is next if you're porting a protocol that moves assets around.
