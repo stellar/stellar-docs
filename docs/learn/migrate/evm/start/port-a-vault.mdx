@@ -1,0 +1,1407 @@
+---
+title: "Port a Solidity vault to Stellar smart contracts"
+sidebarTitle: "Port a Solidity vault"
+description: "A hands-on tutorial: port a small Solidity vault with onlyOwner, a pause, and deposits to a Stellar smart contract, then test it and make a deposit on Testnet."
+---
+
+Reading about the differences between Solidity and Stellar smart contracts only gets you so far. At some point, you want to take a contract you understand and move it over yourself. That's what we'll do here.
+
+We'll start with a small Solidity vault: it has an owner, a pause switch, and deposits and withdrawals of one token, credited one share per token. It's built on OpenZeppelin's `Ownable`, `Pausable`, and `ReentrancyGuardTransient`, so it should look pretty familiar. By the end of this tutorial, you'll have:
+
+- the Solidity vault and its Foundry tests, passing,
+- a Rust port of the same vault, with a test suite that also covers the things that are new on Stellar,
+- the port deployed on Testnet, with a real deposit in it.
+
+Along the way, three things change, and you'll run into them in nearly every port you do. A fourth thing stays the same, which is good news:
+
+- **There's no `msg.sender`.** A function takes the acting address as an argument, and calls `require_auth()` on it.
+- **Every stored value has a storage type and a lifetime.** You decide how long each piece of data lives, and who pays to keep it.
+- **There's no `approve` step.** The user signs the deposit and the token transfer inside it together, in one transaction.
+- **The constructor still runs as part of the deployment,** just like in Solidity, so there's no separate `initialize` call to protect.
+
+If Stellar accounts and transactions are completely new to you, it's worth skimming [Stellar for EVM developers](/docs/learn/migrate/evm/start/platform#accounts) first. We'll link back to it where it matters.
+
+## Before you start {#prerequisites}
+
+You'll need:
+
+- **Rust, the `wasm32v1-none` target, and the Stellar CLI.** The [setup guide](/docs/build/smart-contracts/getting-started/setup) walks through all three.
+- **Foundry,** for the Solidity side. If you already have a working `forge`, you're set.
+- **A little patience for the first Rust build,** which downloads and compiles the SDK. After that, builds take seconds.
+
+If you're on Stellar CLI 30.1, you'll also see a warning about `settings.dotenv_parent_resolution` before each command until you set it in your config. It doesn't affect anything in this tutorial, so we've left it out of the output below.
+
+The Rust project we'll create uses soroban-sdk 30, which is what `stellar contract init` sets up today. If you start from an older project, check its `Cargo.toml` first: the code below uses `#[contractevent]` and `__constructor`, which older SDKs don't have.
+
+## Set up both projects {#get-the-code}
+
+Make a folder for the tutorial, and create a Foundry project and a Stellar smart contract project side by side inside it:
+
+```bash
+mkdir vault-port && cd vault-port
+forge init owned-vault
+cd owned-vault
+forge install OpenZeppelin/openzeppelin-contracts@v5.7.0
+cd ..
+stellar contract init port-a-vault --name vault
+```
+
+`forge init` gives you a project with forge-std already installed, and `forge install` adds OpenZeppelin Contracts 5.7.0, the release this tutorial uses. Foundry works out the `@openzeppelin/contracts/` remapping on its own, so there's nothing to add to `foundry.toml`.
+
+`stellar contract init` creates a Cargo workspace in `port-a-vault/`, with one contract crate in `contracts/vault/`. Both projects come with a sample contract, and we won't need either one:
+
+```bash
+rm owned-vault/src/Counter.sol owned-vault/test/Counter.t.sol owned-vault/script/Counter.s.sol
+rm port-a-vault/contracts/vault/src/lib.rs port-a-vault/contracts/vault/src/test.rs
+```
+
+By the end, the Rust side will hold five files in `port-a-vault/contracts/vault/src/`: `storage.rs`, `access.rs`, `errors.rs`, `lib.rs`, and `test.rs`. We'll write one or two per step.
+
+## The Solidity vault {#solidity-vault}
+
+Here's the contract we're porting. Save it as `owned-vault/src/OwnedVault.sol`:
+
+```solidity title="owned-vault/src/OwnedVault.sol"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
+
+/// An owner, a pause, and deposits of one token, credited one share per token.
+contract OwnedVault is Ownable, Pausable, ReentrancyGuardTransient {
+    using SafeERC20 for IERC20;
+
+    // Inherited: Ownable's `address private _owner;` and Pausable's `bool private _paused;`.
+    IERC20 public immutable token;
+    uint256 public totalShares;
+    mapping(address => uint256) public shares;
+
+    event Deposit(address indexed user, uint256 amount);
+    event Withdraw(address indexed user, uint256 shares);
+
+    error NotEnoughShares();
+    error InvalidAmount();
+
+    constructor(IERC20 token_, address owner_) Ownable(owner_) {
+        token = token_;
+    }
+
+    /// Pulls `amount` from the caller, who must have approved the vault first.
+    function deposit(uint256 amount) external whenNotPaused nonReentrant {
+        if (amount == 0) revert InvalidAmount();
+        token.safeTransferFrom(msg.sender, address(this), amount);
+        shares[msg.sender] += amount;
+        totalShares += amount;
+        emit Deposit(msg.sender, amount);
+    }
+
+    /// Burns `amount` of the caller's shares and pays the same amount back.
+    function withdraw(uint256 amount) external whenNotPaused nonReentrant {
+        if (amount == 0) revert InvalidAmount();
+        if (amount > shares[msg.sender]) revert NotEnoughShares();
+        shares[msg.sender] -= amount;
+        totalShares -= amount;
+        token.safeTransfer(msg.sender, amount);
+        emit Withdraw(msg.sender, amount);
+    }
+
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    function unpause() external onlyOwner {
+        _unpause();
+    }
+}
+```
+
+It's short, but the three contracts it inherits from each bring state and behavior of their own, and the port has to decide what happens to every piece of it:
+
+- `Ownable` keeps the owner in a private `_owner`. Its `onlyOwner` modifier reverts with `OwnableUnauthorizedAccount(account)` for anyone else. It also gives the vault public `transferOwnership` and `renounceOwnership` functions.
+- `Pausable` keeps a private `_paused` flag. `whenNotPaused` reverts with `EnforcedPause()` while it's set, and `_pause` and `_unpause` emit `Paused(account)` and `Unpaused(account)`.
+- `ReentrancyGuardTransient` keeps its lock in [transient storage](https://eips.ethereum.org/EIPS/eip-1153), which is cleared at the end of every transaction. (In OpenZeppelin Contracts 5.7.0, the storage-based `ReentrancyGuard` is marked deprecated, to be replaced by this variant in 6.0.)
+
+Since `deposit` pulls tokens with `transferFrom`, a user has to `approve` the vault before they can deposit. Keep that in mind; it's one of the things that disappears in the port.
+
+Now for the tests. These cover a deposit after `approve`, a withdrawal, a withdrawal of more than you hold, the pause blocking both, a non-owner trying to pause, and a zero amount. The test token is a plain OpenZeppelin `ERC20`, and forge-std's `deal` hands the user their starting balance.
+
+<Accordion title="owned-vault/test/OwnedVault.t.sol">
+
+```solidity title="owned-vault/test/OwnedVault.t.sol"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {Test} from "forge-std/Test.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {OwnedVault} from "../src/OwnedVault.sol";
+
+contract TestToken is ERC20 {
+    constructor() ERC20("Test", "TST") {}
+}
+
+contract OwnedVaultTest is Test {
+    TestToken token;
+    OwnedVault vault;
+    address owner = makeAddr("owner");
+    address user = makeAddr("user");
+
+    event Deposit(address indexed user, uint256 amount);
+
+    function setUp() public {
+        token = new TestToken();
+        vault = new OwnedVault(token, owner);
+        deal(address(token), user, 1000);
+    }
+
+    function _deposit(uint256 amount) internal {
+        vm.startPrank(user);
+        token.approve(address(vault), amount);
+        vault.deposit(amount);
+        vm.stopPrank();
+    }
+
+    function test_DepositAfterApprove() public {
+        vm.prank(user);
+        token.approve(address(vault), 1000);
+
+        vm.expectEmit(address(vault));
+        emit Deposit(user, 1000);
+        vm.prank(user);
+        vault.deposit(1000);
+
+        assertEq(vault.shares(user), 1000);
+        assertEq(vault.totalShares(), 1000);
+        assertEq(token.balanceOf(user), 0);
+        assertEq(token.balanceOf(address(vault)), 1000);
+    }
+
+    function test_WithdrawPaysBack() public {
+        _deposit(1000);
+
+        vm.prank(user);
+        vault.withdraw(400);
+
+        assertEq(vault.shares(user), 600);
+        assertEq(vault.totalShares(), 600);
+        assertEq(token.balanceOf(user), 400);
+        assertEq(token.balanceOf(address(vault)), 600);
+    }
+
+    function test_WithdrawMoreThanHeldReverts() public {
+        _deposit(1000);
+
+        vm.prank(user);
+        vm.expectRevert(OwnedVault.NotEnoughShares.selector);
+        vault.withdraw(1001);
+    }
+
+    function test_PauseBlocksDepositAndWithdraw() public {
+        _deposit(500);
+        vm.prank(owner);
+        vault.pause();
+
+        vm.prank(user);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        vault.deposit(500);
+
+        vm.prank(user);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        vault.withdraw(500);
+
+        vm.prank(owner);
+        vault.unpause();
+        _deposit(500);
+        assertEq(vault.shares(user), 1000);
+    }
+
+    function test_NonOwnerCannotPause() public {
+        vm.prank(user);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, user));
+        vault.pause();
+    }
+
+    function test_ZeroAmountReverts() public {
+        vm.prank(user);
+        vm.expectRevert(OwnedVault.InvalidAmount.selector);
+        vault.deposit(0);
+
+        vm.prank(user);
+        vm.expectRevert(OwnedVault.InvalidAmount.selector);
+        vault.withdraw(0);
+    }
+}
+```
+
+</Accordion>
+
+**Check it worked:** run the suite from the Foundry project.
+
+```bash
+cd owned-vault
+forge test
+cd ..
+```
+
+You should see all six tests pass. Your gas numbers and timings may differ a little, depending on your Foundry and compiler versions:
+
+```text
+Ran 6 tests for test/OwnedVault.t.sol:OwnedVaultTest
+[PASS] test_DepositAfterApprove() (gas: 108843)
+[PASS] test_NonOwnerCannotPause() (gas: 14216)
+[PASS] test_PauseBlocksDepositAndWithdraw() (gas: 137876)
+[PASS] test_WithdrawMoreThanHeldReverts() (gas: 102328)
+[PASS] test_WithdrawPaysBack() (gas: 120339)
+[PASS] test_ZeroAmountReverts() (gas: 19570)
+Suite result: ok. 6 passed; 0 failed; 0 skipped; finished in 9.89ms (3.95ms CPU time)
+```
+
+That's our starting point. Let's port it.
+
+## Step 1: State variables to storage types and lifetimes {#step-storage}
+
+On Stellar, a contract doesn't have numbered storage slots. It keeps each value in a _ledger entry_, a key-value record with one of three storage types: persistent, temporary, or instance. Every entry also has a lifetime, counted in ledgers. (A ledger is Stellar's version of a block, and one closes [about every five seconds](/docs/networks/resource-limits-fees#lifetimes).) When a persistent or instance entry's lifetime runs out, it's archived, and a later transaction that needs it has to restore it first. [Simulation](/docs/learn/migrate/evm/start/platform#transaction), the dry run you do before sending a transaction, takes care of that for you. A temporary entry, on the other hand, is deleted for good when its time is up.
+
+Here's where the vault's state goes:
+
+- **The token, the owner, the pause flag, and the share total go in instance storage.** Instance storage is a single entry that holds all four values, with one shared lifetime. Every call needs this configuration anyway, and extending the instance also extends the contract's code.
+- **Each user's shares go in their own persistent entry,** under the key `DataKey::Shares(user)`. That's the usual way to port a `mapping`: one entry per key, using an enum variant that carries the key.
+- **Nothing goes in temporary storage.** Nothing in this vault has a natural deadline.
+
+Create `port-a-vault/contracts/vault/src/storage.rs` with the storage keys and the functions that read and write them:
+
+```rust title="port-a-vault/contracts/vault/src/storage.rs"
+use soroban_sdk::{contracttype, Address, Env};
+
+/// Ledgers in one day, at about five seconds a ledger.
+pub const DAY: u32 = 17_280;
+/// The instance is extended to the longest lifetime once 30 days of it have passed.
+pub const INSTANCE_GAP: u32 = 30 * DAY;
+/// A user's record is extended when 23 days or less of its lifetime remain...
+pub const RECORD_THRESHOLD: u32 = 23 * DAY;
+/// ...back to 30 days.
+pub const RECORD_EXTEND_TO: u32 = 30 * DAY;
+
+#[contracttype]
+#[derive(Clone)]
+pub enum DataKey {
+    /// Instance. Solidity: `IERC20 public immutable token`.
+    Token,
+    /// Instance. Solidity: `Ownable`'s `_owner`.
+    Owner,
+    /// Instance. Solidity: `Pausable`'s `_paused`.
+    Paused,
+    /// Instance. Solidity: `uint256 public totalShares`.
+    TotalShares,
+    /// Persistent, one entry per user. Solidity: `mapping(address => uint256) public shares`.
+    Shares(Address),
+}
+
+/// Called by every function: extends the instance (and the contract's code with it) to the
+/// longest lifetime the network allows, once 30 days of it have passed.
+pub fn extend_instance(env: &Env) {
+    let max = env.storage().max_ttl();
+    env.storage()
+        .instance()
+        .extend_ttl(max.saturating_sub(INSTANCE_GAP), max);
+}
+
+/// A user's shares. A missing record reads as 0, just like an unset `mapping` value.
+pub fn read_shares(env: &Env, user: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Shares(user.clone()))
+        .unwrap_or(0)
+}
+
+/// Writes a user's shares, then applies the per-user lifetime policy to the record.
+pub fn write_shares(env: &Env, user: &Address, shares: i128) {
+    let key = DataKey::Shares(user.clone());
+    env.storage().persistent().set(&key, &shares);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, RECORD_THRESHOLD, RECORD_EXTEND_TO);
+}
+
+pub fn read_total_shares(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::TotalShares)
+        .unwrap_or(0)
+}
+
+pub fn write_total_shares(env: &Env, total: i128) {
+    env.storage().instance().set(&DataKey::TotalShares, &total);
+}
+
+pub fn read_token(env: &Env) -> Address {
+    env.storage().instance().get(&DataKey::Token).unwrap()
+}
+
+pub fn read_owner(env: &Env) -> Address {
+    env.storage().instance().get(&DataKey::Owner).unwrap()
+}
+
+pub fn read_paused(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
+}
+```
+
+The `uint256` values became `i128`. That's the type the [token interface](/docs/tokens/token-interface) uses for amounts, so the vault's shares match the token's amounts one for one. (We'll come back to the fact that an `i128` can be negative in [step 3](#negative-amounts).)
+
+The `immutable` token becomes a value the constructor writes to instance storage, along with the owner and the starting state. Here they are side by side. The Rust constructor goes in `lib.rs`, which we'll put together in [step 5](#build):
+
+<CodeGroup>
+
+```solidity Solidity
+constructor(IERC20 token_, address owner_) Ownable(owner_) {
+    token = token_;
+}
+```
+
+```rust Rust
+/// Runs once, as part of the deployment. Solidity: the constructor and `Ownable(owner_)`.
+pub fn __constructor(env: Env, token: Address, owner: Address) {
+    let instance = env.storage().instance();
+    instance.set(&DataKey::Token, &token);
+    instance.set(&DataKey::Owner, &owner);
+    instance.set(&DataKey::Paused, &false);
+    instance.set(&DataKey::TotalShares, &0_i128);
+    extend_instance(&env);
+}
+```
+
+</CodeGroup>
+
+### Lifetime policies {#lifetime-policies}
+
+Nothing extends an entry's lifetime automatically, not even reading or writing it. So the vault needs a plan, and it gets one in two parts. Both are our own choices, not network rules:
+
+- **The instance policy.** Every function calls `extend_instance`, which extends the instance (and the contract's code) to `max_ttl()` once 30 days of that have passed. `max_ttl()` is the longest lifetime an extension can give right now, one ledger less than the network's [maximum entry lifetime](/docs/networks/resource-limits-fees#lifetimes). The storage strategies guide explains [why configuration gets the long policy](/docs/build/guides/storage/storage-strategies#default-policies).
+- **The per-user policy.** `write_shares` extends the user's record back to 30 days whenever 23 days or less remain, so the call that changes a record is also the one that pays to keep it. This is the same plan, with the same numbers, as [a plan for per-user data](/docs/learn/migrate/evm/design/storage#per-user-policy) on the storage page, which walks through how it plays out and what it costs.
+
+`extend_ttl(threshold, extend_to)` does nothing while the remaining lifetime is above `threshold`. A brand-new record starts with the network's minimum lifetime, which on mainnet is about 120 days, so the per-user policy doesn't kick in until the record has been around for a while. (On Testnet, the minimum is only about 7 days, so the very first deposit extends the record to 30 days, and pays the rent for them.)
+
+A record that nobody touches still expires eventually. Once it's archived, simulation adds it to the restore list of the user's next transaction, and their shares are all still there. If you'd rather not leave that to chance, [Keep your contract's data alive](/docs/build/guides/archival/keep-data-alive#what-to-extend) shows how to extend entries from outside the contract.
+
+What about `ReentrancyGuardTransient`'s lock? It has no counterpart, because the vault doesn't need it. The host refuses any call into a contract that's already on the call stack, so there's no way back into `withdraw` while it's running. [Reentrancy](/docs/learn/migrate/evm/design/call-patterns#re-entry) has the details.
+
+## Step 2: msg.sender, onlyOwner, and whenNotPaused {#step-auth}
+
+There's no `msg.sender` on Stellar. Instead, `deposit` and `withdraw` take the user's address as their first argument, and call `user.require_auth()` on it. That check confirms the user authorized this exact contract call, with all of its arguments. The authorization travels with the transaction as a signed tree of calls, and [The signed call tree](/docs/learn/migrate/evm/design/authorization#signed-call-tree) explains how it's built.
+
+That makes `require_auth()` the line that matters most in this whole port. Without it, `withdraw` would happily burn anyone's shares for anyone who asked.
+
+Modifiers don't exist in Rust either, so each one becomes a plain function, called at the top of every function that carried it. Create `port-a-vault/contracts/vault/src/access.rs`:
+
+```rust title="port-a-vault/contracts/vault/src/access.rs"
+//! Each Solidity modifier becomes a check, called at the top of every function that carried it.
+//!
+//! | Solidity modifier | Functions that carried it | Rust check                      |
+//! |-------------------|---------------------------|---------------------------------|
+//! | `onlyOwner`       | `pause`, `unpause`        | `require_owner`                 |
+//! | `whenNotPaused`   | `deposit`, `withdraw`     | `require_not_paused`            |
+//! | `nonReentrant`    | `deposit`, `withdraw`     | None: the host refuses re-entry |
+
+use soroban_sdk::Env;
+
+use crate::errors::Error;
+use crate::storage::{read_owner, read_paused};
+
+/// `onlyOwner`: the stored owner must have authorized this call.
+pub fn require_owner(env: &Env) {
+    read_owner(env).require_auth();
+}
+
+/// `whenNotPaused`: fails with the vault's `Paused` error while the vault is paused.
+pub fn require_not_paused(env: &Env) -> Result<(), Error> {
+    if read_paused(env) {
+        return Err(Error::Paused);
+    }
+    Ok(())
+}
+```
+
+Here's how that looks at the top of each function:
+
+<CodeGroup>
+
+```solidity Solidity
+function deposit(uint256 amount) external whenNotPaused nonReentrant {
+    if (amount == 0) revert InvalidAmount();
+    token.safeTransferFrom(msg.sender, address(this), amount);
+    // ...
+}
+
+function pause() external onlyOwner {
+    _pause();
+}
+```
+
+```rust Rust
+pub fn deposit(env: Env, user: Address, amount: i128) -> Result<(), Error> {
+    user.require_auth();
+    require_not_paused(&env)?;
+    require_positive(amount)?;
+    // ...
+}
+
+pub fn pause(env: Env) {
+    require_owner(&env);
+    env.storage().instance().set(&DataKey::Paused, &true);
+    // ...
+}
+```
+
+</CodeGroup>
+
+The table at the top of `access.rs` isn't just decoration. A modifier you forget to port still compiles, and nothing at build time will notice. Listing every function that carried each modifier, and then testing each one, is a cheap way to make sure nothing slips through. We'll write those tests in [step 6](#test-ports).
+
+A few smaller differences are worth knowing about:
+
+- `deposit` checks the user, and then the token's `transfer` checks the same user again. That's fine: the two checks happen in different contract calls, so they don't trip the rule about [checking the same address twice](/docs/learn/migrate/evm/design/authorization#duplicate-authorization).
+- `Pausable` puts `whenNotPaused` on `_pause` and `whenPaused` on `_unpause`, so pausing twice reverts in Solidity. The port's `pause` and `unpause` accept a repeated call, and emit their event again.
+- The port has no `transferOwnership` or `renounceOwnership`, so its owner is fixed for good, and it never emits `Ownable`'s `OwnershipTransferred` event, which the Solidity constructor emits once at deployment. That keeps the tutorial short. If your contract needs them, `transferOwnership` is a stored-address update behind `require_owner`. `renounceOwnership` is different, because Stellar has no zero-address convention: you remove the stored owner instead, and `read_owner` and the `owner` getter have to handle the missing value. [OpenZeppelin Contracts](/docs/learn/migrate/evm/lookup/solidity-constructs#openzeppelin) maps `Ownable` and `Pausable` to OpenZeppelin's Stellar library.
+
+[msg.sender and require_auth](/docs/learn/migrate/evm/design/authorization#msg-sender) covers the rule in more depth, and [Modifiers](/docs/learn/migrate/evm/lookup/solidity-constructs#modifiers) maps the other modifiers you're likely to meet.
+
+## Step 3: transferFrom and the payout {#step-token}
+
+On Ethereum, a contract pulls ERC-20 tokens with `transferFrom`, after the holder has called `approve` (or signed a permit, if the token supports [ERC-2612](/docs/learn/migrate/evm/standards/erc-2612)). That `approve` is usually a transaction of its own. (A wallet that batches calls can send it together with the deposit, but the allowance is still a separate step, and any amount you approved and didn't use stays approved.)
+
+The Rust `deposit` skips all of that. It calls the token's `transfer(user, vault, amount)` directly. The user's one authorization covers both the vault's `deposit` and the `transfer` inside it, amount included, so the token sees that the user agreed to this exact transfer. There's no allowance to set up, and none left over afterward.
+
+`withdraw` pays out with `transfer(vault, user, shares)`. The vault is the direct caller of that `transfer`, and a contract automatically authorizes the calls it makes itself, so there's nothing for anyone to sign.
+
+<CodeGroup>
+
+```solidity Solidity
+/// Pulls `amount` from the caller, who must have approved the vault first.
+function deposit(uint256 amount) external whenNotPaused nonReentrant {
+    if (amount == 0) revert InvalidAmount();
+    token.safeTransferFrom(msg.sender, address(this), amount);
+    shares[msg.sender] += amount;
+    totalShares += amount;
+    emit Deposit(msg.sender, amount);
+}
+
+/// Burns `amount` of the caller's shares and pays the same amount back.
+function withdraw(uint256 amount) external whenNotPaused nonReentrant {
+    if (amount == 0) revert InvalidAmount();
+    if (amount > shares[msg.sender]) revert NotEnoughShares();
+    shares[msg.sender] -= amount;
+    totalShares -= amount;
+    token.safeTransfer(msg.sender, amount);
+    emit Withdraw(msg.sender, amount);
+}
+```
+
+```rust Rust
+/// Pulls `amount` of the token from `user` and credits the same number of shares. The user's
+/// one authorization covers this call and the token `transfer` inside it.
+pub fn deposit(env: Env, user: Address, amount: i128) -> Result<(), Error> {
+    user.require_auth();
+    require_not_paused(&env)?;
+    require_positive(amount)?;
+
+    let vault = env.current_contract_address();
+    token::TokenClient::new(&env, &read_token(&env)).transfer(&user, &vault, &amount);
+
+    write_shares(&env, &user, read_shares(&env, &user) + amount);
+    write_total_shares(&env, read_total_shares(&env) + amount);
+    extend_instance(&env);
+    Deposit { user, amount }.publish(&env);
+    Ok(())
+}
+
+/// Burns `shares` of `user`'s shares and pays the same amount of the token back. The vault
+/// authorizes its own `transfer` as the direct caller, with no signature.
+pub fn withdraw(env: Env, user: Address, shares: i128) -> Result<(), Error> {
+    user.require_auth();
+    require_not_paused(&env)?;
+    require_positive(shares)?;
+
+    let held = read_shares(&env, &user);
+    if shares > held {
+        return Err(Error::NotEnoughShares);
+    }
+    write_shares(&env, &user, held - shares);
+    write_total_shares(&env, read_total_shares(&env) - shares);
+    extend_instance(&env);
+
+    let vault = env.current_contract_address();
+    token::TokenClient::new(&env, &read_token(&env)).transfer(&vault, &user, &shares);
+    Withdraw { user, shares }.publish(&env);
+    Ok(())
+}
+```
+
+</CodeGroup>
+
+You might notice there's no `SafeERC20` equivalent. You don't need one. `SafeERC20` exists because some ERC-20 tokens report a failed transfer by returning `false` instead of reverting, and others return no value at all, which a plain `IERC20` call can't decode. The Stellar token interface's `transfer` has no return value to check: a token that can't make the transfer fails the call, and the whole `deposit` or `withdraw` fails with it.
+
+[approve and transferFrom](/docs/learn/migrate/evm/design/authorization#approve-transferfrom) goes deeper on the pull pattern.
+
+### Amounts of zero or less {#negative-amounts}
+
+Amounts in the token interface, and in the [Stellar Asset Contract](/docs/tokens/stellar-asset-contract) (the token contract built into the network, which we'll use on Testnet), are `i128`. Unlike a `uint256`, an `i128` can be negative, and that's an easy thing to overlook when you port a contract that relied on the type to rule it out.
+
+The vault checks every amount at the top of each function that takes one, and fails with its own error. That way, a caller always gets an error code the vault defines, rather than whatever the token happens to do with a negative number. This function goes in `lib.rs`, too:
+
+```rust
+/// `uint256` amounts become `i128`, which can be negative: refuse zero and below.
+fn require_positive(amount: i128) -> Result<(), Error> {
+    if amount <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    Ok(())
+}
+```
+
+### Balances and payouts {#balances-payouts}
+
+The vault keeps its own total of shares, and never treats its token balance as the record of who deposited what. That matters, because anyone can send tokens to the vault's address without calling it. Since the vault credits exactly one share per token, and never prices shares from its balance, there's no exchange rate to round and no way for a donation to change what anyone's shares are worth. (Tokens sent that way are simply stuck, though: the vault has no function to recover them, in either version.)
+
+If your vault _does_ price its shares, as an ERC-4626 vault does, you'll need to think about [rounding](/docs/learn/migrate/evm/standards/erc-4626#rounding) and the [inflation attack](/docs/learn/migrate/evm/standards/erc-4626#inflation-attack), and [Porting Solidity math](/docs/learn/migrate/evm/lookup/porting-solidity-math#muldiv) covers the `mulDiv` side of it.
+
+A payout can also fail because of the recipient. A transfer to an account the vault doesn't control can fail because of that account's state, and then it fails the whole `withdraw`. [Tokens and value](/docs/learn/migrate/evm/design/tokens-and-value#payouts) lists when that happens, and how to design around it.
+
+## Step 4: Errors and events {#step-errors-events}
+
+The vault's custom errors become one `#[contracterror]` enum of `u32` codes, which functions return as `Err`. A caller sees each one as `Error(Contract, #n)`, where `n` is the number you gave it. Only the code reaches the caller, so there's no room for the arguments a Solidity custom error can carry. `Pausable`'s `EnforcedPause()` becomes the vault's own `Paused`.
+
+Each event becomes a `#[contractevent]` struct, which you emit with `publish`. Fields marked `#[topic]` become topics, and the rest become the event's data. By default, the first topic is the event's name in snake case (`deposit` for `Deposit`), where Solidity would put the hash of the event's signature, followed by the `#[topic]` fields in order. Our suggestion: put whatever an indexer will filter by, here the user, in a `#[topic]` field, just like you'd mark it `indexed` in Solidity.
+
+Create `port-a-vault/contracts/vault/src/errors.rs`:
+
+```rust title="port-a-vault/contracts/vault/src/errors.rs"
+use soroban_sdk::{contracterror, contractevent, Address};
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    /// Solidity: `Pausable`'s `EnforcedPause()`.
+    Paused = 1,
+    /// Solidity: `error NotEnoughShares()`.
+    NotEnoughShares = 2,
+    /// Solidity: `error InvalidAmount()`.
+    InvalidAmount = 3,
+}
+
+/// Solidity: `event Deposit(address indexed user, uint256 amount)`.
+#[contractevent]
+pub struct Deposit {
+    #[topic]
+    pub user: Address,
+    pub amount: i128,
+}
+
+/// Solidity: `event Withdraw(address indexed user, uint256 shares)`.
+#[contractevent]
+pub struct Withdraw {
+    #[topic]
+    pub user: Address,
+    pub shares: i128,
+}
+
+/// Solidity: `Pausable`'s `event Paused(address account)`.
+#[contractevent]
+pub struct Paused {
+    pub account: Address,
+}
+
+/// Solidity: `Pausable`'s `event Unpaused(address account)`.
+#[contractevent]
+pub struct Unpaused {
+    pub account: Address,
+}
+```
+
+The owner check isn't in that enum. When `require_owner` fails, it fails as an authorization error, `Error(Auth, InvalidAction)`, not as a contract error with a code of its own.
+
+[Events and errors](/docs/learn/migrate/evm/lookup/solidity-constructs#events-errors) maps the rest of Solidity's error and event constructs, and [events built for indexers](/docs/data/indexers/coming-from-the-graph#events-for-indexers) covers how an indexer reads them.
+
+## Step 5: Put it together and build {#build}
+
+Everything we've written so far comes together in `lib.rs`: the constructor, the four functions from the Solidity vault, and a read-only getter for each public value (Solidity generated `token`, `totalShares`, and `shares` for you, and OpenZeppelin wrote `owner()` and `paused()`; here we write all five). Create `port-a-vault/contracts/vault/src/lib.rs`:
+
+```rust title="port-a-vault/contracts/vault/src/lib.rs"
+#![no_std]
+
+mod access;
+mod errors;
+mod storage;
+
+use soroban_sdk::{contract, contractimpl, token, Address, Env};
+
+use access::{require_not_paused, require_owner};
+pub use errors::{Deposit, Error, Paused, Unpaused, Withdraw};
+use storage::{
+    extend_instance, read_owner, read_paused, read_shares, read_token, read_total_shares,
+    write_shares, write_total_shares,
+};
+pub use storage::DataKey;
+
+#[contract]
+pub struct Vault;
+
+#[contractimpl]
+impl Vault {
+    /// Runs once, as part of the deployment. Solidity: the constructor and `Ownable(owner_)`.
+    pub fn __constructor(env: Env, token: Address, owner: Address) {
+        let instance = env.storage().instance();
+        instance.set(&DataKey::Token, &token);
+        instance.set(&DataKey::Owner, &owner);
+        instance.set(&DataKey::Paused, &false);
+        instance.set(&DataKey::TotalShares, &0_i128);
+        extend_instance(&env);
+    }
+
+    /// Pulls `amount` of the token from `user` and credits the same number of shares. The user's
+    /// one authorization covers this call and the token `transfer` inside it.
+    pub fn deposit(env: Env, user: Address, amount: i128) -> Result<(), Error> {
+        user.require_auth();
+        require_not_paused(&env)?;
+        require_positive(amount)?;
+
+        let vault = env.current_contract_address();
+        token::TokenClient::new(&env, &read_token(&env)).transfer(&user, &vault, &amount);
+
+        write_shares(&env, &user, read_shares(&env, &user) + amount);
+        write_total_shares(&env, read_total_shares(&env) + amount);
+        extend_instance(&env);
+        Deposit { user, amount }.publish(&env);
+        Ok(())
+    }
+
+    /// Burns `shares` of `user`'s shares and pays the same amount of the token back. The vault
+    /// authorizes its own `transfer` as the direct caller, with no signature.
+    pub fn withdraw(env: Env, user: Address, shares: i128) -> Result<(), Error> {
+        user.require_auth();
+        require_not_paused(&env)?;
+        require_positive(shares)?;
+
+        let held = read_shares(&env, &user);
+        if shares > held {
+            return Err(Error::NotEnoughShares);
+        }
+        write_shares(&env, &user, held - shares);
+        write_total_shares(&env, read_total_shares(&env) - shares);
+        extend_instance(&env);
+
+        let vault = env.current_contract_address();
+        token::TokenClient::new(&env, &read_token(&env)).transfer(&vault, &user, &shares);
+        Withdraw { user, shares }.publish(&env);
+        Ok(())
+    }
+
+    pub fn pause(env: Env) {
+        require_owner(&env);
+        env.storage().instance().set(&DataKey::Paused, &true);
+        extend_instance(&env);
+        Paused {
+            account: read_owner(&env),
+        }
+        .publish(&env);
+    }
+
+    pub fn unpause(env: Env) {
+        require_owner(&env);
+        env.storage().instance().set(&DataKey::Paused, &false);
+        extend_instance(&env);
+        Unpaused {
+            account: read_owner(&env),
+        }
+        .publish(&env);
+    }
+
+    pub fn shares(env: Env, user: Address) -> i128 {
+        extend_instance(&env);
+        read_shares(&env, &user)
+    }
+
+    pub fn total_shares(env: Env) -> i128 {
+        extend_instance(&env);
+        read_total_shares(&env)
+    }
+
+    pub fn owner(env: Env) -> Address {
+        extend_instance(&env);
+        read_owner(&env)
+    }
+
+    pub fn paused(env: Env) -> bool {
+        extend_instance(&env);
+        read_paused(&env)
+    }
+
+    pub fn token(env: Env) -> Address {
+        extend_instance(&env);
+        read_token(&env)
+    }
+}
+
+/// `uint256` amounts become `i128`, which can be negative: refuse zero and below.
+fn require_positive(amount: i128) -> Result<(), Error> {
+    if amount <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod test;
+```
+
+The `mod test;` line at the bottom points at `test.rs`, which we'll write next. Create an empty one for now, so the build can find it:
+
+```bash
+cd port-a-vault
+touch contracts/vault/src/test.rs
+```
+
+One more thing before you build: the workspace's release profile turns on `overflow-checks`, so if `read_shares(..) + amount` ever overflowed an `i128`, the call would fail rather than wrap around. That's the same protection Solidity 0.8 gives you by default.
+
+**Check it worked:** build the contract from the `port-a-vault` folder.
+
+```bash
+stellar contract build
+```
+
+The build ends with a summary like this one. Your hash will differ if anything in your code or toolchain differs from ours, but you should see the same ten functions:
+
+```text
+ℹ️  Build Summary:
+    Wasm File: target/wasm32v1-none/release/vault.wasm (4928 bytes optimized (original size was 6008 bytes))
+    Wasm Hash: 407c5bc6137c69bc11e6db9e5cdb55df289a2d601f778ff2ee9acc18de1ccba9
+    Wasm Size: 4928 bytes optimized (original size was 6008 bytes)
+    Exported Functions: 10 found
+      • __constructor
+      • deposit
+      • owner
+      • pause
+      • paused
+      • shares
+      • token
+      • total_shares
+      • unpause
+      • withdraw
+✅ Build Complete
+```
+
+## Step 6: Tests {#tests}
+
+The Foundry tests port over one for one, and then we'll add a few that only make sense on Stellar. Contract tests are ordinary Rust tests, run with `cargo test`. Each one creates its own `Env` (the test version of the network) and registers the contracts it needs.
+
+### Setup and helpers {#test-setup}
+
+Open `contracts/vault/src/test.rs` and start it with the imports, a setup function, and a few helpers. The setup registers a Stellar Asset Contract as the token and mints the user 1,000 of it, which takes the place of forge-std's `deal`.
+
+```rust title="port-a-vault/contracts/vault/src/test.rs"
+extern crate std;
+
+use super::*;
+use soroban_sdk::testutils::storage::Persistent as _;
+use soroban_sdk::testutils::{
+    Address as _, AuthorizedFunction, AuthorizedInvocation, Events as _, Ledger as _, MockAuth,
+    MockAuthInvoke,
+};
+use soroban_sdk::token::{StellarAssetClient, TokenClient};
+use soroban_sdk::{Event, IntoVal, Symbol};
+
+struct Setup<'a> {
+    env: Env,
+    token: TokenClient<'a>,
+    vault: VaultClient<'a>,
+    owner: Address,
+    user: Address,
+}
+
+/// Foundry's `setUp()`: a token, the vault deployed with the token and an owner, and 1,000 tokens
+/// minted to the user (forge-std's `deal`). Pass `wasm` to register the compiled contract instead
+/// of the native Rust one.
+fn setup_with<'a>(env: Env, wasm: Option<&[u8]>) -> Setup<'a> {
+    let issuer = Address::generate(&env);
+    let token = env.register_stellar_asset_contract_v2(issuer).address();
+    let owner = Address::generate(&env);
+    let vault = match wasm {
+        Some(wasm) => env.register(wasm, (&token, &owner)),
+        None => env.register(Vault, (&token, &owner)),
+    };
+    let user = Address::generate(&env);
+    StellarAssetClient::new(&env, &token)
+        .mock_all_auths()
+        .mint(&user, &1000);
+    Setup {
+        token: TokenClient::new(&env, &token),
+        vault: VaultClient::new(&env, &vault),
+        env,
+        owner,
+        user,
+    }
+}
+
+fn setup<'a>() -> Setup<'a> {
+    setup_with(Env::default(), None)
+}
+
+/// Deposits `amount` for the user, supplying by hand the one entry the user signs: the vault's
+/// `deposit`, with the token's `transfer` under it.
+fn try_deposit(
+    s: &Setup,
+    amount: i128,
+) -> Result<Result<(), soroban_sdk::ConversionError>, Result<Error, soroban_sdk::InvokeError>> {
+    let transfer = [MockAuthInvoke {
+        contract: &s.token.address,
+        fn_name: "transfer",
+        args: (&s.user, &s.vault.address, amount).into_val(&s.env),
+        sub_invokes: &[],
+    }];
+    let deposit = MockAuthInvoke {
+        contract: &s.vault.address,
+        fn_name: "deposit",
+        args: (&s.user, amount).into_val(&s.env),
+        sub_invokes: &transfer,
+    };
+    s.vault
+        .mock_auths(&[MockAuth {
+            address: &s.user,
+            invoke: &deposit,
+        }])
+        .try_deposit(&s.user, &amount)
+}
+
+/// Withdraws `shares` for the user, supplying the user's entry by hand.
+fn try_withdraw(
+    s: &Setup,
+    shares: i128,
+) -> Result<Result<(), soroban_sdk::ConversionError>, Result<Error, soroban_sdk::InvokeError>> {
+    let withdraw = MockAuthInvoke {
+        contract: &s.vault.address,
+        fn_name: "withdraw",
+        args: (&s.user, shares).into_val(&s.env),
+        sub_invokes: &[],
+    };
+    s.vault
+        .mock_auths(&[MockAuth {
+            address: &s.user,
+            invoke: &withdraw,
+        }])
+        .try_withdraw(&s.user, &shares)
+}
+
+/// Calls `pause` or `unpause` with an entry signed by `signer`.
+fn owner_call(s: &Setup, signer: &Address, fn_name: &str) {
+    let invoke = MockAuthInvoke {
+        contract: &s.vault.address,
+        fn_name,
+        args: ().into_val(&s.env),
+        sub_invokes: &[],
+    };
+    let auth = [MockAuth {
+        address: signer,
+        invoke: &invoke,
+    }];
+    let client = s.vault.mock_auths(&auth);
+    match fn_name {
+        "pause" => client.pause(),
+        _ => client.unpause(),
+    }
+}
+
+/// One authorized contract call, for comparing with `env.auths()`.
+fn call(
+    env: &Env,
+    contract: &Address,
+    fn_name: &str,
+    args: soroban_sdk::Vec<soroban_sdk::Val>,
+    sub_invocations: std::vec::Vec<AuthorizedInvocation>,
+) -> AuthorizedInvocation {
+    AuthorizedInvocation {
+        function: AuthorizedFunction::Contract((
+            contract.clone(),
+            Symbol::new(env, fn_name),
+            args,
+        )),
+        sub_invocations,
+    }
+}
+```
+
+That's more ceremony than `vm.prank(user)`, and it's worth a word on why. The quick way to handle authorization in a test is `env.mock_all_auths()`, which approves every `require_auth()` call automatically. It's handy, but it also means a test passes whether or not your contract checks anything at all. The helpers above use `mock_auths` instead, which supplies one specific authorization entry and fails any `require_auth()` call that doesn't match it. That's much closer to what a real transaction carries, though an entry that nothing checks still goes unnoticed, which is why the authorization tests compare `env.auths()` too. [Testing authorization](/docs/learn/migrate/evm/design/authorization#test) compares the different modes.
+
+### The ported tests {#test-ports}
+
+Each Foundry test has a Rust twin. Where Foundry uses `vm.expectRevert`, the client's `try_` methods return `Err(Ok(error))` with the contract's own error, which you can compare directly:
+
+<CodeGroup>
+
+```solidity Solidity
+function test_WithdrawMoreThanHeldReverts() public {
+    _deposit(1000);
+
+    vm.prank(user);
+    vm.expectRevert(OwnedVault.NotEnoughShares.selector);
+    vault.withdraw(1001);
+}
+```
+
+```rust Rust
+#[test]
+fn withdraw_more_than_held_fails() {
+    let s = setup();
+    try_deposit(&s, 1000).unwrap().unwrap();
+
+    assert_eq!(try_withdraw(&s, 1001), Err(Ok(Error::NotEnoughShares)));
+    assert_eq!(s.vault.shares(&s.user), 1000);
+}
+```
+
+</CodeGroup>
+
+Add the full set to the end of `test.rs`:
+
+```rust title="port-a-vault/contracts/vault/src/test.rs"
+// Port of test_DepositAfterApprove.
+#[test]
+fn deposit_credits_shares_and_moves_tokens() {
+    let s = setup();
+    assert_eq!(s.vault.shares(&s.user), 0);
+
+    assert_eq!(try_deposit(&s, 1000), Ok(Ok(())));
+
+    let deposit_event = Deposit {
+        user: s.user.clone(),
+        amount: 1000,
+    };
+    assert_eq!(
+        s.env.events().all().filter_by_contract(&s.vault.address),
+        [deposit_event.to_xdr(&s.env, &s.vault.address)]
+    );
+    assert_eq!(s.vault.shares(&s.user), 1000);
+    assert_eq!(s.vault.total_shares(), 1000);
+    assert_eq!(s.token.balance(&s.user), 0);
+    assert_eq!(s.token.balance(&s.vault.address), 1000);
+}
+
+// Port of test_WithdrawPaysBack, plus a check of what the user authorized.
+#[test]
+fn withdraw_pays_back() {
+    let s = setup();
+    try_deposit(&s, 1000).unwrap().unwrap();
+
+    assert_eq!(try_withdraw(&s, 400), Ok(Ok(())));
+
+    let withdraw = call(
+        &s.env,
+        &s.vault.address,
+        "withdraw",
+        (&s.user, 400_i128).into_val(&s.env),
+        std::vec![],
+    );
+    assert_eq!(s.env.auths(), std::vec![(s.user.clone(), withdraw)]);
+    assert_eq!(s.vault.shares(&s.user), 600);
+    assert_eq!(s.vault.total_shares(), 600);
+    assert_eq!(s.token.balance(&s.user), 400);
+    assert_eq!(s.token.balance(&s.vault.address), 600);
+}
+
+// Port of test_WithdrawMoreThanHeldReverts.
+#[test]
+fn withdraw_more_than_held_fails() {
+    let s = setup();
+    try_deposit(&s, 1000).unwrap().unwrap();
+
+    assert_eq!(try_withdraw(&s, 1001), Err(Ok(Error::NotEnoughShares)));
+    assert_eq!(s.vault.shares(&s.user), 1000);
+}
+
+// Port of test_PauseBlocksDepositAndWithdraw.
+#[test]
+fn pause_blocks_deposit_and_withdraw() {
+    let s = setup();
+    try_deposit(&s, 500).unwrap().unwrap();
+    owner_call(&s, &s.owner, "pause");
+
+    assert_eq!(try_deposit(&s, 500), Err(Ok(Error::Paused)));
+    assert_eq!(try_withdraw(&s, 500), Err(Ok(Error::Paused)));
+
+    owner_call(&s, &s.owner, "unpause");
+    try_deposit(&s, 500).unwrap().unwrap();
+    assert_eq!(s.vault.shares(&s.user), 1000);
+}
+
+// Port of test_NonOwnerCannotPause, in two halves.
+#[test]
+#[should_panic(expected = "Error(Auth, InvalidAction)")]
+fn non_owner_cannot_pause() {
+    let s = setup();
+    owner_call(&s, &s.user, "pause");
+}
+
+#[test]
+fn owner_can_pause() {
+    let s = setup();
+    owner_call(&s, &s.owner, "pause");
+    assert!(s.vault.paused());
+}
+
+// The same check on unpause, the other function that carried onlyOwner.
+#[test]
+#[should_panic(expected = "Error(Auth, InvalidAction)")]
+fn non_owner_cannot_unpause() {
+    let s = setup();
+    owner_call(&s, &s.owner, "pause");
+    owner_call(&s, &s.user, "unpause");
+}
+
+// Port of test_ZeroAmountReverts, with a negative amount too.
+#[test]
+fn zero_or_negative_amount_refused() {
+    let s = setup();
+    try_deposit(&s, 100).unwrap().unwrap();
+    for amount in [0, -5] {
+        assert_eq!(try_deposit(&s, amount), Err(Ok(Error::InvalidAmount)));
+        assert_eq!(try_withdraw(&s, amount), Err(Ok(Error::InvalidAmount)));
+    }
+    assert_eq!(s.vault.shares(&s.user), 100);
+}
+```
+
+The non-owner tests use `#[should_panic]`, because a failed `require_auth()` panics with `Error(Auth, InvalidAction)` instead of returning one of the vault's errors. [Testing for Foundry users](/docs/build/guides/testing/coming-from-foundry#port-a-test) has a lot more on translating Foundry habits like these.
+
+### Authorization {#test-authorization}
+
+Here's the first test a Foundry suite doesn't have. `env.auths()` returns the authorizations the last call needed, as a tree, and you can compare it with the tree you expect the user to sign. For a deposit, that's the vault's `deposit` at the root, with the token's `transfer` under it. Add this to the end of `test.rs`:
+
+```rust title="port-a-vault/contracts/vault/src/test.rs"
+// New for the port: the user signs one tree, the vault's deposit with the token's transfer under it.
+#[test]
+fn deposit_authorization_tree() {
+    let s = setup();
+    try_deposit(&s, 1000).unwrap().unwrap();
+
+    let transfer = call(
+        &s.env,
+        &s.token.address,
+        "transfer",
+        (&s.user, &s.vault.address, 1000_i128).into_val(&s.env),
+        std::vec![],
+    );
+    let deposit = call(
+        &s.env,
+        &s.vault.address,
+        "deposit",
+        (&s.user, 1000_i128).into_val(&s.env),
+        std::vec![transfer],
+    );
+    assert_eq!(s.env.auths(), std::vec![(s.user.clone(), deposit)]);
+}
+```
+
+`withdraw_pays_back` does the same for a withdrawal, where the tree is just the vault's `withdraw`, since the vault authorizes its own payout.
+
+Why bother? Because this is the check that catches a missing `require_auth()`. Try it: comment out `user.require_auth();` in `withdraw`, run `cargo test`, and look at what fails. Every withdrawal still succeeds, and only the `env.auths()` comparison notices that nobody authorized anything:
+
+```text
+---- test::withdraw_pays_back stdout ----
+
+thread 'test::withdraw_pays_back' (2577325) panicked at contracts/vault/src/test.rs:167:5:
+assertion `left == right` failed
+  left: []
+ right: [(Contract(CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM), AuthorizedInvocation { function: Contract((Contract(CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4), Symbol(withdraw), Vec(Ok(Address(obj#121)), Ok(I128(400))))), sub_invocations: [] })]
+```
+
+That `left: []` is the whole story: without the check, anyone could burn any user's shares and force their withdrawal at a moment of the caller's choosing, and the user's authorization entry would never even be looked at. A test that only compared balances would have passed. Put the line back before you move on.
+
+(Removing the check from `deposit` instead breaks most of the suite, because the token's own `require_auth()` on the user no longer lines up with the entry the user signed. That's a nice safety net, but don't count on it: test both functions anyway.)
+
+### Resource limits {#test-limits}
+
+Stellar enforces hard per-transaction limits on CPU instructions, memory, and the entries a call reads and writes. `Env::default()` already holds each top-level call in a test to [mainnet's limits](/docs/build/guides/fees/resource-limits#tests), and `env.cost_estimate().resources()` tells you what the last call actually used. The test below checks each figure against a bound of our own, a little above what we measured, so a change that makes a call noticeably more expensive fails the test. Think of it as the Stellar version of a gas snapshot.
+
+This test registers the vault from its compiled Wasm rather than its Rust type, because a natively registered contract skips the cost of running the Wasm virtual machine and would look much cheaper than it is. Add it to the end of `test.rs`:
+
+```rust title="port-a-vault/contracts/vault/src/test.rs"
+/// Our own bounds, at or a little above what each call used when we measured it:
+/// instructions, memory bytes, entries read, entries written, bytes written.
+const BOUNDS: [(&str, [i64; 5]); 2] = [
+    ("deposit", [800_000, 1_300_000, 9, 5, 1_000]),
+    ("withdraw", [800_000, 1_300_000, 8, 5, 1_000]),
+];
+
+fn check_resources(env: &Env, name: &str) {
+    let r = env.cost_estimate().resources();
+    let used = [
+        r.instructions,
+        r.mem_bytes,
+        i64::from(r.disk_read_entries + r.memory_read_entries),
+        i64::from(r.write_entries),
+        i64::from(r.write_bytes),
+    ];
+    std::println!("{name}: {used:?}");
+    let (_, bound) = BOUNDS.iter().find(|(f, _)| *f == name).unwrap();
+    for (u, b) in used.iter().zip(bound) {
+        assert!(u <= b, "{name} used {used:?}, above its bounds {bound:?}");
+    }
+}
+
+// New for the port: the compiled contract fits mainnet's per-transaction limits, with room to spare.
+#[test]
+fn deposit_and_withdraw_fit_mainnet_limits() {
+    let wasm = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../target/wasm32v1-none/release/vault.wasm",
+    ))
+    .expect("run `stellar contract build` first");
+    let s = setup_with(Env::default(), Some(&wasm));
+
+    try_deposit(&s, 1000).unwrap().unwrap();
+    check_resources(&s.env, "deposit");
+    try_withdraw(&s, 400).unwrap().unwrap();
+    check_resources(&s.env, "withdraw");
+}
+```
+
+To see the figures, run just this test with `--nocapture`:
+
+```bash
+cargo test deposit_and_withdraw_fit -- --nocapture
+```
+
+```text
+deposit: [706499, 1267325, 9, 5, 996]
+withdraw: [692004, 1260431, 8, 5, 996]
+```
+
+The instruction and memory counts depend on your exact Wasm, so yours may differ slightly. The entry and byte counts shouldn't. For context, those instruction counts are a tiny fraction of what a transaction is allowed. [Mainnet's resource limits](/docs/build/guides/fees/resource-limits#limits-table) lists them all.
+
+<Note>
+
+**This test reads whatever Wasm you built last.** If you change the contract and run `cargo test` without running `stellar contract build` first, this one test still measures the old code.
+
+</Note>
+
+### Past a record's lifetime {#test-expiry}
+
+Finally, let's make sure a user can still get their money out after their record has expired. The test host's default lifetimes don't match mainnet's (its minimums are much shorter, and its maximum is longer), so this test sets mainnet's values first, makes a deposit, moves the ledger past the end of the record's lifetime, and withdraws. Add it to the end of `test.rs`:
+
+```rust title="port-a-vault/contracts/vault/src/test.rs"
+// New for the port: a record whose lifetime has ended can still be withdrawn.
+#[test]
+fn withdraw_after_record_expires() {
+    let env = Env::default();
+    // Mainnet's lifetime settings, in place of the test host's defaults.
+    env.ledger().with_mut(|l| {
+        l.min_persistent_entry_ttl = 2_073_600;
+        l.min_temp_entry_ttl = 17_280;
+        l.max_entry_ttl = 3_110_400;
+    });
+    let s = setup_with(env, None);
+    try_deposit(&s, 1000).unwrap().unwrap();
+
+    let key = DataKey::Shares(s.user.clone());
+    let ttl = s
+        .env
+        .as_contract(&s.vault.address, || s.env.storage().persistent().get_ttl(&key));
+    s.env.ledger().with_mut(|l| l.sequence_number += ttl + 1);
+
+    assert_eq!(try_withdraw(&s, 1000), Ok(Ok(())));
+    assert_eq!(s.token.balance(&s.user), 1000);
+}
+```
+
+The three values are mainnet's settings as [Resource Limits & Fees](/docs/networks/resource-limits-fees#lifetimes) lists them. If the network changes them, update the test to match.
+
+The test host restores an archived entry on its own when a call touches it, so this withdrawal passes. On a real network, the same withdrawal needs the record in the transaction's restore list, which simulation adds for you. In other words, this test shows that a user's shares survive their record's expiry, but it can't fail for a vault like this one, which keeps nothing in temporary storage. (With mainnet's settings, the deposit's `extend_ttl` doesn't extend anything here either, since a new record starts well above the 23-day threshold.) The kind of bug an expiry test _does_ catch is a guard kept in temporary storage, which silently reads as missing once it expires. [The guard that a test catches](/docs/build/guides/archival/test-ttl-extension#temporary-guard) shows one.
+
+### Run both suites {#run-tests}
+
+**Check it worked:** run the Rust tests from the `port-a-vault` folder.
+
+```bash
+cargo test
+```
+
+All eleven should pass. They run in parallel, so the order will vary from run to run:
+
+```text
+running 11 tests
+test test::non_owner_cannot_pause - should panic ... ok
+test test::non_owner_cannot_unpause - should panic ... ok
+test test::owner_can_pause ... ok
+test test::deposit_credits_shares_and_moves_tokens ... ok
+test test::zero_or_negative_amount_refused ... ok
+test test::withdraw_after_record_expires ... ok
+test test::withdraw_pays_back ... ok
+test test::withdraw_more_than_held_fails ... ok
+test test::deposit_authorization_tree ... ok
+test test::pause_blocks_deposit_and_withdraw ... ok
+test test::deposit_and_withdraw_fit_mainnet_limits ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+```
+
+The tests also write a `test_snapshots/` folder next to `src/`, with a JSON snapshot of each test's ledger state, events, and authorizations. They're useful for spotting unexpected changes between runs, and you can commit them or ignore them as you like.
+
+## Step 7: Deploy and deposit on Testnet {#deploy}
+
+Time to put the vault on Testnet, Stellar's public test network, with XLM as its token. Everything in this step runs from the `port-a-vault` folder.
+
+First, create two accounts, an owner and a user. The `--fund` flag asks Friendbot, Testnet's faucet, to create and fund each one:
+
+```bash
+stellar keys generate owner --network testnet --fund
+stellar keys generate user --network testnet --fund
+```
+
+XLM has a Stellar Asset Contract with a fixed address on each network, and the CLI can work it out without sending anything:
+
+```bash
+stellar contract id asset --asset native --network testnet
+```
+
+```text
+CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+```
+
+Now deploy the vault. The constructor's arguments go after the `--`, and the CLI accepts a key's alias (`owner`) wherever the contract expects an address. `--alias vault` saves the new contract's ID under the name `vault`, so later commands can use that instead:
+
+```bash
+stellar contract deploy \
+  --wasm target/wasm32v1-none/release/vault.wasm \
+  --source-account owner \
+  --network testnet \
+  --alias vault \
+  -- \
+  --token CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
+  --owner owner
+```
+
+You'll see two transactions go by. The first uploads the Wasm, and the second creates the contract and runs its constructor. (If the exact same Wasm is already on Testnet, which happens when your build matches ours byte for byte, the CLI prints `Skipping install because wasm already installed` and sends only the second one.) The last line is your contract's ID:
+
+```text
+ℹ️  Uploading contract WASM…
+ℹ️  Simulating transaction…
+ℹ️  Signing transaction: 8d42a3efc30b3798eb3fde4112bc17498ed80b10e906cf07d663b88c4da6c760
+🌎 Sending transaction…
+✅ Transaction submitted successfully!
+🔗 https://stellar.expert/explorer/testnet/tx/8d42a3efc30b3798eb3fde4112bc17498ed80b10e906cf07d663b88c4da6c760
+ℹ️  Deploying contract using wasm hash 407c5bc6137c69bc11e6db9e5cdb55df289a2d601f778ff2ee9acc18de1ccba9
+ℹ️  Simulating transaction…
+ℹ️  Signing transaction: bd473d927ee782fad2d2d83067fc145a7cfeed7c5825af4e2a5af26bfd56f816
+🌎 Sending transaction…
+✅ Transaction submitted successfully!
+🔗 https://stellar.expert/explorer/testnet/tx/bd473d927ee782fad2d2d83067fc145a7cfeed7c5825af4e2a5af26bfd56f816
+🔗 https://lab.stellar.org/r/testnet/contract/CCRRCBXFIL3WZEXZDY53CZDO5F5CIQ5DNQPOMZ6LAUMYBMJAAJ46VZC5
+✅ Deployed!
+CCRRCBXFIL3WZEXZDY53CZDO5F5CIQ5DNQPOMZ6LAUMYBMJAAJ46VZC5
+```
+
+The upload and the deployment are separate steps on Stellar: one copy of the Wasm can back any number of contracts, and `stellar contract deploy --wasm-hash` creates another one from code that's already uploaded. Because `__constructor` runs inside the deployment transaction, the vault never exists without its owner. There's no window where someone else could call an `initialize` function first. [Initialization and constructors](/docs/learn/migrate/evm/design/authorization#initialize) explains why that window is a real risk, and [Deployment, CREATE2, and the ABI](/docs/learn/migrate/evm/start/platform#deployment) compares the rest of the deployment story with Ethereum's.
+
+Deploying costs a lot more than a deposit. Our upload and deployment together charged about 67.5 XLM of Testnet's free XLM, nearly all of it rent, because the constructor's `extend_instance` keeps the instance and the Wasm alive for about 180 days.
+
+Next, deposit 10 XLM as the user. XLM has seven decimals, so that's 100,000,000 stroops (the smallest unit of XLM):
+
+```bash
+stellar contract invoke \
+  --id vault \
+  --source-account user \
+  --network testnet \
+  -- \
+  deposit \
+  --user user \
+  --amount 100000000
+```
+
+```text
+ℹ️  Simulating transaction…
+ℹ️  Signing transaction: 01d99c36ddba8e7bc0fa1c672915522b977aa371ae59d6ac977f4a4cc40aecea
+🌎 Sending transaction…
+✅ Transaction submitted successfully!
+🔗 https://stellar.expert/explorer/testnet/tx/01d99c36ddba8e7bc0fa1c672915522b977aa371ae59d6ac977f4a4cc40aecea
+📅 CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC - Success - Event: [{"symbol":"transfer"},{"address":"GD6PFQVGW5AHPFEAF4ZU6GWVM5FWPQVDMSJ5FCOP6MXANQK5WS6WC2U3"},{"address":"CCRRCBXFIL3WZEXZDY53CZDO5F5CIQ5DNQPOMZ6LAUMYBMJAAJ46VZC5"},{"string":"native"}] = {"i128":"100000000"}
+📅 CCRRCBXFIL3WZEXZDY53CZDO5F5CIQ5DNQPOMZ6LAUMYBMJAAJ46VZC5 - Success - Event: Deposit (deposit), user: "GD6PFQVGW5AHPFEAF4ZU6GWVM5FWPQVDMSJ5FCOP6MXANQK5WS6WC2U3", amount: "100000000"
+null
+```
+
+There's the whole deposit in two events: the token's `transfer` from the user to the vault, then the vault's own `Deposit`. The `null` at the end is the function's return value, since `deposit` returns nothing on success. Notice that the user never sent an `approve`. Because the user is also the transaction's source account, their authorization for the deposit (and the transfer inside it) is covered by the transaction's own signature. Ours cost 1,002,223 stroops (about 0.1 XLM), and 992,064 of that was rent for the two entries the deposit created (the user's record and the vault's XLM balance). Testnet's rent rate moves with the amount of data the network stores, so your total will differ a little. [What a real footprint looks like](/docs/learn/migrate/evm/start/platform#footprint) takes this same deposit apart, entry by entry.
+
+**Check it worked:** ask the vault for the user's shares.
+
+```bash
+stellar contract invoke --id vault --source-account user --network testnet -- shares --user user
+```
+
+```text
+ℹ️  Simulation identified as read-only. Send by rerunning with `--send=yes`.
+"100000000"
+```
+
+Read-only calls like this one are only simulated, so they're free. That also means the getter's `extend_instance` call never takes effect here: the CLI treats a call as read-only even when it would extend a lifetime, and only a sent transaction (with `--send=yes`) applies the extension. Deposits, withdrawals, and the owner's calls are what keep the vault alive. While you're here, try the owner check. Ask the vault to pause, with the user as the source account:
+
+```bash
+stellar contract invoke --id vault --source-account user --network testnet -- pause
+```
+
+```text
+ℹ️  Simulating transaction…
+❌ error: Missing signing key for account GD5EHTODQKNFZQUQCDSRDAQZCC6VDA5MFBSLALA4FNGIGHXFY7ZZI3M3
+```
+
+Simulation found that `pause` needs the owner's authorization, and the CLI signs only for the source account you gave it, so nothing was sent. Run the same command with `--source-account owner` and the vault pauses. While it's paused, a withdrawal fails in simulation with the vault's `Paused` error, `Error(Contract, #1)`. Unpause it as the owner, and the user can withdraw again.
+
+For the record, the vault we deployed while writing this page is [`CCRRCBXF…VZC5`](https://stellar.expert/explorer/testnet/contract/CCRRCBXFIL3WZEXZDY53CZDO5F5CIQ5DNQPOMZ6LAUMYBMJAAJ46VZC5), and its first deposit is transaction [`01d99c36…ecea`](https://stellar.expert/explorer/testnet/tx/01d99c36ddba8e7bc0fa1c672915522b977aa371ae59d6ac977f4a4cc40aecea), in ledger 6,317,837. Testnet is [reset periodically](/docs/networks#testnet-and-futurenet-data-reset), which clears every account and contract on it, so expect those links to stop working after the next reset. Your own deployment will have its own ID and hashes either way.
+
+If you'd normally verify your source on Etherscan at this point, there's no exact equivalent yet. [Contract verification](/docs/learn/migrate/evm/lookup/tools#verification) covers what you can do instead.
+
+One last thing to notice about the deployed vault: it has no `upgrade` function, so its code is fixed for as long as it lives. That's a perfectly good choice for a vault you want users to trust, but if yours needs upgrades, [Upgrade and migrate in one transaction](/docs/build/guides/conventions/upgrading-contracts#upgrade-and-migrate-in-one-transaction) shows how to add one.
+
+## Common problems {#troubleshooting}
+
+| What you see | What it means |
+| --- | --- |
+| ``run `stellar contract build` first`` | **The limits test can't find the Wasm.** Run `stellar contract build` from the `port-a-vault` folder, then `cargo test` again. |
+| The limits test passes, but you just changed the contract | **It's measuring the old Wasm.** Run `stellar contract build` before `cargo test` whenever you change the contract. |
+| ``assertion `left == right` failed``, with `left: []`, in an authorization test | **A function isn't calling `require_auth()`.** Check the function the test calls for its `user.require_auth()` line. |
+| `test did not panic as expected`, in a `non_owner_cannot_...` test | **That function isn't checking the owner.** Put `require_owner(&env);` back at its top. |
+| `Missing signing key for account G...` | **The call needs someone else's authorization.** `pause` and `unpause` need the owner's: use `--source-account owner`. |
+| `transaction simulation failed: HostError: Error(Contract, #1)` | **The vault is paused.** Have the owner call `unpause`. `#2` is `NotEnoughShares`, and `#3` is `InvalidAmount`. |
+| `Error(Contract, #10)` with `resulting balance is not within the allowed range` | **The user doesn't have enough XLM.** That code comes from the token contract, not the vault. Any code other than 1, 2, or 3 does. |
+| `Contract not found` for a contract that used to work | **Testnet may have been reset.** A reset removes your accounts too, so fund them again (`stellar keys fund owner --network testnet`, and the same for `user`), then deploy again. [Errors](/docs/learn/migrate/evm/lookup/errors) covers this and many more messages. |
+
+## What you ported {#summary}
+
+Here's where each Solidity state variable ended up, the inherited ones included:
+
+| Solidity state variable | On Stellar |
+| --- | --- |
+| `IERC20 public immutable token` | **Storage:** Instance, `DataKey::Token`, written by `__constructor`<br />**Lifetime:** The instance policy<br />[Step 1](#step-storage) |
+| `Ownable`'s `_owner` | **Storage:** Instance, `DataKey::Owner`, written by `__constructor`<br />**Lifetime:** The instance policy<br />[Step 1](#step-storage), [step 2](#step-auth) |
+| `Pausable`'s `_paused` | **Storage:** Instance, `DataKey::Paused`<br />**Lifetime:** The instance policy<br />[Step 1](#step-storage), [step 2](#step-auth) |
+| `uint256 public totalShares` | **Storage:** Instance, `DataKey::TotalShares`, an `i128`<br />**Lifetime:** The instance policy<br />[Step 1](#step-storage), [balances and payouts](#balances-payouts) |
+| `mapping(address => uint256) public shares` | **Storage:** Persistent, one entry per user, `DataKey::Shares(user)`, an `i128`<br />**Lifetime:** The per-user policy, 23 days to 30 days, in `deposit` and `withdraw`<br />[Lifetime policies](#lifetime-policies) |
+| `ReentrancyGuardTransient`'s lock, in transient storage | **Storage:** None. The host refuses re-entry<br />[Step 1](#lifetime-policies) |
+| No variable: the contract itself | **Storage:** The instance entry holds the four instance values, and the code entry holds the Wasm<br />**Lifetime:** Every function extends both to `max_ttl()` once 30 days of it have passed<br />[Lifetime policies](#lifetime-policies) |
+
+Way to go! You've ported a real (if small) Solidity contract, tested the parts that are new on Stellar, and watched it work on a live network.
+
+<Warning>
+
+**This vault is a teaching example.** It hasn't been audited, it assumes the token delivers exactly the amount transferred (no fee-on-transfer tokens), it has no way to recover tokens sent to it directly, and its owner can pause withdrawals indefinitely. Treat it as a starting point for learning, not as a contract to put real funds in.
+
+</Warning>
+
+Where to go from here depends on what you're doing next:
+
+- **Porting a protocol of your own?** [Storage for Solidity developers](/docs/learn/migrate/evm/design/storage) covers the rest of the storage constructs, and the rent each entry pays.
+- **Still getting your bearings?** [Five things that change your design](/docs/learn/migrate/evm#five-things) is a quick tour of storage, resource limits, call patterns, authorization, and tokens.
