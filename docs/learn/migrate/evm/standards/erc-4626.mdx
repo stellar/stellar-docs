@@ -1,0 +1,659 @@
+---
+title: "ERC-4626 on Stellar: the SEP-56 tokenized vault"
+sidebarTitle: ERC-4626
+description: "Port an ERC-4626 vault to Stellar smart contracts. See how deposit, mint, withdraw, redeem, and the previews map to SEP-56, and how rounding and the inflation attack carry over."
+---
+
+[ERC-4626](https://eips.ethereum.org/EIPS/eip-4626) has a close cousin on Stellar. [SEP-56](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0056.md) defines a tokenized vault with the same functions, the same rounding rules, and the same two events, renamed into Rust's `snake_case`. Its authors, OpenZeppelin among them, modeled it on ERC-4626, and its reference implementation lives in OpenZeppelin's Stellar library. Just like an ERC-4626 vault is an ERC-20 token for its own shares, a SEP-56 vault is a [SEP-41](/docs/learn/migrate/evm/standards/erc-20) token for its shares, and the asset it holds is a SEP-41 token too. (SEP-41 is Stellar's take on ERC-20.)
+
+Here's what changes when you port one:
+
+- **Whoever is acting is an argument.** There's no `msg.sender`, so `deposit` and `mint` take two more addresses: `from`, whose assets go in, and `operator`, who's making the call. `withdraw` and `redeem` take an `operator` too. Your vault calls `operator.require_auth()` to check that the operator agreed, because SEP-56 leaves that line to you.
+- **A deposit doesn't start with an approval.** When users deposit their own assets, the vault pulls them with a plain `transfer`, and the user's authorization of `deposit` covers it.
+- **Amounts are `i128`.** There's no `2 ** 256 - 1` to mean "no limit," and a negative amount is something your vault has to reject.
+
+What _doesn't_ change is the part that keeps a vault safe: rounding in the vault's favor, and defending an empty vault against the inflation attack. Both get their own sections at the end of this page.
+
+Like our other standards pages, this one is for looking things up, so feel free to jump straight to the function you're porting. If you'd rather build a vault step by step first, [Port a Solidity vault](/docs/learn/migrate/evm/start/port-a-vault) walks through a simpler one: it credits one share per token, so it has no share price, no rounding, and none of the conversions on this page.
+
+<Info>
+
+SEP-56's status is Final Comment Period (Final), at version 0.1.2, as of this writing. That's the last step before a SEP becomes Final, and it means the authors plan to stop making changes, so it's ready to build on. Check the status at the top of the SEP before you finalize a contract, all the same.
+
+</Info>
+
+## Functions and events {#functions}
+
+| ERC-4626 | SEP-56 | What's different |
+| --- | --- | --- |
+| [`asset()`](#asset) | `query_asset()` | The name, and it fails if no asset was set |
+| [`totalAssets()`](#totalassets) | `total_assets()` | SEP-56 describes it as the vault's balance of the asset |
+| [`convertToShares(assets)`](#converttoshares) | `convert_to_shares(assets)` | Nothing but the name |
+| [`convertToAssets(shares)`](#converttoassets) | `convert_to_assets(shares)` | Nothing but the name |
+| [`maxDeposit(receiver)`](#maxdeposit) | `max_deposit(receiver)` | No `2 ** 256 - 1` for "no limit" |
+| [`previewDeposit(assets)`](#previewdeposit) | `preview_deposit(assets)` | Nothing but the name |
+| [`deposit(assets, receiver)`](#deposit) | `deposit(assets, receiver, from, operator)` | `from` and `operator` are arguments |
+| [`maxMint(receiver)`](#maxmint) | `max_mint(receiver)` | No `2 ** 256 - 1` for "no limit" |
+| [`previewMint(shares)`](#previewmint) | `preview_mint(shares)` | Nothing but the name |
+| [`mint(shares, receiver)`](#mint) | `mint(shares, receiver, from, operator)` | `from` and `operator` are arguments, and a price move breaks the user's signature |
+| [`maxWithdraw(owner)`](#maxwithdraw) | `max_withdraw(owner)` | Nothing but the name |
+| [`previewWithdraw(assets)`](#previewwithdraw) | `preview_withdraw(assets)` | Nothing but the name |
+| [`withdraw(assets, receiver, owner)`](#withdraw) | `withdraw(assets, receiver, owner, operator)` | `operator` is an argument |
+| [`maxRedeem(owner)`](#maxredeem) | `max_redeem(owner)` | Nothing but the name |
+| [`previewRedeem(shares)`](#previewredeem) | `preview_redeem(shares)` | Nothing but the name |
+| [`redeem(shares, receiver, owner)`](#redeem) | `redeem(shares, receiver, owner, operator)` | `operator` is an argument |
+| [`Deposit` event](#deposit-event) | `deposit` event | Adds `from` |
+| [`Withdraw` event](#withdraw-event) | `withdraw` event | `sender` is now `operator` |
+| [ERC-20 functions of the shares](/docs/learn/migrate/evm/standards/erc-20#functions) | SEP-41 functions, plus `total_supply()` | Allowances on shares expire |
+
+## Where the code comes from {#library}
+
+You've got two places to start:
+
+- **The SEP's trait.** SEP-56 writes the interface as a Rust trait, `TokenizedVault`, which builds on soroban-sdk's [`token::TokenInterface`](https://docs.rs/soroban-sdk/30.0.0/soroban_sdk/token/trait.TokenInterface.html). Copy it out of the SEP (adding `use soroban_sdk::{contractevent, token::TokenInterface, Address, Env};` above it, since the SEP's code has no imports), implement it in a `#[contractimpl]` block, and implement `TokenInterface` for your shares. The compiler will tell you if a signature is off. The trait has no default bodies, so every function is yours to write. There's an example of what that looks like [at the end of this page](#example).
+- **OpenZeppelin.** [Their Stellar library](/docs/tools/openzeppelin-contracts) has a `vault` module in its `stellar-tokens` crate, and it's the reference implementation SEP-56 points to. Its `FungibleVault` trait fills in every function, lets you set a decimals offset once (up to 10), and can cap the share supply. Before you reach for it, though, check your SDK version: its latest release, 0.8.0, is built on soroban-sdk 28, and a contract that uses soroban-sdk 30 won't compile with it.
+
+## `asset` {#asset}
+
+```solidity Solidity
+function asset() external view returns (address assetTokenAddress);
+```
+
+```rust Rust
+fn query_asset(e: &Env) -> Address;
+```
+
+ERC-4626 says `asset` must never revert. SEP-56 can't quite promise that, since Stellar has no zero address to hand back before the asset is set, so `query_asset` fails instead. It's the one deviation from ERC-4626 that SEP-56 calls out by name.
+
+The fix is to set the asset in your contract's constructor (`__constructor`, which runs once as part of the deployment). After that, `query_asset` won't fail, and neither `total_assets` nor the conversions that depend on it will fail for lack of an asset.
+
+## `totalAssets` {#totalassets}
+
+```solidity Solidity
+function totalAssets() external view returns (uint256 totalManagedAssets);
+```
+
+```rust Rust
+fn total_assets(e: &Env) -> i128;
+```
+
+In ERC-4626, `totalAssets` is everything the vault manages, yield included. SEP-56 describes `total_assets` more narrowly, as the vault's balance of the asset, and OpenZeppelin's vault reads exactly that balance (the same thing OpenZeppelin's Solidity `ERC4626` does). SEP-56 lets you override any function, though, so a vault that lends or stakes its assets somewhere else can count them there.
+
+Whichever way you count, remember that anybody can send tokens straight to the vault's address without calling it, and the vault can't turn them away. That's no different from an ERC-20 sent to a Solidity vault, and on Stellar it holds for XLM too ([`balanceOf(address(this))`](/docs/learn/migrate/evm/design/tokens-and-value#balance-accounting) has more on this). A `total_assets` that reads the balance goes up when they do. That's the lever the [inflation attack](#inflation-attack) pulls.
+
+## `convertToShares` {#converttoshares}
+
+```solidity Solidity
+function convertToShares(uint256 assets) external view returns (uint256 shares);
+```
+
+```rust Rust
+fn convert_to_shares(e: &Env, assets: i128) -> i128;
+```
+
+This one rounds down in both standards. ERC-4626 also says the convert functions mustn't revert, except on overflow from an unreasonably large input. An `i128` adds a new kind of unreasonable input, a negative one, so decide what your vault does with it. OpenZeppelin's vault fails with `VaultInvalidAssetsAmount`, and the example at the end of this page fails with its own `NegativeAmount` error.
+
+## `convertToAssets` {#converttoassets}
+
+```solidity Solidity
+function convertToAssets(uint256 shares) external view returns (uint256 assets);
+```
+
+```rust Rust
+fn convert_to_assets(e: &Env, shares: i128) -> i128;
+```
+
+This also rounds down in both standards. [Rounding](#rounding) shows every function's direction side by side, and [mulDiv and rounding](/docs/learn/migrate/evm/lookup/porting-solidity-math#muldiv) has both conversions written out in Rust.
+
+## `maxDeposit` {#maxdeposit}
+
+```solidity Solidity
+function maxDeposit(address receiver) external view returns (uint256 maxAssets);
+```
+
+```rust Rust
+fn max_deposit(e: &Env, receiver: Address) -> i128;
+```
+
+ERC-4626 has `maxDeposit` return `2 ** 256 - 1` when there's no limit. That number doesn't fit in an `i128`, and SEP-56 doesn't name a replacement. `i128::MAX` is the obvious stand-in, and the example vault on this page returns it. OpenZeppelin's vault returns its real limit instead: the most it can take before its share supply would overflow, or its cap, if you set one. Either way, if your integration compares the result against `type(uint256).max` to mean "unlimited," it needs a different check.
+
+## `previewDeposit` {#previewdeposit}
+
+```solidity Solidity
+function previewDeposit(uint256 assets) external view returns (uint256 shares);
+```
+
+```rust Rust
+fn preview_deposit(e: &Env, assets: i128) -> i128;
+```
+
+This rounds down, so the depositor gets the fewer shares. As in ERC-4626, a `deposit` should mint at least as many shares as `preview_deposit` returns in the same state. Keep in mind that when a front end reads a preview, it's usually [simulating](/docs/learn/migrate/evm/start/platform#transaction) the call against the current state, and the real transaction applies a few seconds later. The [deposit](#deposit) section covers what to do about that.
+
+## `deposit` {#deposit}
+
+```solidity Solidity
+function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+```
+
+```rust Rust
+fn deposit(e: &Env, assets: i128, receiver: Address, from: Address, operator: Address) -> i128;
+```
+
+In ERC-4626, the depositor approves the vault, and `deposit` pulls the assets from `msg.sender` with `transferFrom`. SEP-56 splits `msg.sender` into two arguments: `from`, whose assets go in, and `operator`, who's making the call. The SEP doesn't enforce any authorization itself. It expects your implementation to call `operator.require_auth()`, and that one line is what stops a caller from naming an `operator` who never agreed to the deposit. (OpenZeppelin's vault has it.)
+
+Most of the time, users deposit their own assets, so `from` and `operator` are the same address. The vault then pulls the assets with a plain `transfer`. The user signs once, for `deposit`, and that authorization covers the `transfer` inside it. There's no `approve` beforehand and no allowance left lying around afterward. [`approve` and `transferFrom`](/docs/learn/migrate/evm/design/authorization#approve-transferfrom) explains how that works.
+
+When an operator deposits somebody else's assets, the vault can't use `transfer`, since `from` didn't sign anything. OpenZeppelin's vault (and the example on this page) calls `transfer_from(operator, from, vault, assets)` instead. That means `from` approves the _operator_, not the vault, which is the reverse of what an ERC-4626 front end does. An approval of the vault doesn't help at all here: the pull fails with the token's insufficient-allowance error (`Error(Contract, #9)` from a [Stellar Asset Contract](/docs/tokens/stellar-asset-contract)).
+
+<Warning>
+
+Don't skip `operator.require_auth()` on the theory that the token checks a signature anyway. The vault is the direct caller of the token, so the vault's _own_ authorization comes for free. In our tests, a vault without the check let anybody, without signing anything:
+
+- name the vault as both `from` and `operator`, and mint themselves shares against tokens the vault already held.
+- name the vault as `operator` and a holder who had approved the vault as `from`, and spend that allowance on shares for themselves.
+
+With the check, both calls fail.
+
+</Warning>
+
+Hold on to your minimum-shares checks, too. The number of shares a deposit mints depends on the vault's state when the transaction applies, not when the user previewed it, and front-running is still possible on Stellar ([Finality, ordering, and front-running](/docs/learn/migrate/evm/start/platform#ordering)). A deposit after a price move goes through, with fewer shares than the preview said. SEP-56 has no minimum-shares argument, just like ERC-4626. So if your Solidity integration sends deposits through a router that checks the result, port that check along with it, either as a router contract or as a minimum-shares argument on a deposit function of your own.
+
+## `maxMint` {#maxmint}
+
+```solidity Solidity
+function maxMint(address receiver) external view returns (uint256 maxShares);
+```
+
+```rust Rust
+fn max_mint(e: &Env, receiver: Address) -> i128;
+```
+
+The same story as [`maxDeposit`](#maxdeposit): there's no `2 ** 256 - 1`, so "no limit" is up to your vault. OpenZeppelin's returns the most shares it can still mint before the supply would overflow (or its cap).
+
+## `previewMint` {#previewmint}
+
+```solidity Solidity
+function previewMint(uint256 shares) external view returns (uint256 assets);
+```
+
+```rust Rust
+fn preview_mint(e: &Env, shares: i128) -> i128;
+```
+
+This rounds up, so the depositor pays the extra unit.
+
+## `mint` {#mint}
+
+```solidity Solidity
+function mint(uint256 shares, address receiver) external returns (uint256 assets);
+```
+
+```rust Rust
+fn mint(e: &Env, shares: i128, receiver: Address, from: Address, operator: Address) -> i128;
+```
+
+`mint` takes the same two extra arguments as `deposit`, and pulls the assets the same way. There's one difference that's easy to miss, though.
+
+In `mint`, the vault works out the asset amount from the share price when the call runs. When users mint for themselves, they sign the `transfer` inside the call with whatever amount simulation came up with. If the share price moves _at all_ before the transaction applies, the vault asks for a different amount, and the signature no longer matches. In our tests, a donation of 0.01 tokens to the vault between signing and sending was enough to make `mint` fail. `deposit` doesn't have this problem, because the asset amount is an argument the user signed.
+
+On the bright side, a user can never pay more than they signed for. But it does make `mint` a fragile choice for a busy vault. [Amounts the contract computes](/docs/build/guides/auth/contract-authorization#computed-amounts) walks through the alternatives, like transferring a signed maximum and refunding the rest.
+
+## `maxWithdraw` {#maxwithdraw}
+
+```solidity Solidity
+function maxWithdraw(address owner) external view returns (uint256 maxAssets);
+```
+
+```rust Rust
+fn max_withdraw(e: &Env, owner: Address) -> i128;
+```
+
+This works just like you'd expect: it's limited by the owner's shares, converted to assets and rounded down.
+
+## `previewWithdraw` {#previewwithdraw}
+
+```solidity Solidity
+function previewWithdraw(uint256 assets) external view returns (uint256 shares);
+```
+
+```rust Rust
+fn preview_withdraw(e: &Env, assets: i128) -> i128;
+```
+
+This rounds up, so the owner gives up the extra share unit.
+
+## `withdraw` {#withdraw}
+
+```solidity Solidity
+function withdraw(uint256 assets, address receiver, address owner) external returns (uint256 shares);
+```
+
+```rust Rust
+fn withdraw(
+    e: &Env,
+    assets: i128,
+    receiver: Address,
+    owner: Address,
+    operator: Address,
+) -> i128;
+```
+
+In ERC-4626, a caller can withdraw from somebody else's shares if they have an ERC-20 allowance over them. SEP-56 gives that caller a name, `operator`. When the operator isn't the owner, OpenZeppelin's vault (and ours) spends the operator's allowance on the vault's share token, so the owner approves the operator with the vault's own `approve`. Like every SEP-41 allowance, that one has an [expiration ledger](/docs/learn/migrate/evm/standards/erc-20#approve). Without an allowance, the call fails with the vault's insufficient-allowance error.
+
+The good news is that withdrawals don't have the signature problem from [`mint`](#mint). The vault burns the owner's shares itself and sends the assets from its own balance, so there's no token transfer for the owner to sign, only the call to `withdraw`. The flip side is that nothing the owner signed limits how many shares `withdraw` burns, or how many assets `redeem` pays out. If your Solidity integration checks those through a router, port that check too.
+
+## `maxRedeem` {#maxredeem}
+
+```solidity Solidity
+function maxRedeem(address owner) external view returns (uint256 maxShares);
+```
+
+```rust Rust
+fn max_redeem(e: &Env, owner: Address) -> i128;
+```
+
+The owner's share balance, which is what OpenZeppelin's Solidity `ERC4626` returns too. ERC-4626 asks for less when redemptions are limited (by a lockup or a withdrawal queue, say), and that carries over unchanged.
+
+## `previewRedeem` {#previewredeem}
+
+```solidity Solidity
+function previewRedeem(uint256 shares) external view returns (uint256 assets);
+```
+
+```rust Rust
+fn preview_redeem(e: &Env, shares: i128) -> i128;
+```
+
+This rounds down, so the owner gets the fewer assets.
+
+## `redeem` {#redeem}
+
+```solidity Solidity
+function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
+```
+
+```rust Rust
+fn redeem(e: &Env, shares: i128, receiver: Address, owner: Address, operator: Address) -> i128;
+```
+
+`redeem` adds `operator` the same way [`withdraw`](#withdraw) does, and an operator who isn't the owner spends the same share allowance.
+
+## `Deposit` event {#deposit-event}
+
+```solidity Solidity
+event Deposit(address indexed sender, address indexed owner, uint256 assets, uint256 shares);
+```
+
+```rust Rust
+#[contractevent]
+pub struct Deposit {
+    #[topic]
+    pub operator: Address,
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub receiver: Address,
+    pub assets: i128,
+    pub shares: i128,
+}
+```
+
+ERC-4626's `sender` becomes `operator`, its `owner` becomes `receiver`, and `from` is new. A `#[topic]` field is what you'd call an `indexed` parameter, so all three addresses are topics, after the event's name (`deposit`). The data is a map with `assets` and `shares` keys, which is what `#[contractevent]` does when you don't pick a format. If your indexer reads ERC-4626's `owner` from the second address topic, note that on Stellar that slot holds `from`, and `receiver` comes after it.
+
+If you're indexing a vault, note that the example vault on this page also publishes the SEP-41 `mint` event for the new shares. So a deposit shows up as two events from the vault, after the asset contract's own `transfer` event.
+
+## `Withdraw` event {#withdraw-event}
+
+```solidity Solidity
+event Withdraw(
+    address indexed sender,
+    address indexed receiver,
+    address indexed owner,
+    uint256 assets,
+    uint256 shares
+);
+```
+
+```rust Rust
+#[contractevent]
+pub struct Withdraw {
+    #[topic]
+    pub operator: Address,
+    #[topic]
+    pub receiver: Address,
+    #[topic]
+    pub owner: Address,
+    pub assets: i128,
+    pub shares: i128,
+}
+```
+
+ERC-4626's `sender` becomes `operator`, and the rest keep their names. Like the `deposit` event, the name comes first in the topics, and the data is a map with `assets` and `shares` keys.
+
+## Rounding {#rounding}
+
+ERC-4626 is specific about rounding, and SEP-56's trait gives the same directions: every calculation favors the vault. That means rounding down when the vault issues shares or pays out assets, and rounding up when it charges shares or assets. The two convert functions always round down. Get one of these backward, and a user can come out ahead by repeating small deposits and withdrawals.
+
+We checked each direction on a vault holding 11 assets for 10 shares, with an input of 5, where the exact answer has a remainder. (The vault has an offset of 0, so its math counts one virtual share and one virtual asset on top of those.)
+
+| Function                               | Rounds | 5 in, exactly | Returned |
+| -------------------------------------- | ------ | ------------- | -------- |
+| `convert_to_shares`, `preview_deposit` | Down   | 4.58 shares   | 4        |
+| `preview_withdraw`                     | Up     | 4.58 shares   | 5        |
+| `convert_to_assets`, `preview_redeem`  | Down   | 5.45 assets   | 5        |
+| `preview_mint`                         | Up     | 5.45 assets   | 6        |
+
+Each of `deposit`, `mint`, `withdraw`, and `redeem` should round the way its preview does, and in our tests each one returned exactly what its preview had returned just before.
+
+Watch the multiplication, too. Each conversion multiplies an amount by the share supply (plus the virtual shares from the [decimals offset](#inflation-attack)) before it divides, and that product can pass `i128::MAX` long before either number looks large. With an offset of 6, two deposits of 1.5 billion tokens (at 7 decimals) were enough: a vault that multiplied in an `i128` failed the second deposit with an overflow. The `mul_div` from [Multiply, then divide](/docs/learn/fundamentals/contract-development/types/integer-arithmetic#multiply-then-divide), which multiplies in a `U256`, handled the same deposit without trouble. Use that helper (or one like it) for your conversions. [mulDiv and rounding](/docs/learn/migrate/evm/lookup/porting-solidity-math#muldiv) shows how it maps to OpenZeppelin's math, and notes the one edge case it leaves.
+
+## The inflation attack on an empty vault {#inflation-attack}
+
+This one will be familiar. An attacker makes the first deposit, a single unit, and gets one share. Then they send a large amount of the asset straight to the vault, which drives the price of that share way up. The next depositor's shares round down to zero, and the attacker's one share, now the whole supply, redeems for everything in the vault, the victim's deposit included.
+
+On Stellar, the donation is a plain token `transfer` to the vault's address. It works for every asset, XLM included, and the vault can't refuse it.
+
+The defenses carry over, too. OpenZeppelin's Solidity `ERC4626` (since v4.9) adds virtual shares and assets to every conversion, controlled by a _decimals offset_: `10^offset` virtual shares and one virtual asset. SEP-56 describes the same offset, OpenZeppelin's Stellar vault implements it, and it's what the conversions in [mulDiv and rounding](/docs/learn/migrate/evm/lookup/porting-solidity-math#muldiv) do. OpenZeppelin also suggests that the deployer make a meaningful first deposit, and that users check what they receive. Another option is for the vault to count the assets that came in through its own functions, and ignore its balance.
+
+Here's what the attack did to four vault designs in our tests. The attacker deposits 1 unit, then donates 1,000 tokens, and the victim deposits 500 (at 7 decimals, so 5,000,000,000 units):
+
+| How the vault counts | Victim's shares | Victim | Attacker |
+| --- | --- | --- | --- |
+| Balance, no virtual shares | 0 | Loses all 500 tokens | Gains 500 tokens |
+| Balance, offset 0 (one virtual share and one virtual asset) | 0 | Loses all 500 tokens | Loses 250 tokens |
+| Balance, offset 6 | 999,999 | Loses 3,333 units (0.0003333 tokens) | Loses about 500 tokens |
+| Its own count, no virtual shares | 5,000,000,000 | Breaks even | Loses the 1,000 tokens it donated |
+
+OpenZeppelin's Solidity `ERC4626` (version 5.7.0) gave exactly the same numbers at offsets 0 and 6, so the math really does carry over unchanged.
+
+SEP-56 says that the default offset of 0 makes the attack unprofitable, and the attacker did lose money in that row. Look at the victim, though, who still lost everything. So here's our own recommendation. If your `total_assets` reads the vault's balance, use an offset above 0. OpenZeppelin's Stellar vault accepts up to 10. If you count assets yourself instead, donations don't move the price, but you'll want a way to recover tokens that people send by mistake, which the example below doesn't have.
+
+A couple of other things to know:
+
+- **The offset adds decimals to the shares.** Both OpenZeppelin vaults, and the example below, give the shares the asset's decimals plus the offset. At an offset of 6 on a 7-decimal asset, the shares have 13. ERC-4626 recommends that shares mirror the asset's decimals, so a front end that assumes they match will be off by a factor of 10^offset. Read the vault's `decimals` instead.
+- **OpenZeppelin's Stellar vault refuses a deposit that would mint zero shares**, with `VaultZeroShares`. That stops the worst case in the table, where a deposit mints nothing. Rounding can still take _part_ of a deposit, though, so it isn't a replacement for an offset.
+
+## What doesn't carry over {#no-counterpart}
+
+- **`approve(vault, assets)` before a deposit.** Users depositing their own assets don't need it, and when an operator deposits for someone, `from` approves the operator instead. A front end that still sends the old approval leaves an allowance behind for no reason, and on a vault that forgets its operator check, anybody can spend it ([`deposit`](#deposit)).
+- **`permit` on shares (ERC-2612).** ERC-4626 vaults may implement it, to save users an approval transaction. On Stellar, users authorize a share transfer as part of the call that needs it ([ERC-2612 on Stellar](/docs/learn/migrate/evm/standards/erc-2612)).
+- **The "no limit" value of `maxDeposit` and `maxMint`.** `2 ** 256 - 1` doesn't fit in an `i128`, so pick your own way to say it ([`maxDeposit`](#maxdeposit)).
+- **`nonReentrant` on deposits and withdrawals.** A Stellar contract can't be re-entered while it's running, so SEP-56 calls reentrancy protection not applicable. [Reentrancy](/docs/learn/migrate/evm/design/call-patterns#re-entry) explains what's still worth watching for.
+
+## A vault in both languages {#example}
+
+Let's put it together. In Solidity, this is OpenZeppelin's `ERC4626`, with the decimals offset chosen at deployment. In Rust, it's `AstroVault`, which implements SEP-56's trait by hand, without a library, so you can see where everything went.
+
+The Rust tab has every SEP-56 function and every helper that's specific to a vault. To build it, you'll need to add four things it leaves out:
+
+- The `TokenizedVault` trait and the `Deposit` and `Withdraw` events, copied from SEP-56.
+- `mul_div`, `Rounding`, and `MathError`, copied from [Multiply, then divide](/docs/learn/fundamentals/contract-development/types/integer-arithmetic#multiply-then-divide).
+- The rest of the share token: the SEP-41 functions marked `...`, their events (`mint_shares` publishes `Mint`), and the helpers that keep balances and allowances. They work like any SEP-41 token's, without an admin `mint`. [Our ERC-20 page](/docs/learn/migrate/evm/standards/erc-20#example) shows the main ones, and the [example token](/docs/build/smart-contracts/example-contracts/tokens) has a complete set.
+- The `DataKey` enum (`Asset`, `Offset`, `TotalSupply`, `Balance`, and `Allowance`), and a `VaultError` enum with the errors the code names.
+
+<CodeGroup>
+
+```solidity Solidity
+contract AstroShareVault is ERC4626 {
+    uint8 private immutable OFFSET;
+
+    constructor(IERC20 asset_, uint8 offset_) ERC20("astroDollar vault shares", "vASTRO") ERC4626(asset_) {
+        OFFSET = offset_;
+    }
+
+    function _decimalsOffset() internal view override returns (uint8) {
+        return OFFSET;
+    }
+}
+```
+
+```rust Rust
+#[contractimpl]
+impl AstroVault {
+    /// SEP-56 asks for the asset to be set here, so that `query_asset` never fails.
+    pub fn __constructor(e: Env, asset: Address, offset: u32) {
+        if offset > 10 {
+            panic_with_error!(&e, VaultError::OffsetTooLarge);
+        }
+        let storage = e.storage().instance();
+        storage.set(&DataKey::Asset, &asset);
+        storage.set(&DataKey::Offset, &offset);
+    }
+}
+
+#[contractimpl]
+impl TokenizedVault for AstroVault {
+    fn total_supply(e: &Env) -> i128 {
+        e.storage()
+            .instance()
+            .get(&DataKey::TotalSupply)
+            .unwrap_or(0)
+    }
+
+    fn query_asset(e: &Env) -> Address {
+        e.storage().instance().get(&DataKey::Asset).unwrap()
+    }
+
+    fn total_assets(e: &Env) -> i128 {
+        asset(e).balance(&e.current_contract_address())
+    }
+
+    fn convert_to_shares(e: &Env, assets: i128) -> i128 {
+        to_shares(e, assets, Rounding::Floor)
+    }
+
+    fn convert_to_assets(e: &Env, shares: i128) -> i128 {
+        to_assets(e, shares, Rounding::Floor)
+    }
+
+    fn max_deposit(_e: &Env, _receiver: Address) -> i128 {
+        i128::MAX
+    }
+
+    fn preview_deposit(e: &Env, assets: i128) -> i128 {
+        to_shares(e, assets, Rounding::Floor)
+    }
+
+    fn deposit(e: &Env, assets: i128, receiver: Address, from: Address, operator: Address) -> i128 {
+        operator.require_auth();
+        check_amount(e, assets);
+        let shares = Self::preview_deposit(e, assets);
+        pull_assets(e, &from, &operator, assets);
+        mint_shares(e, &receiver, shares);
+        Deposit {
+            operator,
+            from,
+            receiver,
+            assets,
+            shares,
+        }
+        .publish(e);
+        shares
+    }
+
+    fn max_mint(_e: &Env, _receiver: Address) -> i128 {
+        i128::MAX
+    }
+
+    fn preview_mint(e: &Env, shares: i128) -> i128 {
+        to_assets(e, shares, Rounding::Ceil)
+    }
+
+    fn mint(e: &Env, shares: i128, receiver: Address, from: Address, operator: Address) -> i128 {
+        operator.require_auth();
+        check_amount(e, shares);
+        let assets = Self::preview_mint(e, shares);
+        pull_assets(e, &from, &operator, assets);
+        mint_shares(e, &receiver, shares);
+        Deposit {
+            operator,
+            from,
+            receiver,
+            assets,
+            shares,
+        }
+        .publish(e);
+        assets
+    }
+
+    fn max_withdraw(e: &Env, owner: Address) -> i128 {
+        to_assets(e, share_balance(e, &owner), Rounding::Floor)
+    }
+
+    fn preview_withdraw(e: &Env, assets: i128) -> i128 {
+        to_shares(e, assets, Rounding::Ceil)
+    }
+
+    fn withdraw(
+        e: &Env,
+        assets: i128,
+        receiver: Address,
+        owner: Address,
+        operator: Address,
+    ) -> i128 {
+        operator.require_auth();
+        check_amount(e, assets);
+        if assets > Self::max_withdraw(e, owner.clone()) {
+            panic_with_error!(e, VaultError::ExceededMaxWithdraw);
+        }
+        let shares = Self::preview_withdraw(e, assets);
+        send_assets(e, &owner, &operator, &receiver, assets, shares);
+        shares
+    }
+
+    fn max_redeem(e: &Env, owner: Address) -> i128 {
+        share_balance(e, &owner)
+    }
+
+    fn preview_redeem(e: &Env, shares: i128) -> i128 {
+        to_assets(e, shares, Rounding::Floor)
+    }
+
+    fn redeem(e: &Env, shares: i128, receiver: Address, owner: Address, operator: Address) -> i128 {
+        operator.require_auth();
+        check_amount(e, shares);
+        if shares > Self::max_redeem(e, owner.clone()) {
+            panic_with_error!(e, VaultError::ExceededMaxRedeem);
+        }
+        let assets = Self::preview_redeem(e, shares);
+        send_assets(e, &owner, &operator, &receiver, assets, shares);
+        assets
+    }
+}
+
+/// The shares, a SEP-41 token.
+#[contractimpl(contracttrait)]
+impl TokenInterface for AstroVault {
+    /// The asset's decimals plus the offset, as OpenZeppelin's vaults compute them.
+    fn decimals(env: Env) -> u32 {
+        asset(&env).decimals() + offset(&env)
+    }
+
+    // ... allowance, approve, balance, transfer, transfer_from, burn, burn_from,
+    // name, and symbol, as in any SEP-41 token
+}
+
+fn offset(e: &Env) -> u32 {
+    e.storage().instance().get(&DataKey::Offset).unwrap()
+}
+
+fn asset(e: &Env) -> TokenClient<'_> {
+    TokenClient::new(e, &AstroVault::query_asset(e))
+}
+
+/// shares = assets * (total_supply + 10^offset) / (total_assets + 1)
+fn to_shares(e: &Env, assets: i128, rounding: Rounding) -> i128 {
+    check_amount(e, assets);
+    let supply = AstroVault::total_supply(e) + 10i128.pow(offset(e));
+    let total = AstroVault::total_assets(e) + 1;
+    mul_div(e, assets, supply, total, rounding)
+        .unwrap_or_else(|_| panic_with_error!(e, VaultError::MathOverflow))
+}
+
+/// assets = shares * (total_assets + 1) / (total_supply + 10^offset)
+fn to_assets(e: &Env, shares: i128, rounding: Rounding) -> i128 {
+    check_amount(e, shares);
+    let total = AstroVault::total_assets(e) + 1;
+    let supply = AstroVault::total_supply(e) + 10i128.pow(offset(e));
+    mul_div(e, shares, total, supply, rounding)
+        .unwrap_or_else(|_| panic_with_error!(e, VaultError::MathOverflow))
+}
+
+/// Pulls with `transfer` when the operator is `from`, and with `transfer_from` otherwise.
+fn pull_assets(e: &Env, from: &Address, operator: &Address, assets: i128) {
+    let vault = e.current_contract_address();
+    if operator == from {
+        asset(e).transfer(from, &vault, &assets);
+    } else {
+        asset(e).transfer_from(operator, from, &vault, &assets);
+    }
+}
+
+/// Burns `shares` from `owner`, spending the operator's share allowance when the operator is not the
+/// owner, and sends `assets` to `receiver`.
+fn send_assets(
+    e: &Env,
+    owner: &Address,
+    operator: &Address,
+    receiver: &Address,
+    assets: i128,
+    shares: i128,
+) {
+    if operator != owner {
+        spend_allowance(e, owner, operator, shares);
+    }
+    burn_shares(e, owner, shares);
+    asset(e).transfer(&e.current_contract_address(), receiver, &assets);
+    Withdraw {
+        operator: operator.clone(),
+        receiver: receiver.clone(),
+        owner: owner.clone(),
+        assets,
+        shares,
+    }
+    .publish(e);
+}
+
+fn check_amount(e: &Env, amount: i128) {
+    if amount < 0 {
+        panic_with_error!(e, VaultError::NegativeAmount);
+    }
+}
+
+fn mint_shares(e: &Env, to: &Address, shares: i128) {
+    let supply = AstroVault::total_supply(e) + shares;
+    // Every conversion adds 10^offset to the supply, so leave room for it, or every
+    // later withdrawal would overflow.
+    if supply.checked_add(10i128.pow(offset(e))).is_none() {
+        panic_with_error!(e, VaultError::MathOverflow);
+    }
+    add(e, to, shares);
+    e.storage().instance().set(&DataKey::TotalSupply, &supply);
+    Mint {
+        to: to.clone(),
+        amount: shares,
+    }
+    .publish(e);
+}
+
+// ... share_balance, add, subtract, burn_shares, and spend_allowance keep the
+// share balances and allowances, as in any SEP-41 token
+```
+
+</CodeGroup>
+
+A few things are worth pointing out. `total_assets` reads the vault's balance, like both OpenZeppelin vaults, so the offset is doing the work against the inflation attack. `check_amount` refuses negative amounts, which a `uint256` never had to worry about. The constructor caps the offset at 10, the same limit OpenZeppelin's Stellar vault uses, since SEP-56 notes that bigger offsets add little protection and push the conversions closer to overflowing. And `mint_shares` refuses a mint that would leave the share supply within `10^offset` of `i128::MAX`. Without that check, the next conversion would overflow, and so would every withdrawal after it, locking the assets in the vault. (OpenZeppelin's Stellar vault has the same check.)
+
+<Note>
+
+This is here to show you the shape of a SEP-56 vault, and it isn't something to launch with. For one thing, it never extends the lifetime of anybody's share balance, so an idle holder's balance would eventually be [archived](/docs/learn/migrate/evm/design/storage). Test your own vault against the ERC-4626 behavior you're porting, the same way [Checking your port against the original](/docs/learn/migrate/evm/lookup/porting-solidity-math#parity) does for math.
+
+</Note>
+
+## Related pages {#related}
+
+- [Port a Solidity vault](/docs/learn/migrate/evm/start/port-a-vault): a simpler vault (one share per token, with no share price), ported step by step, with tests and a deployment.
+- [ERC-20 on Stellar](/docs/learn/migrate/evm/standards/erc-20): SEP-41, the interface the vault's shares and asset both use.
+- [Porting Solidity math](/docs/learn/migrate/evm/lookup/porting-solidity-math): `mul_div`, rounding, and checking your port against the original.
+- [Tokens and value for Solidity developers](/docs/learn/migrate/evm/design/tokens-and-value): how tokens move in and out of your contracts.
+- [OpenZeppelin Contracts and Toolings](/docs/tools/openzeppelin-contracts): the library's vault and token modules.
