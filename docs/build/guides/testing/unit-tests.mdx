@@ -7,6 +7,8 @@ import ComingFromEvm from "/snippets/evm/coming-from-evm.mdx";
 
 Unit tests are small tests that test one piece of functionality within a contract.
 
+A unit test runs the contract on the SDK's test host, which runs `soroban-env-host`, the same host the network runs to execute contracts. The test host differs from the network in a few ways that can let a call pass its test and fail on the network. [The Test Environment](/docs/build/guides/testing/test-environment) lists its defaults, the resource limits it checks, and those differences.
+
 <ComingFromEvm
   href="/docs/build/guides/testing/coming-from-foundry"
   title="Testing for Foundry users"
@@ -69,10 +71,110 @@ Most tests, even integration tests and fuzz tests, will look very similar to thi
 Tests are written in Rust, alongside the contract. Same tools. Same APIs. Same SDK. No context switching! Use your favorite Rust tools and libraries that you'd use for any Rust test.
 
 </Tip>
-<Info>
 
-The `Env` created at the beginning of the test is not a simulation of the Soroban Environment. It's the same Soroban Environment that mainnet uses to execute contracts, with test utilities enabled and a different storage backend.
+## Test Utilities {#testutils}
 
-The resources that a test measures differ more. A contract that is registered from its Rust type, as here, runs as native code without the Wasm virtual machine, so it uses far fewer instructions than its Wasm build does on the network. The SDK checks each contract call against a snapshot of the mainnet resource limits, but it does not measure resources that depend on the transaction size. To measure costs, register the compiled Wasm, and simulate the transaction on the network.
+The test utilities, such as `Address::generate` and the setters of `env.ledger()`, are compiled only when `soroban-sdk` has its `testutils` feature. A contract crate turns the feature on in its dev-dependencies. A contract that `stellar contract init` creates already has the line, with a test file that `cargo test` runs.
 
-</Info>
+```toml title="Cargo.toml"
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+```
+
+## Register a Contract {#register}
+
+A test registers a contract in one of two forms. `env.register(IncrementContract, ())`, as above, registers the contract's Rust type: the test compiles the contract as Rust and calls it without the Wasm virtual machine (VM). To run the contract in the VM, as the network does, import its compiled Wasm file with `contractimport!` and register the `WASM` constant it generates:
+
+```rust
+mod increment_wasm {
+    soroban_sdk::contractimport!(
+        file = "target/wasm32v1-none/release/soroban_increment_contract.wasm"
+    );
+}
+
+#[test]
+fn test_wasm() {
+    let env = Env::default();
+    let contract_id = env.register(increment_wasm::WASM, ());
+    let client = increment_wasm::Client::new(&env, &contract_id);
+
+    assert_eq!(client.increment(), 1);
+}
+```
+
+Build the Wasm file with `stellar contract build` before you run the test. The path is relative to the contract's `Cargo.toml`: in a workspace, such as the one `stellar contract init` creates, the Wasm file is in the workspace's `target` folder, so the path starts with `../../target/`. The second argument of `env.register` holds the constructor's arguments as a tuple, such as `(&admin,)` for a constructor that takes one address, and `()` for a contract with no constructor.
+
+What changes with the form you register:
+
+| What changes | Rust type | Wasm |
+| --- | --- | --- |
+| Costs that `env.cost_estimate()` reports | Leave out the VM's instantiation and execution, and reading the Wasm and extending its lifetime | Include them. In the test contract of [Resource Limits & Fees](/docs/build/guides/fees/resource-limits#cost-estimate), a call that writes three persistent entries of 100 bytes measured 32,474 instructions from its Rust type and 364,512 from its Wasm |
+| A contract built with too small a stack | Passes: the overflow does not show | Fails: the `try_` method returns `Error(Context, InvalidAction)`, and the plain method panics with `Error(WasmVm, IndexBounds)` |
+| A constructor that calls `require_auth`, registered with `env.register` | Passes with no authorization mode set | Fails with `Error(Context, InvalidAction)` unless the test calls `mock_all_auths_allowing_non_root_auth()` first |
+
+Instruction counts depend on the contract's code and on the network's cost parameters, so measure your own contract from its Wasm, and simulate the transaction on the network for its real cost. [Authorization in constructors](/docs/build/guides/testing/test-contract-auth#authorization-in-constructors) gives each registration form and how to run a constructor's checks. The mode that `mock_all_auths_allowing_non_root_auth()` sets stays on after the registration and lets a `require_auth` pass at any depth of a call, so set the mode the test needs, for example with `env.mock_all_auths()`, before the calls it checks.
+
+## Test Addresses {#addresses}
+
+`Address::generate(&env)` returns a new address for a test, and comes from the `testutils::Address` trait, imported as `Address as _`. The address it returns is a contract address, which can receive a Stellar asset with no [trustline](/docs/learn/fundamentals/stellar-data-structures/accounts#trustlines).
+
+```rust
+use soroban_sdk::testutils::Address as _;
+
+let user = Address::generate(&env);
+```
+
+## Read and Write a Contract's Storage {#as-contract}
+
+`env.as_contract(&contract_id, || ...)` runs the closure as if the contract executed it, so a test reads and writes the contract's storage through the contract's own keys. This helper reads the lifetime of a user's entry in a vault contract that keys each user's shares by `DataKey::Shares(user)`:
+
+```rust
+use soroban_sdk::testutils::storage::Persistent as _;
+
+fn shares_ttl(env: &Env, vault: &Address, user: &Address) -> u32 {
+    env.as_contract(vault, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Shares(user.clone()))
+    })
+}
+```
+
+## Move the Ledger {#move-ledger}
+
+A test sets the ledger through `env.ledger()`: `set_timestamp`, `set_sequence_number`, or `with_mut` to change several fields at once. A new test starts at ledger 0 with a timestamp of 0 ([Defaults of the Test Environment](/docs/build/guides/testing/test-environment#env-defaults)). This moves the time and the sequence number forward:
+
+```rust
+use soroban_sdk::testutils::Ledger as _;
+
+env.ledger().set_timestamp(1_700_000_000);
+env.ledger().with_mut(|l| l.sequence_number += 1_000);
+```
+
+Moving the sequence number past an entry's lifetime expires the entry. [Simulate an expired entry](/docs/build/guides/archival/test-ttl-extension#expired-entry) shows what a test then reads for a temporary and for a persistent entry.
+
+## Assert a Failure {#assert-failure}
+
+A generated client has two methods for each contract function: the plain method panics on an error, and the `try_` method returns it as a `Result`. When the function returns an error of its own error type, `try_` returns it as `Err(Ok(error))`, and the test compares it with `assert_eq!`. Here the vault's `withdraw` refuses to pay out more shares than the user deposited:
+
+```rust
+let result = client.try_withdraw(&user, &1001);
+assert_eq!(result, Err(Ok(Error::NotEnoughShares)));
+```
+
+A host error, such as a failed authorization, reaches `try_` without its cause: `Err(Ok(Error(Context, InvalidAction)))` for a function that declares no error type, and `Err(Err(Abort))` for a function that returns its own error type (soroban-sdk 30.0.0). The plain method's panic message starts with `HostError: ` and then the real error. To assert it, call the plain method in a test marked `#[should_panic(expected = "...")]`, which passes when the panic message contains the text:
+
+```rust
+#[test]
+#[should_panic(expected = "Error(Auth, InvalidAction)")]
+fn withdraw_without_authorization_fails() {
+    let env = Env::default();
+    let vault = env.register(Vault, ());
+    let client = VaultClient::new(&env, &vault);
+    let user = Address::generate(&env);
+
+    client.withdraw(&user, &1000);
+}
+```
+
+[Failed authorization](/docs/build/guides/testing/test-contract-auth#failed-authorization) covers testing a call that fails authorization. A call that crosses a resource limit panics from the `try_` method too: [Resource Limits in Tests](/docs/build/guides/testing/test-environment#resource-limits) shows how to assert it.

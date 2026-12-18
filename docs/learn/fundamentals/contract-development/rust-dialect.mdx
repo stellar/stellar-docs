@@ -28,7 +28,17 @@ The "contract dialect" has the following characteristics:
 
 Floating-point arithmetic in the guest is completely prohibited. Floating-point operations in Wasm have a few nondeterministic or platform-specific aspects: mainly NaN bit patterns, as well as floating-point environment settings such as rounding mode.
 
-While it is theoretically possible to force all floating-point code into deterministic behavior across Wasm implementations, doing so on some Wasm implementations may be difficult, costly, or error-prone. To avoid the complexity, all floating-point code is rejected at instantiation time.
+While it is theoretically possible to force all floating-point code into deterministic behavior across Wasm implementations, doing so on some Wasm implementations may be difficult, costly, or error-prone. To avoid the complexity, all floating-point code is rejected when the Wasm is uploaded.
+
+The build does not catch it: `stellar contract build` builds a contract that uses `f64` arithmetic with no warning. The upload is the step that fails. On the SDK's test host, `env.deployer().upload_contract_wasm` with that Wasm fails with `Error(WasmVm, InvalidAction)`, and the diagnostic event names the cause:
+
+```text wrap
+HostError: Error(WasmVm, InvalidAction)
+...
+   1: [Diagnostic Event] topics:[error, Error(WasmVm, InvalidAction)], data:"Module(Translation(TranslationError { inner: Validate(BinaryReaderError { inner: BinaryReaderErrorInner { message: "floating-point support is disabled", offset: 91, needed_hint: None } }) }))"
+```
+
+Since the upload is refused, floating-point code never runs in a contract.
 
 This restriction may be revisited in a future version.
 
@@ -44,11 +54,13 @@ The guest does, however, have a small linear memory available to it in cases whe
 
 This restriction is due to the limited ability of Wasm to support code-sharing: there is no standard way for the Wasm sandbox to provide shared "standard library" code within a guest, such as a memory allocator, nor does the host have adequate insight into the contents of the guest's memory to provide an allocator itself. Every contract that wishes to use dynamic allocation must therefore carry its own copy of an allocator.
 
+The SDK carries one: its `alloc` feature, off by default, registers a bump-pointer allocator for Rust's `alloc` APIs, such as `alloc::vec::Vec`. That allocator frees nothing until the invocation ends. The [Allocator example](/docs/build/smart-contracts/example-contracts/alloc) turns the feature on.
+
 Many instances where dynamic memory allocation might _seem_ to be required can also be addressed just as well with a library such as [heapless](https://docs.rs/heapless/latest/heapless). This library (and others of its kind) provide data structures with familiar APIs that _appear_ dynamic, but are actually implemented in terms of a single stack or static allocation, with a fixed maximum size established at construction: attempts to grow the dynamic size beyond the maximum size simply fail. In the context of a contract, this can sometimes be preferable behavior, and avoids the question of dynamic allocation entirely.
 
 ## Non-standard I/O {#non-standard-io}
 
-All standard I/O facilities and access to the operating system that a typical Rust program would expect to perform using the Rust standard library is prohibited; programs that try to import such functions from the host through (for example) the WASI interface will fail to instantiate, since they refer to functions not provided by the host.
+All standard I/O facilities and access to the operating system that a typical Rust program would expect to perform using the Rust standard library is prohibited; programs that try to import such functions from the host through (for example) the WASI interface are rejected when the Wasm is uploaded, since they refer to functions not provided by the host.
 
 No operating system, nor any simulation thereof, is present in the contract sandbox. Again, the repertoire of host objects and host functions is intended to replace and largely obviate the need for such facilities from the standard library.
 
@@ -56,7 +68,7 @@ This restriction arises from the fact that contracts need to run with _stronger_
 
 ## No multithreading
 
-Multithreading is not available. As with I/O functions, attempting to import any APIs from the host related to multithreading will fail at instantiation time.
+Multithreading is not available. As with I/O functions, attempting to import any APIs from the host related to multithreading will fail when the Wasm is uploaded.
 
 This restriction is similarly based on the need for contracts to run in an environment with strong determinism and serializable consistency guarantees.
 
@@ -65,6 +77,17 @@ This restriction is similarly based on the need for contracts to run in an envir
 The Rust `panic!()` facility for unrecoverable errors will trap the Wasm virtual machine immediately, halting execution at the instruction that traps rather than unwinding. This means that `Drop` code in Rust types will not run during a panic. This behavior is similar to the `panic = "abort"` profile that Rust code can (and often is) compiled with.
 
 This is not a hard restriction enforced by the host, but a soft configuration made through a mixture of SDK functions and flags used when compiling, in the interest of minimizing code size and limiting execution costs. It can be bypassed with some effort if unwinding and `Drop` code is desired, at the cost of greatly increased code size.
+
+## Integer overflow {#integer-overflow}
+
+Contracts are built with `overflow-checks = true` in the release profile, so an arithmetic operation whose result doesn't fit its type, such as `u32::MAX + 1`, fails the contract call instead of wrapping. `stellar contract build` refuses to build when the `[profile.release]` table doesn't set the key to `true`, so set it in the contract's `Cargo.toml` (the workspace's root `Cargo.toml` in a workspace):
+
+```toml title="Cargo.toml"
+[profile.release]
+overflow-checks = true
+```
+
+[Integer arithmetic](/docs/learn/fundamentals/contract-development/types/integer-arithmetic#overflow) covers which operations fail and which don't, the error a caller sees, and the [methods that check or wrap on purpose](/docs/learn/fundamentals/contract-development/types/integer-arithmetic#checked-methods).
 
 ## Pure-functional collections
 
@@ -84,13 +107,15 @@ The WebAssembly specification has grown significantly since its initial introduc
 
 Soroban intentionally limits which WebAssembly features it supports, to minimize the security-critical surface area and retain flexibility in choice of WebAssembly implementations. As of Rust `v1.84.0`, a new target `wasm32v1-none` was added to Rust that intentionally restricts itself to the "WebAssembly 1.0" subset of features, all of which Soroban supports.
 
-New Soroban contracts should be built with Rust `v1.84.0` or later, and use the `wasm32v1-none` target. The easiest way to do this is with `stellar contract build` from [stellar-cli], which targets `wasm32v1-none` and applies all required build settings automatically.
+New Soroban contracts should be built with Rust `v1.91.0` or later, the minimum that `soroban-sdk` 30.0.0 declares, and use the `wasm32v1-none` target. The easiest way to do this is with `stellar contract build` from [stellar-cli], which targets `wasm32v1-none`. It doesn't set the release profile's `overflow-checks` key for you: it refuses to build until your `Cargo.toml` sets it, as [Integer overflow](#integer-overflow) shows.
+
+`stellar contract build` is also required: with `soroban-sdk` 30, a plain `cargo build` for the `wasm32v1-none` target stops in the SDK's build script with `error: soroban-sdk requires stellar-cli v30.0.0+ to build a contract`. [Spec shaking](/docs/learn/fundamentals/contract-development/overview#spec-shaking) explains why.
 
 <Warning>
 
 The `wasm32-unknown-unknown` target is **not supported** for building Soroban contracts when using Rust 1.82 or newer. On those versions, `wasm32-unknown-unknown` enables WebAssembly features (reference-types, multi-value) that the Soroban runtime does not support. Attempting to build a contract for `wasm32-unknown-unknown` with Rust 1.82+ will produce a build error from the SDK's build script.
 
-Use `wasm32v1-none` (available with Rust 1.84+) as the build target, or use `stellar contract build` which selects the correct target automatically.
+Use `wasm32v1-none` (available from Rust 1.84; `soroban-sdk` 30.0.0 needs Rust 1.91.0 or later) as the build target, or use `stellar contract build` which selects the correct target automatically.
 
 </Warning>
 <Note>
