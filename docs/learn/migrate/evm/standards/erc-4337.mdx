@@ -1,0 +1,295 @@
+---
+title: "ERC-4337 on Stellar: contract accounts and __check_auth"
+sidebarTitle: ERC-4337
+description: "Port an ERC-4337 smart account to Stellar smart contracts. See where UserOperations, the EntryPoint, bundlers, paymasters, ERC-1271, and EIP-7702 went, and how __check_auth does the job of validateUserOp."
+---
+
+On Ethereum, [ERC-4337](https://eips.ethereum.org/EIPS/eip-4337) builds account abstraction on top of the protocol, with an EntryPoint contract, a separate mempool of UserOperations, bundlers that pack them into transactions, and paymasters that cover the gas. On Stellar, it's part of the protocol. Any contract can act as an account by implementing one function, `__check_auth`, and every contract that asks for an address's authorization works with it automatically. There's no EntryPoint to deploy, and nothing to register with.
+
+Here's what that means for the pieces you're used to:
+
+- **The network asks the account.** When a contract calls `require_auth()` on an address, and that address belongs to a contract, the host (the part of the network that runs contracts) calls that contract's `__check_auth` to decide. That's your `validateUserOp`, minus the plumbing.
+- **The user signs an authorization entry, not a transaction.** An entry holds a nonce, an expiration ledger, and the exact tree of calls it approves. It's the closest thing Stellar has to a UserOperation. [The signed call tree](/docs/learn/migrate/evm/design/authorization#signed-call-tree) explains what's inside.
+- **Someone else submits and pays.** A contract account can't be the source of a transaction, so an ordinary Stellar account (a relayer, or your own backend) sends the transaction and pays its fee. That one account does the jobs of both the bundler and the paymaster.
+
+This page maps each part of ERC-4337 to what does its job on Stellar. If `require_auth` is new to you, start with [`msg.sender` and `require_auth`](/docs/learn/migrate/evm/design/authorization#msg-sender), since everything here builds on it.
+
+## The parts of ERC-4337 {#parts}
+
+| ERC-4337 | On Stellar |
+| --- | --- |
+| UserOperation | An [authorization entry](#useroperation), with no gas or paymaster fields |
+| EntryPoint and `handleOps` | [Nothing in between](#entrypoint): the contract you call checks the account itself |
+| `validateUserOp(userOp, userOpHash, missingAccountFunds)` | [`__check_auth(signature_payload, signatures, auth_contexts)`](#check-auth), which only the host can call |
+| `executeUserOp`, or an account's `execute` | [Usually not needed](#entrypoint): the transaction calls the target contract directly |
+| `getNonce(sender, key)` | A [nonce in each entry](#nonces), any 64-bit number, in any order |
+| Bundlers and the UserOperation mempool | A [relayer](#bundler) that submits an ordinary transaction |
+| Paymasters, deposits, and stakes | The [relayer's account](#paymaster) pays the fee, and there's no shared deposit |
+| Factory and `getSenderAddress` | A [deployer and a salt](#factory) give the address before the account exists, but the address doesn't commit to the signer |
+| Validation rules, `verificationGasLimit` | The transaction's resource limits, which you get by [simulating with the signed entries](#simulation) |
+| ERC-1271 `isValidSignature` | [`__check_auth` again](#erc-1271), called when a contract asks for the account's authorization |
+| Aggregators | [None](#no-counterpart): each account checks its own entries |
+| EIP-7702 delegation | [None](#no-counterpart): a Stellar account can't hold contract code, but it has multisig built in |
+
+The Solidity on this page follows EntryPoint v0.7 and later. In v0.6, accounts and paymasters take a `UserOperation` instead of a `PackedUserOperation`, `postOp` has no `actualUserOpFeePerGas`, and there's no `executeUserOp`.
+
+## Where the code comes from {#library}
+
+There's no SEP for contract accounts, because the protocol itself defines them. [CAP-46-11](https://github.com/stellar/stellar-protocol/blob/347763fe47c4a23d0904ba502b2faa3ee64d70f9/core/cap-0046-11.md), the protocol's authorization framework, calls them "custom accounts", and they've been on the network since smart contracts launched in Protocol 20. When you write one, you have a few places to start:
+
+- **The SDK.** soroban-sdk declares `__check_auth` in the trait [`CustomAccountInterface`](https://docs.rs/soroban-sdk/latest/soroban_sdk/auth/trait.CustomAccountInterface.html), so you implement a trait instead of an interface.
+- **The example contracts.** The [Simple Account](/docs/build/smart-contracts/example-contracts/simple-account) checks one ed25519 key, and the [Complex Account](/docs/build/smart-contracts/example-contracts/complex-account) adds several signers and a spend limit. [Contract Accounts](/docs/build/guides/contract-accounts) lists the rest, including delegated, BLS, and post-quantum signers.
+- **OpenZeppelin.** [Their Stellar library](/docs/tools/openzeppelin-contracts) has a `stellar-accounts` crate with a smart account built from context rules, signers, and policies (simple and weighted thresholds, and a spending limit), plus an optional `execute` function. Its `stellar-fee-abstraction` crate helps you build a contract that collects fees in a token. Release 0.8.0 is built on soroban-sdk 28, so check that against the version in your project.
+
+On the client side, [Smart Account Kit](/docs/build/guides/contract-accounts/smart-wallets#client-sdks) is a TypeScript SDK for deploying OpenZeppelin smart accounts and signing with passkeys (its README says it hasn't had an independent security audit), and the [OpenZeppelin Relayer](/docs/tools/openzeppelin-relayer) submits transactions and pays their fees, either as a service you run or as OpenZeppelin's managed Stellar Channels. They're here to describe what exists, not as recommendations.
+
+## `validateUserOp` and `__check_auth` {#check-auth}
+
+```solidity Solidity
+function validateUserOp(
+    PackedUserOperation calldata userOp,
+    bytes32 userOpHash,
+    uint256 missingAccountFunds
+) external returns (uint256 validationData);
+```
+
+```rust Rust
+use soroban_sdk::{
+    auth::{Context, CustomAccountInterface},
+    contract, contracterror, contractimpl, contracttype,
+    crypto::Hash,
+    BytesN, Env, Vec,
+};
+
+#[contracttype]
+pub enum DataKey {
+    Signer,
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum AccountError {
+    NoSigner = 1,
+}
+
+#[contract]
+pub struct EdAccount;
+
+#[contractimpl]
+impl EdAccount {
+    pub fn __constructor(env: Env, public_key: BytesN<32>) {
+        env.storage().persistent().set(&DataKey::Signer, &public_key);
+    }
+}
+
+#[contractimpl]
+impl CustomAccountInterface for EdAccount {
+    type Signature = BytesN<64>;
+    type Error = AccountError;
+
+    #[allow(non_snake_case)]
+    fn __check_auth(
+        env: Env,
+        signature_payload: Hash<32>,
+        signature: BytesN<64>,
+        _auth_contexts: Vec<Context>,
+    ) -> Result<(), AccountError> {
+        let public_key: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Signer)
+            .ok_or(AccountError::NoSigner)?;
+        // Panics, which fails the authorization, if the signature doesn't verify
+        env.crypto()
+            .ed25519_verify(&public_key, &signature_payload.into(), &signature);
+        Ok(())
+    }
+}
+```
+
+The host calls `__check_auth` once for each authorization entry, the first time a contract's `require_auth` on the account matches it. It gets the hash the entry was signed over, the signatures (in whatever type your account defines), and the list of calls the entry approves, and it returns `Ok` or an error. The account above checks one ed25519 signature and ignores the list, so it approves anything its key signed.
+
+A few things are simpler than in `validateUserOp`:
+
+- **You don't check the caller.** Your `validateUserOp` has to make sure the EntryPoint called it. `__check_auth` is a reserved function, and the host won't let anyone else call it, whether that's a transaction or another contract. A direct call fails with `Error(Context, InvalidAction)`, and the diagnostic events say why:
+
+  ```text wrap
+  [Diagnostic Event] topics:[error, Error(Context, InvalidAction)], data:["can't invoke a reserved function directly", __check_auth]
+  ```
+
+- **It pays nothing.** There's no `missingAccountFunds`, because fees aren't the account's problem. They're [the relayer's](#paymaster).
+- **There's no validity window to return.** The entry carries its own expiration ledger, and the host refuses it after that.
+
+What you _do_ get is the list of calls, and that's where policies live: a spend limit, an allow list of contracts, or a session key that may only call one function. [Advanced contract account patterns](/docs/build/guides/contract-accounts/advanced-patterns) walks through them. Check _every_ context in the list, since it includes the calls nested under the top one and any contract the entry deploys, and refuse any context your policy doesn't recognize. A spend limit that only counts `transfer` amounts lets a session key sign an `approve`, and the spender then moves the funds with `transfer_from` without asking the account again.
+
+Stellar refuses [re-entry](/docs/learn/fundamentals/contract-development/contract-interactions/cross-contract#re-entry) outright, with one exception: one of the account's own functions can call `require_auth` on the account's address, and the host will call into `__check_auth` while the account is running. It doesn't go the other way, though. `__check_auth` can't make a contract call back into its own contract (calling your own Rust helper functions directly is fine).
+
+## `isValidSignature` (ERC-1271) {#erc-1271}
+
+```solidity Solidity
+function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4 magicValue);
+```
+
+ERC-1271 lets a contract say whether a signature made on its behalf is valid. On Stellar, `__check_auth` plays that part too, but it works differently in ways that matter:
+
+- **It isn't a view that anyone can call.** Only the host calls it, and only when a contract's `require_auth` on the account matches one of the account's entries.
+- **It approves calls, not hashes.** The entry names the contract, the function, and the arguments, and the host spends its nonce once it's used. `isValidSignature` is a view, so it can't spend anything: the contract that calls it has to stop replays itself, usually with a nonce inside the signed message.
+- **It can write state.** For example, it can count down a daily limit.
+
+So a contract that checked an ERC-1271 signature over an order would, on Stellar, call `require_auth_for_args` on the account with the order's fields, and the account's `__check_auth` runs from there. [Signed orders filled later](/docs/build/guides/auth/ethereum-signatures#register-order) shows that pattern. If what you need is a login to a web service, [SEP-45](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0045.md) covers web authentication for contract accounts. It's still a draft.
+
+## UserOperation and the authorization entry {#useroperation}
+
+Here's where each field of a UserOperation ends up:
+
+| UserOperation field | On Stellar |
+| --- | --- |
+| `sender` | The address in the authorization entry |
+| `nonce` | The entry's [nonce](#nonces) |
+| `callData` | The transaction's contract call. The entry signs the tree of calls it approves |
+| `signature` | The entry's signature, in whatever format the account's `__check_auth` accepts |
+| The chain ID and the EntryPoint, in `userOpHash` | The network ID, which is part of what's signed. An entry signed for Testnet fails on Mainnet |
+| The gas fields (`accountGasLimits`, `preVerificationGas`, and `gasFees` in `PackedUserOperation`) | None. The transaction carries the resource limits and the fee, and its source account sets them |
+| The paymaster fields (`paymasterAndData`) | None. The transaction's [source account pays](#paymaster) |
+| `factory`, `factoryData` (packed together as `initCode`) | None. The account [has to exist](#factory) by the time anything asks for its authorization |
+
+One difference matters to wallet developers. Your `userOpHash` covers the sender, so a signature for one account can't be used for another. On Stellar, the older kind of address credentials, `SOROBAN_CREDENTIALS_ADDRESS`, leaves the address out of what gets signed. So if two contract accounts accept the same key, a signature made for one can be accepted by the other, as long as the network, nonce, expiration, and calls all match. The address-bound kinds, `SOROBAN_CREDENTIALS_ADDRESS_V2` and `SOROBAN_CREDENTIALS_ADDRESS_WITH_DELEGATES`, arrived in Protocol 27 and include the address, so the copy fails.
+
+The JavaScript, Python, and Java SDKs ask simulation for the address-bound kind by default, and the Stellar CLI and a plain RPC request don't ([Simulate from another source account](/docs/build/guides/transactions/signing-soroban-invocations#simulate-from-another-source-account) has the details). `__check_auth` only gets the hash, so it can't tell which kind was signed. If your wallet uses one key for several accounts, check the credential type and the address _before_ you sign.
+
+## EntryPoint and `handleOps` {#entrypoint}
+
+ERC-4337's `handleOps` runs a verification loop over the UserOperations, and then an execution loop. On Stellar, there's no contract in the middle. Here's a single vault deposit from a contract account, beside a single UserOperation:
+
+| One ERC-4337 UserOperation | One vault deposit from a contract account |
+| --- | --- |
+| 1. The wallet builds the UserOperation and signs `userOpHash` | 1. The client simulates `deposit`, which returns an unsigned entry for the account. The client sets the expiration ledger, and the account's key signs the entry |
+| 2. The wallet sends it to a bundler with `eth_sendUserOperation` | 2. The client sends the signed entry to a relayer |
+| 3. The bundler calls the EntryPoint's `handleOps` | 3. The relayer submits a transaction that calls the vault's `deposit`, with its own account as the source and the signed entry attached |
+| 4. The EntryPoint calls the account's `validateUserOp`, then the paymaster's `validatePaymasterUserOp` | 4. The vault calls `require_auth` on the account, and the host calls the account's `__check_auth` |
+| 5. The EntryPoint calls the account, which calls the target | 5. The deposit carries on, and the token moves from the account to the vault |
+| 6. The EntryPoint charges the paymaster's deposit, or the account's, and pays the bundler | 6. The relayer's account pays the transaction's fee |
+
+Notice that the transaction calls the vault directly, with the account's address as an argument. That's why you usually don't need an `execute` function: the account doesn't make the call, it approves it. OpenZeppelin's smart account does have an optional `execute`, for the cases where the account itself needs to be the caller.
+
+## Nonces {#nonces}
+
+```solidity Solidity
+function getNonce(address sender, uint192 key) external view returns (uint256 nonce);
+```
+
+ERC-4337 splits its nonce into a 192-bit key and a 64-bit sequence, so that an account can have several streams of operations in flight. On Stellar, each entry carries a nonce that's any 64-bit number you like, in any order, so parallel operations don't need a key at all.
+
+The host remembers each nonce it has used for an address, and refuses it again until the later of the entry's expiration ledger and the end of a temporary entry's minimum lifetime. [`require_auth` implementation details](/docs/learn/fundamentals/contract-development/authorization#require_auth-implementation-details) has the exact rule. A transaction that fails on the network still costs its source account a fee and a sequence number, but it doesn't use up the nonces in its authorization entries, because nothing the call wrote is kept. So a failed submission doesn't cancel a signed entry: anyone who holds it can put it in a new transaction until it expires. [Withdraw a signed entry](/docs/build/guides/transactions/signing-soroban-invocations#withdraw-a-signed-entry) shows how to cancel one sooner.
+
+## Bundlers and the UserOperation mempool {#bundler}
+
+A smart account can't send a transaction on Stellar either, so somebody still has to wrap its approvals in one. The user signs only the authorization entries, and a relayer puts them in an ordinary transaction, with its own account as the source. There's no separate mempool and no special RPC method, just `sendTransaction`.
+
+You can run a relayer yourself or use a managed one, and [Choose a fee sponsorship approach](/docs/build/guides/transactions/fee-sponsorship) compares the options. Either way, the relayer's signature authorizes whatever the transaction lets its source account do, so a relayer has to check what it's about to sign. [What the fee-payer checks before signing](/docs/build/guides/transactions/signing-soroban-invocations#fee-payer-checks) lists those checks, with code.
+
+## Paymasters, deposits, and stakes {#paymaster}
+
+```solidity Solidity
+function validatePaymasterUserOp(
+    PackedUserOperation calldata userOp,
+    bytes32 userOpHash,
+    uint256 maxCost
+) external returns (bytes memory context, uint256 validationData);
+
+function postOp(
+    PostOpMode mode,
+    bytes calldata context,
+    uint256 actualGasCost,
+    uint256 actualUserOpFeePerGas
+) external;
+```
+
+An ERC-4337 paymaster pays from a deposit it keeps in the EntryPoint, and one that needs `postOp` also locks a stake there, since bundlers that follow ERC-7562 won't accept an unstaked paymaster that returns a `context`. On Stellar, you don't need a paymaster contract: the relayer's account pays the fee, the same way any transaction source does.
+
+A [fee-bump transaction](/docs/build/guides/transactions/fee-bump-transactions), where one account pays for another's transaction, doesn't help here: both the inner transaction's source and the fee payer have to be ordinary Stellar accounts. If you want users to pay you back in a token, a contract can collect the fee and then call the target, and OpenZeppelin's `stellar-fee-abstraction` crate has helpers for that.
+
+<Warning>
+
+**The relayer pays for failures, too.** A bundler drops a UserOperation that fails validation in simulation, and if one passes simulation and then fails validation on chain, the bundler pays for the reverted `handleOps`, which is why ERC-7562 limits what validation code can touch. On Stellar, a transaction whose `__check_auth` fails on the network is still included in the ledger, as a failed transaction: the relayer pays its fee (minus the refundable part of the resource fee), and its sequence number moves on. No rule set like ERC-7562 applies to `__check_auth`, so [simulate it](#simulation) right before you send it. Simulation doesn't stop a user who means to make the transaction fail, though, by using the entry's nonce first, say, or with a `__check_auth` that reads the ledger number. Authenticate your clients and limit what each can cost you ([What the fee-payer checks before signing](/docs/build/guides/transactions/signing-soroban-invocations#fee-payer-checks)).
+
+</Warning>
+
+## Simulating a call from a contract account {#simulation}
+
+ERC-4337 bundlers simulate validation under rules about the opcodes and storage it may touch, within a `verificationGasLimit`. On Stellar, the transaction declares its resources up front, and you get them from [simulation](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation). Contract accounts come with a catch, though.
+
+The first simulation, the one that tells you which entries need signing, runs in [recording mode](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation#recording-mode), and it doesn't call `__check_auth` at all. So its resource estimate leaves out the signature check, and any storage your `__check_auth` reads. Once the entries are signed, simulate again with them attached. That second run is in [enforcing mode](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation#enforcing-mode), which runs `__check_auth` for real. With the account above, the signed run uses about a million more CPU instructions than the recording run, and reads one more ledger entry (the key). A transaction sent with the recorded resources will usually fail.
+
+The same blind spot applies to authorizations that `__check_auth` asks for itself. If your account calls `require_auth` on a second address (a delegated signer, for example), recording mode doesn't return an entry for that address. Your client has to build that entry, have it signed, and simulate again. Since Protocol 27, an account can delegate with `env.custom_account().delegate_auth(&signer)` instead. That needs no second entry, because the delegates' signatures ride in the account's own entry, though the client still adds them and simulates again. The [Delegate Auth example](/docs/build/smart-contracts/example-contracts/delegate-auth) shows both sides.
+
+## Deploying an account {#factory}
+
+An ERC-4337 factory deploys accounts with `CREATE2`, and `getSenderAddress` tells you the address ahead of time, so the account can receive funds before it exists. A Stellar contract's address is predictable too, but it commits to less: it depends only on the deployer, the salt, and the network ([`new`, `CREATE2`, and factories](/docs/learn/migrate/evm/lookup/solidity-constructs#deploy) has the details). A `CREATE2` address also commits to the creation code and the constructor arguments, so when the signer is a constructor argument, as in the reference `SimpleAccountFactory`, whoever deploys there can't swap in a different signer. A Stellar address doesn't.
+
+That matters as soon as someone funds an address before the account is deployed. If your factory takes the salt and the signer as separate arguments and deploys with that salt as given, anyone who knows the salt can call the factory first, with that salt and their own key. The account at the funded address is then theirs, and so are the funds, and the real deployment fails because the address is taken. To close that gap, derive the salt from the signer's key inside the factory, so a different key always gets a different address:
+
+```rust Rust
+use soroban_sdk::{contract, contractimpl, contracttype, Address, BytesN, ContractExecutable, Env};
+
+#[contracttype]
+pub enum DataKey {
+    AccountWasm,
+}
+
+#[contract]
+pub struct AccountFactory;
+
+#[contractimpl]
+impl AccountFactory {
+    pub fn __constructor(env: Env, account_wasm: BytesN<32>) {
+        env.storage()
+            .instance()
+            .set(&DataKey::AccountWasm, &account_wasm);
+    }
+
+    // The salt is the signer's key, so the account at this address can only have that signer
+    pub fn deploy(env: Env, public_key: BytesN<32>) -> Address {
+        let wasm: BytesN<32> = env.storage().instance().get(&DataKey::AccountWasm).unwrap();
+        env.deployer()
+            .with_current_contract(public_key.clone())
+            .deploy_contract(ContractExecutable::Wasm(wasm), (public_key,))
+    }
+
+    pub fn address_for(env: Env, public_key: BytesN<32>) -> Address {
+        env.deployer()
+            .with_current_contract(public_key)
+            .deployed_address()
+    }
+}
+```
+
+Now the account at a key's address can only be the account code with that key as its signer. Someone else can still deploy it first, but that just deploys the right account for you. With a factory like this, a [Stellar Asset Contract](/docs/tokens/stellar-asset-contract) transfer to the predicted address works before the account is deployed, and the account can spend the tokens once it is. (One key gets one account here. If a key needs several, derive the salt from the key and an index.)
+
+What's missing is `factory` and `factoryData`: nothing in the entry deploys the account on first use. A `require_auth` on an address with no contract behind it fails, so the account has to exist by the time anything asks for its authorization. That doesn't have to mean a separate transaction. A contract can deploy the account and then make the call that needs its authorization, in one invocation, and an entry signed before deployment works there. Simulation refuses that by default, because the account's authorization isn't tied to the transaction's top-level call, so simulate with `authMode: "record_allow_nonroot"` to get the entry (in the JavaScript SDK, `server.simulateTransaction(tx, undefined, "record_allow_nonroot")`). Use that mode only for this kind of transaction. It also records an entry whose root isn't the call you meant, such as a bare token `transfer`, which [`approve` and `transferFrom`](/docs/learn/migrate/evm/design/authorization#approve-transferfrom) warns about, so check the root of each recorded entry before the user signs it.
+
+## Signers: passkeys, ed25519, and Ethereum keys {#signers}
+
+`__check_auth` can verify anything the host can, which covers a lot:
+
+- **Passkeys.** Contracts have been able to verify secp256r1 signatures, the kind most WebAuthn authenticators make, since Protocol 21. WebAuthn gives you a DER-encoded signature, and the host expects 64 bytes with a low `s` value, so convert it before you verify. That's stricter than Ethereum's P-256 precompile (RIP-7212 on rollups, EIP-7951 on mainnet), which accepts either `s`. Also check that the `challenge` in the signed `clientDataJSON` is the signature payload. That's the only thing tying the passkey's signature to this entry, so without it, any signature the passkey ever made would pass. [Smart wallets](/docs/build/guides/contract-accounts/smart-wallets) covers passkeys from start to finish.
+- **ed25519.** The same keys that Stellar accounts use, as in the example above.
+- **Ethereum keys.** `secp256k1_recover` returns the signer's 65-byte public key, and the last 20 bytes of the `keccak256` hash of its x and y coordinates are the address `ecrecover` would return. The host takes the recovery ID itself, not Ethereum's `v` of 27 or 28, so subtract 27 first. [Verifying an Ethereum signature](/docs/build/guides/auth/ethereum-signatures#verify) shows how.
+- **Post-quantum keys.** Since Protocol 30, contracts can verify ML-DSA. See [ML-DSA and post-quantum signatures](/docs/learn/fundamentals/contract-development/authorization#ml-dsa).
+
+And if multisig is all you're after, you may not need a contract account at all. A plain Stellar account has [signers and thresholds](/docs/learn/fundamentals/transactions/signatures-multisig) built in.
+
+## What doesn't carry over {#no-counterpart}
+
+Some parts of ERC-4337 don't have a match on Stellar, mostly because the problem they solve isn't there:
+
+- **The EntryPoint, its deposits and stakes, and the alternative mempool.** A relayer sends an ordinary transaction and pays for it.
+- **Aggregators.** Each account checks its own entries in its own `__check_auth`. An account can still verify an aggregate signature inside its own check, using the BLS12-381 host functions, as the [BLS Signature example](/docs/build/smart-contracts/example-contracts/bls-signature) does.
+- **EIP-7702.** A Stellar account (an address that starts with `G`) can't take on contract code, so it can't be upgraded in place. A contract account has an address of its own, which starts with `C`.
+
+## Related pages {#related}
+
+- [Authorization for Solidity developers](/docs/learn/migrate/evm/design/authorization): `require_auth`, the signed call tree, and the habits that change.
+- [Contract Accounts](/docs/build/guides/contract-accounts): when to use one, and where to start.
+- [Signing Soroban contract invocations](/docs/build/guides/transactions/signing-soroban-invocations#method-2-auth-entry-signing): the client's and the relayer's code for a sponsored call.
+- [Connecting from an EVM front end](/docs/tools/developer-tools/wallets#evm-front-end): signing an authorization entry in a wallet.

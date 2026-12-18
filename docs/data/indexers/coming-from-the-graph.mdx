@@ -1,0 +1,687 @@
+---
+title: "Coming from The Graph"
+sidebarTitle: "Coming from The Graph"
+description: "Index Stellar smart contracts when you know subgraphs: what replaces the manifest, the mappings, eth_getLogs, contract calls, and reorg handling, with a vault's subgraph ported to a small indexer on Stellar RPC."
+---
+
+If you've built a subgraph, you know the routine. You write a manifest that names a contract and the events you care about, a GraphQL schema for your entities, and some AssemblyScript mappings that turn each event into entities. Graph Node does the rest: it fetches the logs, calls your handlers, rolls back anything a chain reorganization undoes, and serves the result as a GraphQL API.
+
+Subgraphs don't run on Stellar. The Graph supports Stellar through [Substreams](#history) only, and our [indexers overview](/docs/data/indexers#custom-transformations) notes that it has no current plans to bring subgraphs over. The good news is that the ideas behind your subgraph travel well. Stellar smart contracts publish events with topics and data, Stellar RPC's `getEvents` method plays the part of `eth_getLogs`, and there's a whole category of work you get to delete, because a closed ledger is never reorganized.
+
+On this page, we'll map each piece of a subgraph to its Stellar counterpart, query a vault's events and state on Testnet, look at what finality changes for an indexer, and then port the vault's subgraph to a small indexer that reads Stellar RPC directly. We'll finish with where to find history older than the RPC window, the services that index Stellar for you, and the problems you're most likely to run into.
+
+## Subgraph concepts on Stellar {#mapping}
+
+Here's where each piece of a subgraph goes when you index a Stellar contract with Stellar RPC and your own code. The [port of the vault's subgraph](#steps) below puts them together.
+
+| In a subgraph | On Stellar |
+| --- | --- |
+| `subgraph.yaml` | Your own config: the contract IDs, a start ledger, and the [`getEvents` filters](#events) |
+| `dataSources[].source.address` | `contractIds` in a `getEvents` filter |
+| `startBlock` | `startLedger`, which has to be inside the RPC node's [retention window](#history) |
+| The ABI and the event signature | **Nothing to hash.** Topics are plain values, and the contract's interface in its Wasm lists every event ([events built for indexers](#events-for-indexers)) |
+| `eventHandlers` with `topic1` filters | Topic filters, where each segment is a topic's value as base64 XDR, `*`, or `**` ([filters](#events)) |
+| `callHandlers` | **No call traces.** Publish an event from the function you want to follow, which is what The Graph recommends on EVM networks too, since call handlers need a tracing API that some networks don't offer |
+| `blockHandlers` | [`getLedgers`](/docs/data/apis/rpc/api-reference/methods/getLedgers) |
+| Data source templates (factories) | Add each new contract ID to your filters |
+| `schema.graphql` and `@entity` | Your own database tables, keyed the way your entities were |
+| AssemblyScript mappings | Your own handlers, in any language with a Stellar SDK ([the port](#steps)) |
+| `event.params.user` | `scValToNative` on a topic or on the data ([decoding](#events)) |
+| `event.block.number`, `event.block.timestamp`, `event.logIndex` | `ledger`, `ledgerClosedAt`, and `id`, which is unique per event |
+| `Contract.bind(address).someView()` at the event's block | **Latest state only**, through `getLedgerEntries` or a simulated call ([reading state](#state)) |
+| Rolling back a reorganized block | **Nothing to roll back.** A closed ledger is final ([finality](#finality)) |
+| The subgraph's GraphQL API, Subgraph Studio, and The Graph Network | Yours to build and host, or a [hosted indexer](#history) |
+
+## Contract events and `getEvents` {#events}
+
+A Stellar smart contract declares an event as a Rust struct marked `#[contractevent]` and publishes it, and the [Solidity construct reference](/docs/learn/migrate/evm/lookup/solidity-constructs#events) shows that declaration beside Solidity's `event` and `emit`. Here's how the two compare once they land on chain:
+
+| A Solidity log | A Stellar contract event |
+| --- | --- |
+| The emitting contract's address | `contractId`, the contract's `C...` address |
+| Topic 0: the keccak hash of the event's signature, unless the event is `anonymous` | Topic 0: the struct's name in snake case, as a `Symbol` (or the symbols listed in `topics = [...]`) |
+| Up to three `indexed` parameters as the next topics (four in an `anonymous` event) | Each `#[topic]` field, in order, after the name |
+| The other parameters, ABI-encoded, as the data | One data value: by default a map from field name to value |
+| Block number and hash, transaction hash and index, and log index | `ledger`, `ledgerClosedAt`, `txHash`, `transactionIndex`, `operationIndex`, and `id` |
+| Can disappear in a reorganization until its block is finalized, about 15 minutes later | Final once its ledger closes |
+
+You read events with Stellar RPC's [`getEvents`](/docs/data/apis/rpc/api-reference/methods/getEvents), which is about as close to `eth_getLogs` as it gets: you give it a starting ledger and some filters, and it hands back matching events. Let's ask Testnet for a vault's `deposit` events. The vault publishes `deposit` with one topic after the name, the user's address, so the filter is the name's encoding followed by `*`:
+
+```bash
+curl -s https://soroban-testnet.stellar.org \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "getEvents",
+    "params": {
+      "startLedger": 6317733,
+      "filters": [
+        {
+          "type": "contract",
+          "contractIds": ["CACSEXCNF4YPLRTBSTTYL2ST6OO7KNQUAAA4N5E7LVC6A4LSZXXDJDJC"],
+          "topics": [["AAAADwAAAAdkZXBvc2l0AA==", "*"]]
+        }
+      ],
+      "pagination": { "limit": 10 }
+    }
+  }'
+```
+
+The response holds two deposits. Here's the first, with the second left out:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "events": [
+      {
+        "type": "contract",
+        "ledger": 6317736,
+        "ledgerClosedAt": "2026-12-18T16:45:35Z",
+        "contractId": "CACSEXCNF4YPLRTBSTTYL2ST6OO7KNQUAAA4N5E7LVC6A4LSZXXDJDJC",
+        "id": "0027134469504913408-0000000001",
+        "operationIndex": 0,
+        "transactionIndex": 37,
+        "txHash": "ed45d80f47ae3154cda1928eb4a5aff964e4b4f6c4f7dfe77abebbae12587753",
+        "topic": [
+          "AAAADwAAAAdkZXBvc2l0AA==",
+          "AAAAEgAAAAAAAAAAy+z9gm2OE+tiBF76TwszmkwnKDENGQoSOvuT7tC6DpU="
+        ],
+        "value": "AAAAEQAAAAEAAAAFAAAADwAAAAZhbW91bnQAAAAAAAoAAAAAAAAAAAAAAAA7msoAAAAADwAAAAZzaGFyZXMAAAAAAAoAAAAAAAAAAAAAAAA7msoAAAAADwAAAAx0b3RhbF9hc3NldHMAAAAKAAAAAAAAAAAAAAAAO5rKAAAAAA8AAAAMdG90YWxfc2hhcmVzAAAACgAAAAAAAAAAAAAAADuaygAAAAAPAAAAC3VzZXJfc2hhcmVzAAAAAAoAAAAAAAAAAAAAAAA7msoA"
+      }
+    ],
+    "cursor": "0027134495274565631-4294967295",
+    "latestLedger": 6317741,
+    "oldestLedger": 6196782,
+    "latestLedgerCloseTime": "1797612360",
+    "oldestLedgerCloseTime": "1797007561"
+  }
+}
+```
+
+That contract ID and those hashes come from a Testnet run. Testnet is reset roughly every three months, so by the time you read this they'll probably be gone. To follow along, deploy your own copy of the vault (its source is in [the port](#before-you-start)) and put its contract ID and deployment ledger in the requests.
+
+A few rules about filters are worth knowing before you write your first one, because they're where a subgraph developer's instincts can steer you wrong:
+
+- **A segment is the topic's exact encoding.** `AAAADwAAAAdkZXBvc2l0AA==` is the symbol `deposit` as base64 XDR, not the string. `*` matches any one topic, and `**`, which is allowed only at the end, matches any number of remaining topics.
+- **The topic count has to match.** With `eth_getLogs`, a filter with fewer topics than the log still matches. Here, a topic filter without `**` only matches events with exactly as many topics as it has segments. When we sent the same request with the name segment alone, Testnet returned no events at all. Add a `*` per extra topic, or end with `**`.
+- **Filters never look at the data.** A value you want to search by has to be a topic. A request takes up to 5 filters, each with up to 5 contract IDs and up to 5 topic filters of one to four segments, plus an optional `**` at the end. [Publish events from a Rust contract](/docs/build/guides/events/publish#find-events) walks through how a contract's event definition sets its topics.
+- **Name the contract.** Any contract can publish an event named `deposit`, just as any Solidity contract can emit a log with your event's signature. Keep `contractIds` in every filter, the same way your subgraph names `source.address`.
+
+In code, the JavaScript SDK takes care of the encoding, and `scValToNative` turns topics and data back into plain values:
+
+```js
+import { rpc, scValToNative, nativeToScVal } from "@stellar/stellar-sdk";
+
+const server = new rpc.Server("https://soroban-testnet.stellar.org");
+const vault = "CACSEXCNF4YPLRTBSTTYL2ST6OO7KNQUAAA4N5E7LVC6A4LSZXXDJDJC";
+
+// The `deposit` symbol as a filter segment, then one more topic (the user)
+const deposit = nativeToScVal("deposit", { type: "symbol" }).toXDR("base64");
+
+const page = await server.getEvents({
+  startLedger: 6317733,
+  filters: [
+    { type: "contract", contractIds: [vault], topics: [[deposit, "*"]] },
+  ],
+  limit: 100,
+});
+
+for (const event of page.events) {
+  const [name, user] = event.topic.map(scValToNative);
+  const data = scValToNative(event.value);
+  console.log(event.ledger, event.id, name, user, data);
+}
+
+// Next time, pass the cursor instead of a start ledger
+console.log("next cursor:", page.cursor);
+```
+
+```text
+6317736 0027134469504913408-0000000001 deposit GDF6Z7MCNWHBH23CARPPUTYLGONEYJZIGEGRSCQSHL5ZH3WQXIHJL5YI {
+  amount: 1000000000n,
+  shares: 1000000000n,
+  total_assets: 1000000000n,
+  total_shares: 1000000000n,
+  user_shares: 1000000000n
+}
+6317737 0027134473799761920-0000000001 deposit GC4EBI5QZWE3M5C4X3CMRHZOQNODNKMDMM4DW2CMEOI2BHS7NXHN6PRQ {
+  amount: 500000000n,
+  shares: 500000000n,
+  total_assets: 1500000000n,
+  total_shares: 1500000000n,
+  user_shares: 500000000n
+}
+next cursor: 0027134546814173183-4294967295
+```
+
+There's no `eth_subscribe` on Stellar RPC, so an indexer polls: it sends the `cursor` from its last response and gets whatever came after it. Today, a request returns up to 100 events unless you set `limit`, which can go up to 10,000, and a single request scans at most 10,000 ledgers past its start. That last part surprises people during a backfill: a request over a quiet stretch can come back with no events and a cursor that's moved forward, which means "keep going," not "you're done." The [`getEvents` reference](/docs/data/apis/rpc/api-reference/methods/getEvents) has the full parameter list, and [Ingest events published from a contract](/docs/build/guides/events/ingest) builds a small poller that stores events in a database.
+
+A few more things an indexer runs into:
+
+- **A call that fails records no events.** A failed transaction has none from its contract call, and when one contract calls another with `try_` and the callee fails, the callee's events are dropped ([failed calls](/docs/build/guides/events/publish#failed-calls-and-limits)).
+- **Duplicates are your problem.** If your poller retries or overlaps requests, it can see the same event twice. Key your records by the event's `id`, as the `getEvents` reference recommends.
+- **Payments publish events too.** Since Protocol 23, classic operations such as payments can emit `transfer`, `mint`, `burn`, `clawback`, `fee`, and `set_authorized` events, on nodes configured to emit them ([tracking the movement of value](/docs/learn/fundamentals/stellar-data-structures/events#tracking-the-movement-of-value)).
+
+## Events built for indexers {#events-for-indexers}
+
+In a subgraph, when an event doesn't carry everything you need, you reach for `Contract.bind(event.address)` and call a view function at the event's block. Stellar RPC can't read a contract's state as it stood at a past ledger ([more on that below](#state)). So on Stellar, the event is the whole story an indexer gets, and it pays to design your events with that in mind.
+
+The biggest habit to pick up: **carry the state after the change in the event's data.** If a deposit event holds the user's new share balance and the vault's new totals, an indexer can write them straight into its entities. If it holds only the amount, the indexer has to add up every earlier event, and one missed event leaves the total wrong until a full reindex. Here's the vault's deposit event, written the same way on both chains:
+
+<CodeGroup>
+
+```solidity Solidity
+event Deposit(
+    address indexed user,
+    uint256 amount,
+    uint256 shares,
+    uint256 userShares,
+    uint256 totalAssets,
+    uint256 totalShares
+);
+event Paused(bool paused);
+
+// in deposit(amount), after the shares are credited
+emit Deposit(
+    msg.sender,
+    amount,
+    shares,
+    sharesOf[msg.sender],
+    assets + amount,
+    totalShares
+);
+```
+
+```rust Rust
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Deposit {
+    #[topic]
+    pub user: Address,
+    pub amount: i128,
+    pub shares: i128,
+    pub user_shares: i128,
+    pub total_assets: i128,
+    pub total_shares: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Paused {
+    pub paused: bool,
+}
+
+// in deposit(env, user, amount), after the shares are credited
+Deposit {
+    user,
+    amount,
+    shares,
+    user_shares,
+    total_assets: total_assets + amount,
+    total_shares: total_shares + shares,
+}
+.publish(&env);
+```
+
+</CodeGroup>
+
+`Withdraw` has the same fields, and `Paused` exists because a reader that builds its view from events only learns about an admin's change if there's an event for it.
+
+You won't need an ABI file, either. Every `#[contractevent]` the contract publishes is recorded in the contract's interface inside its Wasm, and the Stellar CLI prints it:
+
+```bash
+stellar contract info interface --wasm target/wasm32v1-none/release/hello_world.wasm
+```
+
+```text
+#[soroban_sdk::contractevent(topics = ["deposit"], data_format = "map")]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Deposit {
+    #[topic]
+    pub user: soroban_sdk::Address,
+    pub amount: i128,
+    pub shares: i128,
+    pub user_shares: i128,
+    pub total_assets: i128,
+    pub total_shares: i128,
+}
+```
+
+The rest of the advice (which values to make topics, how to handle optional fields, and what to do when an event's shape changes) is in [Design events for readers](/docs/build/guides/events/publish#design-events). One detail matters for your handlers: with the default map data, a field that's an `Option` set to `None` is left out of the map, so read a missing key as an empty value rather than an error.
+
+## Reading contract state {#state}
+
+Sometimes you do need state that isn't in an event, like a balance from before you started indexing. Stellar RPC gives you two ways to read it, and both return the state as of the latest ledger:
+
+- [`getLedgerEntries`](/docs/data/apis/rpc/api-reference/methods/getLedgerEntries) reads stored entries directly by their key. A contract's storage isn't a set of numbered slots: each value is its own ledger entry, identified by the contract, a key, and a storage type ([how storage works](/docs/learn/migrate/evm/design/storage#the-rule)).
+- A simulated call ([`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction)) runs a read function, the same way you'd use `eth_call`. This is the way to go for values the contract computes rather than stores.
+
+The vault keeps each user's shares in persistent storage under `DataKey::Shares(user)`. Here's how to read one directly:
+
+```js
+import {
+  rpc,
+  xdr,
+  Address,
+  nativeToScVal,
+  scValToNative,
+} from "@stellar/stellar-sdk";
+
+const server = new rpc.Server("https://soroban-testnet.stellar.org");
+const vault = "CACSEXCNF4YPLRTBSTTYL2ST6OO7KNQUAAA4N5E7LVC6A4LSZXXDJDJC";
+const alice = "GDF6Z7MCNWHBH23CARPPUTYLGONEYJZIGEGRSCQSHL5ZH3WQXIHJL5YI";
+
+// The vault keeps DataKey::Shares(user) in persistent storage. A
+// #[contracttype] enum variant that holds a value is a vector: [name, value].
+const sharesKey = xdr.ScVal.scvVec([
+  nativeToScVal("Shares", { type: "symbol" }),
+  new Address(alice).toScVal(),
+]);
+
+const entry = await server.getContractData(
+  vault,
+  sharesKey,
+  rpc.Durability.Persistent,
+);
+console.log("shares:", scValToNative(entry.val.contractData.val));
+console.log("last modified in ledger:", entry.lastModifiedLedgerSeq);
+console.log("live until ledger:", entry.liveUntilLedgerSeq);
+```
+
+```text
+shares: 600000000n
+last modified in ledger: 6317738
+live until ledger: 6438695
+```
+
+`getContractData` builds the ledger key and calls `getLedgerEntries` for you. That "live until" line is new if you're coming from the EVM: every stored entry on Stellar has a lifetime, and [State Archival](/docs/learn/fundamentals/contract-development/storage/state-archival) explains what happens when it runs out. [Read contract data with ledger keys](/docs/build/guides/rpc/generate-ledger-keys) covers building keys for other storage layouts, and what you get back when an entry is missing or archived.
+
+The vault's `total_assets`, on the other hand, isn't stored anywhere: it's the vault's balance in its token, so you'd read it with a simulated call (`stellar contract invoke` with `--send=no` does that from the command line).
+
+Neither method takes a ledger number, so there's no Stellar version of an archive node answering `eth_call` at block 15,000,000. If your indexer needs to know a value at a past ledger, it has to have recorded it at the time, from an event or from the ledger metadata described in [Event history](#history).
+
+## No reorgs to handle {#finality}
+
+A good chunk of Graph Node's work goes into reorganizations. It keeps earlier versions of your entities so it can revert the ones a reorg undoes, and it pins each contract call to a block hash so the result stays correct if the chain changes underneath it ([The Graph's best practices](https://github.com/graphprotocol/docs/blob/fb27c588b8dc71565921d201d93729b6dc0dcaaf/website/src/pages/en/subgraphs/best-practices/overview.mdx)). If you've built your own indexer on Ethereum, you've probably written a version of the same logic, waited a number of confirmations before trusting a log, or read only up to the `finalized` block, about 15 minutes behind the chain's head.
+
+On Stellar, [a transaction's result is final as soon as its ledger closes](/docs/learn/fundamentals/transactions/transaction-lifecycle#finality). Closed ledgers aren't reorganized or rolled back. That guarantee comes from the [Stellar Consensus Protocol](/docs/learn/fundamentals/stellar-consensus-protocol), which puts safety ahead of liveness: when validators can't agree, the network waits instead of forking. For an indexer, that means:
+
+- Every event `getEvents` returns comes from a closed ledger, and it'll never be taken back. You can write it to your database right away.
+- There's no confirmation depth to wait for, and no block hashes to store so you can detect a fork later.
+- You don't need versioned entities or rollback code to stay correct.
+
+What doesn't go away is ordinary failure handling. Your poller can still crash halfway through a batch or fetch the same page twice, so keep your writes idempotent and keyed by event `id`, and store the cursor only after the batch it belongs to is saved.
+
+## Porting the vault's subgraph {#steps}
+
+Let's put the pieces together and port the vault's subgraph to a small indexer that reads Stellar RPC directly. Each part of the subgraph has a home in the code: the manifest becomes a few constants and a filter, the schema becomes some tables, the mappings become one handler per event name, and the loop at the bottom does Graph Node's job of fetching events and handing them out.
+
+### Before you start {#before-you-start}
+
+You'll need Node.js with `@stellar/stellar-sdk` installed (`npm install @stellar/stellar-sdk`), the [Stellar CLI](/docs/build/smart-contracts/getting-started/setup), and the vault deployed to Testnet. Here's the vault's full source. It takes deposits of one token, issues shares, and publishes the events from [Events built for indexers](#events-for-indexers):
+
+<Accordion title="The vault's source (lib.rs)">
+
+```rust
+#![no_std]
+
+use soroban_sdk::{contract, contractevent, contractimpl, contracttype, token, Address, Env};
+
+#[contracttype]
+pub enum DataKey {
+    Token,
+    Admin,
+    Paused,
+    TotalShares,
+    Shares(Address),
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Deposit {
+    #[topic]
+    pub user: Address,
+    pub amount: i128,
+    pub shares: i128,
+    pub user_shares: i128,
+    pub total_assets: i128,
+    pub total_shares: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Withdraw {
+    #[topic]
+    pub user: Address,
+    pub amount: i128,
+    pub shares: i128,
+    pub user_shares: i128,
+    pub total_assets: i128,
+    pub total_shares: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Paused {
+    pub paused: bool,
+}
+
+#[contract]
+pub struct Vault;
+
+#[contractimpl]
+impl Vault {
+    pub fn __constructor(env: Env, token: Address, admin: Address) {
+        env.storage().instance().set(&DataKey::Token, &token);
+        env.storage().instance().set(&DataKey::Admin, &admin);
+    }
+
+    /// Takes `amount` of the token from `user` and issues shares at the vault's current price.
+    pub fn deposit(env: Env, user: Address, amount: i128) -> i128 {
+        user.require_auth();
+        assert!(amount > 0, "amount must be positive");
+        assert!(!Self::paused(env.clone()), "vault is paused");
+        let total_assets = Self::total_assets(env.clone());
+        let total_shares = Self::total_shares(env.clone());
+        let shares = if total_shares == 0 {
+            amount
+        } else {
+            amount * total_shares / total_assets
+        };
+        assert!(shares > 0, "deposit too small");
+
+        let vault = env.current_contract_address();
+        Self::token_client(&env).transfer(&user, &vault, &amount);
+        let user_shares = Self::shares_of(env.clone(), user.clone()) + shares;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Shares(user.clone()), &user_shares);
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalShares, &(total_shares + shares));
+
+        Deposit {
+            user,
+            amount,
+            shares,
+            user_shares,
+            total_assets: total_assets + amount,
+            total_shares: total_shares + shares,
+        }
+        .publish(&env);
+        shares
+    }
+
+    /// Burns `shares` of `user` and pays out their part of the vault's assets.
+    pub fn withdraw(env: Env, user: Address, shares: i128) -> i128 {
+        user.require_auth();
+        assert!(shares > 0, "shares must be positive");
+        assert!(!Self::paused(env.clone()), "vault is paused");
+        let held = Self::shares_of(env.clone(), user.clone());
+        assert!(shares <= held, "not enough shares");
+        let total_assets = Self::total_assets(env.clone());
+        let total_shares = Self::total_shares(env.clone());
+        let amount = shares * total_assets / total_shares;
+
+        let user_shares = held - shares;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Shares(user.clone()), &user_shares);
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalShares, &(total_shares - shares));
+        let vault = env.current_contract_address();
+        Self::token_client(&env).transfer(&vault, &user, &amount);
+
+        Withdraw {
+            user,
+            amount,
+            shares,
+            user_shares,
+            total_assets: total_assets - amount,
+            total_shares: total_shares - shares,
+        }
+        .publish(&env);
+        amount
+    }
+
+    /// The admin pauses or resumes deposits and withdrawals.
+    pub fn set_paused(env: Env, paused: bool) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Paused, &paused);
+        Paused { paused }.publish(&env);
+    }
+
+    pub fn paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// The vault's token balance.
+    pub fn total_assets(env: Env) -> i128 {
+        Self::token_client(&env).balance(&env.current_contract_address())
+    }
+
+    pub fn total_shares(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TotalShares)
+            .unwrap_or(0)
+    }
+
+    pub fn shares_of(env: Env, user: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Shares(user))
+            .unwrap_or(0)
+    }
+
+    pub fn token(env: Env) -> Address {
+        env.storage().instance().get(&DataKey::Token).unwrap()
+    }
+}
+
+impl Vault {
+    fn token_client(env: &Env) -> token::TokenClient<'_> {
+        let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        token::TokenClient::new(env, &token)
+    }
+}
+```
+
+</Accordion>
+
+Start a project with `stellar contract init`, replace its `contracts/hello-world/src/lib.rs` with the vault, then build it and deploy it with native XLM as its token:
+
+```bash
+stellar contract init indexed-vault
+cd indexed-vault
+# replace contracts/hello-world/src/lib.rs with the vault's source
+stellar contract build
+stellar keys generate admin --network testnet --fund
+stellar contract deploy \
+  --wasm target/wasm32v1-none/release/hello_world.wasm \
+  --source admin --network testnet \
+  -- --token $(stellar contract id asset --asset native --network testnet) \
+  --admin admin
+```
+
+The last line printed is the vault's contract ID. Note the ledger the deployment landed in, too (the transaction link the CLI prints shows it): that's your start ledger. [Deploy to Testnet](/docs/build/smart-contracts/getting-started/deploy-to-testnet) walks through these commands in more detail. Then make a deposit or two with `stellar contract invoke`, so there's something to index.
+
+### The indexer
+
+```js
+import { rpc, scValToNative, nativeToScVal } from "@stellar/stellar-sdk";
+
+const server = new rpc.Server("https://soroban-testnet.stellar.org");
+
+// What subgraph.yaml held: the contract, where to start, and the events
+const VAULT = "CACSEXCNF4YPLRTBSTTYL2ST6OO7KNQUAAA4N5E7LVC6A4LSZXXDJDJC";
+const START_LEDGER = 6317733;
+const symbol = (name) =>
+  nativeToScVal(name, { type: "symbol" }).toXDR("base64");
+const filters = [
+  {
+    type: "contract",
+    contractIds: [VAULT],
+    topics: [
+      [symbol("deposit"), "*"],
+      [symbol("withdraw"), "*"],
+      [symbol("paused")],
+    ],
+  },
+];
+
+// What schema.graphql held: here, in-memory tables keyed like your entities
+const vaults = new Map();
+const accounts = new Map();
+const deposits = new Map();
+const withdrawals = new Map();
+
+function loadVault(id) {
+  if (!vaults.has(id)) {
+    vaults.set(id, { id, totalAssets: 0n, totalShares: 0n, paused: false });
+  }
+  return vaults.get(id);
+}
+
+// What mapping.ts held: one handler per event name
+function applyVaultEvent(event, user, data, records) {
+  const vault = loadVault(event.contractId.contractId());
+  vault.totalAssets = data.total_assets;
+  vault.totalShares = data.total_shares;
+  accounts.set(user, { id: user, shares: data.user_shares });
+  records.set(event.id, {
+    vault: vault.id,
+    account: user,
+    amount: data.amount,
+    shares: data.shares,
+    ledger: event.ledger,
+    timestamp: event.ledgerClosedAt,
+    txHash: event.txHash,
+  });
+}
+
+const handlers = {
+  deposit: (event, user, data) => applyVaultEvent(event, user, data, deposits),
+  withdraw: (event, user, data) =>
+    applyVaultEvent(event, user, data, withdrawals),
+  paused: (event, _user, data) => {
+    loadVault(event.contractId.contractId()).paused = data.paused;
+  },
+};
+
+// What Graph Node did: fetch, dispatch, and keep going
+let request = { startLedger: START_LEDGER, filters, limit: 100 };
+while (true) {
+  const page = await server.getEvents(request);
+  for (const event of page.events) {
+    const [name, user] = event.topic.map(scValToNative);
+    handlers[name](event, user, scValToNative(event.value));
+    console.log(event.ledger, name, user ?? "");
+  }
+  if (page.events.length > 0) {
+    console.log(vaults.get(VAULT), [...accounts.values()]);
+  }
+  // A real indexer saves its tables and page.cursor together, here
+  request = { cursor: page.cursor, filters, limit: 100 };
+  if (page.events.length === 0) {
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+  }
+}
+```
+
+Save it as `indexer.mjs` with your vault's contract ID and start ledger, and run it with `node indexer.mjs`. It catches up on the vault's history, then keeps polling for new events. Against the Testnet vault from earlier (two deposits, a withdrawal, and a pause), it printed:
+
+```text
+6317736 deposit GDF6Z7MCNWHBH23CARPPUTYLGONEYJZIGEGRSCQSHL5ZH3WQXIHJL5YI
+6317737 deposit GC4EBI5QZWE3M5C4X3CMRHZOQNODNKMDMM4DW2CMEOI2BHS7NXHN6PRQ
+6317738 withdraw GDF6Z7MCNWHBH23CARPPUTYLGONEYJZIGEGRSCQSHL5ZH3WQXIHJL5YI
+6317739 paused
+{
+  id: 'CACSEXCNF4YPLRTBSTTYL2ST6OO7KNQUAAA4N5E7LVC6A4LSZXXDJDJC',
+  totalAssets: 1100000000n,
+  totalShares: 1100000000n,
+  paused: true
+} [
+  {
+    id: 'GDF6Z7MCNWHBH23CARPPUTYLGONEYJZIGEGRSCQSHL5ZH3WQXIHJL5YI',
+    shares: 600000000n
+  },
+  {
+    id: 'GC4EBI5QZWE3M5C4X3CMRHZOQNODNKMDMM4DW2CMEOI2BHS7NXHN6PRQ',
+    shares: 500000000n
+  }
+]
+```
+
+A few things carry straight over from your subgraph. The handlers never read the contract: everything they write comes from the event, which is why the vault's events carry its totals. Records are keyed by the event's `id`, so replaying a page writes the same rows again instead of new ones. And because the ledgers are final, there's no rollback path anywhere in the loop.
+
+What this sketch leaves out is everything that makes an indexer durable: a real database, saving the cursor with each batch, and a GraphQL API (or any API) in front of the tables. That's where the general guides take over:
+
+- [Ingest events published from a contract](/docs/build/guides/events/ingest) stores events in a SQLite database on a schedule, in JavaScript, Python, Go, and Java.
+- [Consume previously ingested events](/docs/build/guides/events/consume) reads them back out and streams new ones.
+- [Build your own](/docs/data/indexers#build-your-own) indexer on ledger metadata, with [Galexie](/docs/data/indexers/build-your-own/galexie) and the [ingest SDK](/docs/data/indexers/build-your-own/ingest-sdk), when you need every ledger rather than one contract's recent events.
+
+## Checking the indexer's totals {#check}
+
+Since the vault's events carry its totals, what your indexer stores should match what the contract itself says. For the Testnet vault (deposits of 100 XLM and 50 XLM, then a withdrawal of 40 XLM worth of shares by the first account), the indexer ends with a `totalAssets` and a `totalShares` of 1,100,000,000 each, and 600,000,000 shares for the first account. (Amounts are in stroops, the smallest unit of XLM: 1 XLM is 10,000,000 stroops.) Simulated calls to `total_assets` and `total_shares` both returned `"1100000000"`, and `shares_of` for the first account returned `"600000000"`, the same value the [`getLedgerEntries` read](#state) found. Do the same check on your own indexer after a deposit and a withdrawal: it's the quickest way to catch a handler that reads the wrong field.
+
+## Event history and RPC retention {#history}
+
+Here's the part that catches subgraph developers off guard. Graph Node can sync a subgraph from the contract's first block, because an Ethereum node that keeps the chain's full history can serve logs all the way back to it. A Stellar RPC node keeps only a window of recent ledgers. Each operator chooses that window, and `getHealth` tells you what a given node keeps. Here's the public Testnet endpoint:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "status": "healthy",
+    "latestLedger": 6317874,
+    "latestLedgerCloseTime": "1797613025",
+    "oldestLedger": 6196915,
+    "oldestLedgerCloseTime": "1797008226",
+    "ledgerRetentionWindow": 120960
+  }
+}
+```
+
+That's 120,960 ledgers, which is seven days at about five seconds a ledger. Ask `getEvents` for anything older and you get an error instead of events (see [What can go wrong](#troubleshooting)).
+
+The simplest fix is not to need old history: start your indexer when you deploy the contract, and keep it running well inside the window. When you do need older events, these are the places to look:
+
+| Source | What it holds |
+| --- | --- |
+| A Stellar RPC node, [`getEvents`](/docs/data/apis/rpc/api-reference/methods/getEvents) | The node's retention window. `getHealth` reports its oldest ledger |
+| An RPC node with the beta [`queryEvents`](/docs/data/apis/rpc/api-reference/methods/queryEvents) method | Deeper history, on nodes run from the `archive-node-beta` tag or from a provider that offers one. Standard nodes don't have the method |
+| A [Galexie](/docs/data/indexers/build-your-own/galexie) data lake | Ledger metadata for any range of ledgers, which includes every transaction's contract events and every change to a ledger entry. You read it with your own code, built on the [ingest SDK](/docs/data/indexers/build-your-own/ingest-sdk) |
+| [Hubble](/docs/data/analytics/hubble) | The full history of the network in BigQuery, for analytics queries |
+| A hosted indexer | Services that index Stellar for you, a few of which are described below |
+
+If you'd rather not run the ingestion yourself, several services index Stellar data. These descriptions come from each service's own documentation; they're here to help you find your way, not as recommendations:
+
+- **The Graph** supports Stellar through [Substreams](https://github.com/graphprotocol/docs/blob/fb27c588b8dc71565921d201d93729b6dc0dcaaf/website/src/supportedNetworks/customContent/stellar.mdx), which streams Stellar's ledgers, transactions, and operations through modules written in Rust. If your team already uses Substreams on other chains, you can scaffold a Stellar project with `substreams init`.
+- **Goldsky** streams Stellar datasets, including ledgers, transactions, operations, events, and balances, on Mainnet and Testnet into your own database through its [Turbo pipelines](https://docs.goldsky.com/chains/stellar).
+- **Mercury** serves contract events and smart contract transactions for Mainnet and Testnet through its [API](https://docs.mercurydata.app/mercury-classic/introduction).
+- **SubQuery** runs projects made of a manifest, a GraphQL schema, and TypeScript handlers, much like a subgraph, with a handler kind for contract events ([SubQuery's Stellar docs](https://subquery.network/doc/indexer/quickstart/quickstart_chains/stellar.html)). You run a project on your own servers, or OnFinality hosts it. As of `@subql/node-stellar` 6.2.1, its Stellar node exits at the first Protocol 30 ledger that holds a muxed contract address, in any contract's transaction or event, and stops at the same ledger when restarted.
+
+The [indexers overview](/docs/data/indexers) lists more options, including APIs for common data like balances and transfer history.
+
+## What can go wrong {#troubleshooting}
+
+| You see | What's going on |
+| --- | --- |
+| `startLedger must be within the ledger range: 6196787 - 6317746` (JSON-RPC error `-32600`) | **Your start ledger is outside the node's window.** The two numbers are the oldest and newest ledgers the node holds. Start inside them, or read older ledgers from one of the [history sources](#history). The same message comes back for a ledger newer than the node's latest |
+| A `getEvents` filter returns nothing for events you know exist | **The filter has fewer segments than the event has topics.** Add a `*` for each remaining topic, or end the filter with `**` ([filters](#events)) |
+| A field is missing from some events' data | **That field was an `Option` set to `None`,** which the default map leaves out. Treat a missing key as an empty value |
+| No event for a call the user saw fail | **A failed call records no events.** Check the transaction's result with [`getTransaction`](/docs/data/apis/rpc/api-reference/methods/getTransaction) instead |
+
+---
+
+**Next**, if you're also moving a front end: [Connecting from an EVM front end](/docs/tools/developer-tools/wallets#evm-front-end) maps ethers and viem calls to their Stellar counterparts.

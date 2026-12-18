@@ -1,0 +1,175 @@
+---
+title: Stellar error messages for EVM developers
+sidebarTitle: Error messages
+description: "Look up the Stellar errors Solidity developers hit first, like Error(WasmVm, InvalidAction), Error(Auth, InvalidAction), and TxBadSeq, with the cause and the fix."
+---
+
+On the EVM, a failed call usually tells you something in your own words, like `"insufficient shares"` or the name of a custom error. Stellar errors can feel a bit more cryptic at first. `Error(WasmVm, InvalidAction)` isn't exactly a page-turner. The useful part is nearly always there, though. It's just on a different line than you'd expect.
+
+We'll start with how to read an error, since that will get you through most of them. After that come the messages that EVM developers tend to meet first, grouped by what you were doing at the time. Copy a piece of your error, search this page for it, and (fingers crossed) you'll find out what happened and what to do about it.
+
+The messages on this page come from Protocol 30, soroban-sdk 30.0.0, and stellar-cli 30.1.0. The exact wording can change between versions, so search for a short piece of your error, not the whole line.
+
+## How to read an error {#where}
+
+Most contract errors look like `Error(Type, Code)`. The type is the part of the system that noticed the problem, and the code says roughly what kind of problem it was. That's a starting point, but the _message_ that comes with it is much more helpful. Where you'll find that message [depends on how you ran the call](/docs/learn/fundamentals/contract-development/errors-and-debugging/debugging-errors#where-errors-appear).
+
+**In a test,** a failed call panics with the error, followed by an event log. The log is newest first, so the cause is usually near the bottom. Here's one from a factory contract that deployed the same vault twice (we've shortened the addresses and bytes, and left out line 2). Lines 0 to 3 only pass the error along. Line 4 is the one that tells you something, and line 5 is the call that started it all:
+
+```text wrap
+HostError: Error(Storage, ExistingValue)
+
+Event log (newest first):
+   0: [Diagnostic Event] topics:[error, Error(Storage, ExistingValue)], data:"escalating error to panic"
+   1: [Diagnostic Event] topics:[error, Error(Storage, ExistingValue)], data:["contract call failed", deploy_vault, [...]]
+   ...
+   3: [Failed Diagnostic Event (not emitted)] contract:CBKM...YK2V, topics:[error, Error(Storage, ExistingValue)], data:"escalating error to VM trap from failed host function call: create_contract_with_constructor"
+   4: [Failed Diagnostic Event (not emitted)] contract:CBKM...YK2V, topics:[error, Error(Storage, ExistingValue)], data:["contract already exists", Bytes(0729...2c9d)]
+   5: [Diagnostic Event] topics:[fn_call, CBKM...YK2V, deploy_vault], data:[...]
+```
+
+**When you simulate a call,** which the CLI does before it sends anything, you'll see a shorter list, and the cause comes _first_:
+
+```text wrap
+❌ error: transaction simulation failed: HostError: Error(Auth, ExistingValue)
+Error(Auth, ExistingValue): frame is already authorized
+Error(Auth, ExistingValue): escalating error to VM trap from failed host function call: require_auth
+```
+
+**When a transaction fails on the network,** there are two things to look at. The result says _that_ it failed, and the error event above it says _why_. The event spells the error a little differently, so `{"wasm_vm":"invalid_action"}` is our old friend `Error(WasmVm, InvalidAction)`:
+
+```text wrap
+❌ Error event: [{"symbol":"error"},{"error":{"wasm_vm":"invalid_action"}}] = {"vec":[{"string":"VM call trapped: UnreachableCodeReached"},{"symbol":"trap_if_flag"}]}
+❌ error: transaction submission failed: Some(
+    TransactionResult {
+        fee_charged: 1685,
+        result: TxFailed(
+            ...
+                        InvokeHostFunction(
+                            Trapped,
+```
+
+Passing a simulation doesn't guarantee that the transaction will succeed, because the contract's state can change in between. And just like on Ethereum, a transaction that fails on the network still costs you a fee.
+
+## Calling a contract {#calls}
+
+| Error | What happened, and what to do |
+| --- | --- |
+| `Error(WasmVm, InvalidAction)`<br />`VM call trapped: UnreachableCodeReached` | **The contract panicked.** If you've turned `require(ok, "reason")` into `panic!("reason")`, this is where your reason went: it isn't included in the compiled Wasm. [Return an error from a `#[contracterror]` enum](/docs/learn/migrate/evm/lookup/solidity-constructs#errors) instead, and the caller gets a number they can look up. An integer overflow ends up here too, and so does an argument of the wrong type. |
+| `Error(Contract, #1)`, or any other number | **The contract returned one of its own errors.** This is Stellar's version of a custom error. The number is the error's value in the contract's error enum. Check the event log to see _which_ contract it came from, because every contract picks its own numbers. If it's a token, see [tokens and payouts](#tokens). |
+| `Error(Context, InvalidAction)`<br />`Contract re-entry is not allowed` | **A contract was called while it was already running.** Think of a callback, or a flash loan receiver that calls the lender. Stellar [blocks that for you](/docs/learn/fundamentals/contract-development/contract-interactions/cross-contract#re-entry), so there's no `nonReentrant` modifier to port, but a design that relies on calling back needs to change. [Call patterns](/docs/learn/migrate/evm/design/call-patterns#re-entry) shows how. |
+| `Err(Ok(Error(Context, InvalidAction)))`, or `Err(Err(Abort))`, from a `try_` call | **The call failed, and the reason was left out.** A `try_` call passes along the contract's own errors, but [turns nearly everything else into one of these two](/docs/build/guides/conventions/cross-contract#same-error). Which one you get depends on the client: a client that knows the contract's error enum gives you `Err(Err(Abort))`. In a test, make the same call without `try_`, and read the event log. |
+| `Error(Storage, MissingValue)`<br />`trying to get non-existing value for contract instance`<br /><br />From the CLI: `Contract not found: C...` | **There's no contract at that address.** Check that you're on the right network. If it's on Testnet and used to work, the network may have been [reset](/docs/networks#testnet-and-futurenet-data-reset). |
+| `Error(WasmVm, MissingValue)`<br />`trying to invoke non-existent contract function`<br /><br />In a test that registers the contract as Rust: `Error(Context, MissingValue)`<br />`calling unknown contract function` | **The contract doesn't have a function with that name.** There's no `fallback` function to catch the call. Function names [can't be overloaded](/docs/learn/migrate/evm/lookup/solidity-constructs#names) either, so a port might have split one Solidity function into two names. |
+| `Error(WasmVm, UnexpectedSize)`<br />`VM call failed: Func(MismatchingParameterLen)` | **The number of arguments is wrong.** The contract may have been upgraded since you generated your client. Generate it again. In a test that registers the contract as Rust rather than Wasm, this one shows up as `Error(WasmVm, InvalidAction)` instead. |
+| `Error(Storage, ExistingValue)`<br />`contract already exists` | **Something is already deployed at that address.** As with `CREATE2`, the address [depends on who deploys and which salt they use](/docs/learn/migrate/evm/lookup/solidity-constructs#deploy). The code isn't part of it here, though, so a new version of your contract with the same salt still collides. Use a different salt. |
+| `Ok(Err(ConversionError))`, or `Ok(Err(Error(Value, UnexpectedType)))`, from a `try_` call | **The call worked, but the return value isn't the type you expected.** Careful with this one: because the call succeeded, whatever it changed _stays_ changed ([the four outcomes of a `try_` call](/docs/build/guides/conventions/cross-contract#four-outcomes)). Check that your interface matches the contract. |
+
+## Authorization {#authorization}
+
+[There's no `msg.sender`](/docs/learn/migrate/evm/design/authorization#msg-sender) on Stellar. A function takes the address it needs approval from as an argument, and calls `require_auth()` on it. The network then looks for a signed approval that matches the call, which is called an _authorization entry_. [Authorization](/docs/learn/fundamentals/contract-development/authorization) explains the whole system.
+
+| Error | What happened, and what to do |
+| --- | --- |
+| `Error(Auth, InvalidAction)`<br />`Unauthorized function call for address` | **Nobody approved this exact call.** In a test, you probably haven't set up any approvals yet, so start with [`mock_all_auths()`](/docs/build/guides/testing/test-contract-auth). On the network, either the wrong account signed, or something changed after they did. The arguments are part of what's signed, so an [amount that's based on a live price](/docs/learn/migrate/evm/design/authorization#amount-from-state) can be enough to break it. If your contract moves its _own_ tokens through another contract, it may need to call `authorize_as_current_contract`. |
+| `Error(Auth, InvalidAction)`<br />`failed account authentication with error` | **The approval is there, but the wrong key signed it.** The event just before it usually says `signer does not belong to account`. Have the account named in the approval sign it with one of its own keys. |
+| `Error(Auth, InvalidAction)`<br />`[recording authorization only] encountered authorization not tied to the root contract invocation for an address.` | **An address is approving a call that isn't at the top.** A user called contract A, which called contract B, and only B called `require_auth()` on the user. Simulation and `mock_all_auths()` refuse that by default, since it's easy for a user to sign something they didn't intend. Usually, the fix is to call `require_auth()` in contract A too. If it's what you meant to do, use `mock_all_auths_allowing_non_root_auth()` in tests, or `--auth-mode non-root` in the CLI (which asks you to confirm before it signs, or add `--auto-sign` in a script). |
+| `Error(Auth, ExistingValue)`<br />`frame is already authorized` | **The same call checked the same address twice.** It's an [easy one to port by accident](/docs/learn/migrate/evm/design/authorization#duplicate-authorization): a modifier becomes a helper function that calls `require_auth()`, and then the function body calls it again. Keep one of them. |
+| `Error(Auth, ExistingValue)`<br />`nonce already exists for address` | **This signed approval has already been used.** Each one only works once. That's the [replay protection](/docs/learn/migrate/evm/design/authorization#signed-call-tree) you'd normally write yourself, so have the user sign a new one. |
+| `Error(Auth, InvalidInput)`<br />`signature has expired` | **The approval's expiration ledger has passed.** It's like the [`deadline` on a permit](/docs/build/guides/auth/ethereum-signatures#eip-712), except that it's counted in ledgers (about five seconds each) instead of seconds. Ask for a new signature. |
+| `Error(Auth, InvalidInput)`<br />`signature expiration is too late` | **The expiration is too far in the future.** There's no "forever" here, so `type(uint256).max` has no equivalent. The limit is the network's [maximum TTL](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl). Something much shorter is a better idea anyway. |
+| `Missing signing key for account G...`, from the CLI | **The call needs approval from an account that the CLI can't sign for.** You passed an address, and it isn't one of your saved keys. Run the command as that account, or add its key with `stellar keys add`. |
+
+## Tokens and payouts {#tokens}
+
+These come from the [Stellar Asset Contract](/docs/tokens/stellar-asset-contract), which is what your contract talks to when it uses an asset like USDC, or XLM itself. If you're used to ERC-20, the surprise is that the _recipient_ can be the problem. An ordinary account needs a [trustline](/docs/learn/fundamentals/stellar-data-structures/accounts#trustlines) before it can hold an asset, which is a way of opting in. [Payouts can fail because of the recipient](/docs/learn/migrate/evm/design/tokens-and-value#payouts) has some designs that cope with this.
+
+A few of these share a number, so look at the message as well. Other token contracts use different numbers altogether.
+
+| Error | What happened, and what to do |
+| --- | --- |
+| `Error(Contract, #13)`<br />`trustline entry is missing for account` | **The account hasn't opted in to this asset,** or the account doesn't exist. The recipient needs to add a trustline. If one recipient in a loop has this problem, the whole payout fails, so let people claim what they're owed instead. |
+| `Error(Contract, #11)`<br />`balance is deauthorized` | **The asset's issuer has frozen this holder, or hasn't approved them yet.** Only the issuer (or the contract's admin) can change that. Contract addresses can need approval too. |
+| `Error(Contract, #10)`<br />`balance is not sufficient to spend` | **A contract tried to send more than it has.** If the contract has never held the token, the message starts with `zero balance` instead. |
+| `Error(Contract, #10)`<br />`resulting balance is not within the allowed range` | **An account tried to send more than it can spend,** or the recipient's trustline has a limit and this would go over it. With XLM, remember that an account has to keep a [minimum balance](/docs/learn/fundamentals/lumens#minimum-balance), so it can't spend everything it holds. |
+| `Error(Contract, #9)`<br />`not enough allowance to spend` | **The `transfer_from` is for more than the allowance.** It might also have expired, since allowances have an end date here. Often, you don't need an allowance at all: the user can [approve a plain `transfer`](/docs/learn/migrate/evm/design/authorization#approve-transferfrom) as part of calling your contract. |
+| `Error(Contract, #9)`<br />`live_until is greater than max_live_until_ledger`, or `live_until must be >= ledger sequence` | **The allowance's last ledger is out of range.** There's no "never expires" here. The furthest you can go is the network's [maximum TTL](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl) from now, which a contract can read with `env.ledger().max_live_until_ledger()`. A ledger that's already past only works with an amount of 0, which revokes the allowance. |
+| `Error(Contract, #14)`<br />`transfer amount is below minimum balance for new account` | **You sent XLM to an account that doesn't exist, and it wasn't enough to create it.** Send at least 1 XLM, which is currently twice the [base reserve](/docs/learn/fundamentals/lumens#base-reserves). |
+| `Error(Contract, #14)`<br />`account has insufficient reserve for new trustline` | **The account can't afford another trustline.** Each one raises the account's minimum balance by a base reserve, currently 0.5 XLM. The account needs a little more XLM first. |
+| `Error(Contract, #12)`<br />`spent amount is too large for an i64`, or `received amount is too large for an i64` | **The amount is too big for an account to send or hold.** The interface accepts an `i128`, but accounts store balances as 64-bit numbers. If it shows up with an ordinary amount, look for a leftover `1e18`, because Stellar assets have [7 decimals](/docs/learn/migrate/evm/design/tokens-and-value#decimals). |
+| `Error(Contract, #6)`<br />`account entry is missing` | **You asked for the XLM balance of an account that doesn't exist.** An unused address has a balance of zero on Ethereum, but here there's nothing to read. Sending 0 XLM to one fails the same way. |
+| `Error(Contract, #2)`<br />`issuer does not have AUTH_REVOCABLE set` | **This asset can't be frozen.** The issuer has to turn that on, with an account flag. See [issuer controls](/docs/learn/migrate/evm/design/tokens-and-value#issuer-controls). |
+| `Error(Contract, #10)`<br />`trustline isn't clawbackable`, `balance isn't clawbackable`, or `no balance to clawback` | **This balance can't be clawed back.** Either the issuer never turned on clawback, or this balance was opened before they did. Turning it on later doesn't change balances that already exist. And a contract address that has never held the asset has nothing to claw back. |
+
+The Stellar Asset Contract has a few more errors than this. They're all in its [list of contract errors](/docs/tokens/stellar-asset-contract#contract-errors).
+
+## Resource limits {#limits}
+
+You won't find "out of gas" on this page. A Stellar transaction doesn't have one gas limit. It has several limits, one for each kind of resource: CPU instructions, memory, storage entries, bytes written, events, and so on. Going over any one of them fails the call, no matter how much you have left of the others, and paying more won't help. (Ethereum caps the gas in a transaction these days too, so that part may feel familiar.) Mainnet's values are listed in [Mainnet's resource limits](/docs/build/guides/fees/resource-limits#limits-table).
+
+The good news is that [your tests check most of these by default](/docs/build/guides/testing/coming-from-foundry#limits), so this is where you'll usually see them first.
+
+| Error | What happened, and what to do |
+| --- | --- |
+| `Error(Budget, ExceededLimit)`<br />`invocation resource limits are exceeded: instructions: 400001873 > 400000000` | **The call did too much work.** Look for a long loop, or hashing inside of one. Split the work over several transactions. In simulation, you'll see the error without any numbers, so run it in a test to find out how far over you are. |
+| `invocation resource limits are exceeded:` followed by one or more of these:<br />`total footprint ledger entries: 403 > 400`<br />`write ledger entries: 201 > 200`<br />`write bytes: 135072 > 132096`<br />`contract events size bytes: 18224 > 16384` | **The call touched too much storage, or emitted too many events.** A loop over every holder is the usual suspect. Handle them in batches, or let each user claim their own. Note that a test counts every entry you write twice toward the 400 (the network doesn't), so a test can fail slightly early. |
+| `Invocation exceeded the transaction resource limits, it's likely going to fail when executed in a real network.` | **This is the same problem,** printed by the test environment as a warning. The lines below it list which limits you went over. |
+| `Error(Budget, ExceededLimit)` in a test with a long chain of calls, either with `memory bytes: 41993926 > 41943040` or with no numbers at all | **The call ran out of memory.** Every contract in the chain holds on to its own memory, with a 1 MiB stack by default. In our tests, about 35 contracts deep was enough. Make the chain shorter, or [give each contract a smaller stack](/docs/build/guides/fees/resource-limits#call-depth). |
+| ``called `Result::unwrap()` on an `Err` value: HostError: Error(Budget, ExceededLimit)``, with no event log | **The test environment ran out of room for its own record-keeping.** It can happen with around 45 token transfers in one call, even when the call itself is fine. The [payout guide](/docs/build/guides/tokens/pay-out-from-a-contract#loops-and-limits) explains how to raise that limit in a test. |
+| `TxSorobanInvalid`, or `txSOROBAN_INVALID` | **The network turned the transaction away before running it,** because of the resources it declares. A call that writes more than 200 entries can pass simulation and then fail like this. The CLI only prints the code, but the `sendTransaction` response from RPC has a message, like `transaction entry-write resources exceed network config limit`. |
+
+## Storage and math {#storage}
+
+| Error | What happened, and what to do |
+| --- | --- |
+| `Error(Storage, InvalidAction)`<br />`trying to extend temporary entry past max TTL allowed by network` | **You asked a temporary entry to live longer than the network allows.** Use a smaller number of ledgers. If the data really has to stick around, it should be in persistent storage. [Planning for lifetimes](/docs/learn/migrate/evm/design/storage#lifetimes) can help you choose. |
+| `Error(Storage, ExceededLimit)`<br />`trying to access contract data key outside of the footprint` | **The transaction used storage that it didn't declare.** Every transaction [lists its storage up front](/docs/learn/migrate/evm/start/platform#transaction), and simulation writes that list for you. If somebody changes the contract's state in the meantime, your call might take a different path and need something that isn't on the list. Simulate again, and send the new transaction. |
+| `Error(Object, ArithDomain)`<br />`overflow has occurred` | **A `U256` calculation went wrong.** You'll get this for an overflow, and for a division by zero too. (With ordinary integers like `i128`, you get `Error(WasmVm, InvalidAction)` instead.) Use a `checked_` method if you want to [handle it yourself](/docs/learn/migrate/evm/lookup/porting-solidity-math#overflow). |
+
+## Building your contract {#build}
+
+When the compiler fails, the CLI ends with `❌ error: exit status exit status: 101`. That only means the compiler stopped. Scroll up for the real error.
+
+| Error | What happened, and what to do |
+| --- | --- |
+| `error: soroban-sdk requires stellar-cli v30.0.0+ to build a contract` | **You built for Wasm with `cargo build`.** Use `stellar contract build`, and update the CLI if you're on an older version. (A plain `cargo build` for your own machine, and `cargo test`, are fine, but neither one gives you a Wasm file.) |
+| `` invalid Cargo.toml configuration: `overflow-checks` is not enabled for profile `release` `` | **Your build wouldn't catch overflows.** Rust turns those checks off in release builds, unlike Solidity since 0.8. Add `overflow-checks = true` under `[profile.release]` in your workspace's `Cargo.toml`. |
+| `error: contract function name is too long: 33, max is 32`<br />`error: argument name too long, max length 30 characters` | **You'll need a shorter name.** Function names can have up to 32 characters, and argument names up to 30. |
+
+## Sending transactions {#submission}
+
+Errors that start with `Tx` are about the transaction itself, before your contract gets involved. Different tools spell them differently: `TxBadSeq` in the CLI is `txBAD_SEQ` in the docs, and `tx_bad_seq` in JSON from RPC. The same goes for the results that start with `INVOKE_HOST_FUNCTION_`. The CLI shows `INVOKE_HOST_FUNCTION_TRAPPED` as `InvokeHostFunction(Trapped)`, spread over a few lines.
+
+| Error | What happened, and what to do |
+| --- | --- |
+| `TxBadSeq` | **This is Stellar's "nonce too low" (or too high).** An account's sequence number has to go up by exactly one each time. Load the account again, and rebuild the transaction. You'll also see this one if you send a second transaction before the first has made it into a ledger. |
+| `TRY_AGAIN_LATER` | **The server isn't taking this transaction right now.** Usually, it already has one waiting from the same account. You [can't line up a row of nonces](/docs/learn/migrate/evm/start/platform#accounts) like you can on Ethereum: only one transaction per account can be waiting at a time. Wait for the first to finish, or use [channel accounts](/docs/build/guides/transactions/channel-accounts) to send several at once. |
+| `Account not found: G...`, from the CLI | **The account doesn't exist yet.** A new key is only a key until somebody sends it some XLM. On Testnet, run `stellar keys fund <name> --network testnet`. |
+| `TxBadAuth` | **The signature doesn't match.** A common cause is signing for one network and sending to another, because the network's passphrase is part of what gets signed. Pass the same `--network` to every command. |
+| `OpBadAuth`, or `TxBadAuthExtra` | **The number of signatures is off.** With `OpBadAuth`, the account needs more of them. With `TxBadAuthExtra`, there's one that isn't needed. [Multisig for admin keys](/docs/learn/migrate/evm/lookup/tools#multisig) has the steps for collecting them. |
+| `INVOKE_HOST_FUNCTION_TRAPPED` | **The contract failed on the network.** It's the closest thing to a plain "execution reverted". Look at the error event for the reason, and then find that error on this page. |
+| `INVOKE_HOST_FUNCTION_RESOURCE_LIMIT_EXCEEDED` | **The call needed more than the transaction declared.** That's as close as you'll get to [setting the gas limit](/docs/learn/migrate/evm/start/platform#fees) too low. Simulate again. If the amount of work depends on something that changes quickly, add some room to the result. |
+| `INVOKE_HOST_FUNCTION_INSUFFICIENT_REFUNDABLE_FEE` | **The fee didn't cover storage rent or events.** Use the fee that simulation gives you, or a bit more. What isn't used from this part of the fee comes back to you. |
+| `INVOKE_HOST_FUNCTION_ENTRY_ARCHIVED`<br />`trying to access an archived contract data entry` | **The call needs data whose lifetime ran out.** The data isn't lost. Simulate again, and the new transaction will restore it before your contract runs. Then have a look at [planning for lifetimes](/docs/learn/migrate/evm/design/storage#lifetimes), so that it doesn't happen to your users. |
+| `Invalid URL Bring Your Own: https://developers.stellar.org/docs/data/rpc/rpc-providers`, from the CLI | **You haven't chosen an RPC provider for Mainnet.** The CLI doesn't come with one. Pick one from the [list of providers](/docs/data/apis/rpc/providers), and pass its address with `--rpc-url`. |
+| `--auth-mode=enforce requires a transaction with existing authorization entries`, from the CLI | **You're checking signatures that don't exist yet.** A new call hasn't been signed. Leave out `--auth-mode`, and the CLI will work out which signatures it needs. |
+
+## When there's no error at all {#symptoms}
+
+These are arguably worse. Everything seems to work, and then a number is wrong, or a test passes when it really shouldn't. For security bugs that stay just as quiet, see [EVM bug classes on Stellar](/docs/learn/migrate/evm/lookup/bug-classes).
+
+| What you're seeing | What's probably going on |
+| --- | --- |
+| Amounts are off by a factor of 100,000,000,000 | There's an 18-decimal constant in your code, and the asset has 7. See [decimals](/docs/learn/migrate/evm/design/tokens-and-value#decimals). |
+| Your contract's token balance is higher than its records say | Anybody can send tokens to your contract, and none of your code runs when they do. [Keep your own count](/docs/learn/migrate/evm/design/tokens-and-value#balance-accounting) instead of relying on the balance. |
+| You wrote a value, and now it reads as `None` | It was in temporary storage, and it expired. [What a missing entry means](/docs/build/guides/storage/storage-strategies#missing-entry) covers when that's a problem. |
+| A test passes, even after you delete a `require_auth()` | `mock_all_auths()` approves everything, so it can't notice a missing check. Use `mock_auths` with the approvals you expect, and [add a test where they're missing](/docs/learn/migrate/evm/design/authorization#test). |
+| A payout works in tests, and fails on the network | `Address::generate` makes contract addresses, and those don't need a trustline. [Testing your payouts](/docs/learn/migrate/evm/design/tokens-and-value#test) shows how to use a real account. |
+| `stellar contract invoke --cost` doesn't print a cost | It only does that when a transaction is sent, and yours was only simulated. Add `--send=yes`, or use `env.cost_estimate()` in a test. |
+| `stellar network settings` doesn't match Mainnet | If you don't name a network (and haven't set a default), you get Testnet's settings. Add `--network mainnet` and an `--rpc-url`. |
+
+## Still stuck? {#help}
+
+It happens to all of us. [Debugging contract errors](/docs/learn/fundamentals/contract-development/errors-and-debugging/debugging-errors) goes through each stage of a transaction in more detail, and a [block explorer](/docs/tools/developer-tools/block-explorers) can show you what happened to a transaction that's already on the network.
+
+If neither of those gets you there, come and ask in the [Stellar Developer Discord](https://discord.gg/stellardev). Bring the full error text, and the transaction hash if you have one. And if you run into a message that really ought to be on this page, please [open an issue](https://github.com/stellar/stellar-docs/issues) so we can add it.

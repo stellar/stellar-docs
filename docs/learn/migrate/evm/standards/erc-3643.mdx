@@ -1,0 +1,367 @@
+---
+title: "ERC-3643 on Stellar: permissioned tokens and SEP-57"
+sidebarTitle: ERC-3643
+description: "Port an ERC-3643 (T-REX) security token to Stellar. Compare a Stellar asset's issuer controls with a SEP-57 contract token, and see how forcedTransfer, freezes, recovery, and compliance map."
+---
+
+If you've issued a security token on Ethereum, you've probably met T-REX, which was standardized as [ERC-3643](https://eips.ethereum.org/EIPS/eip-3643). The token won't move unless the receiver is verified in an identity registry and a compliance contract says the transfer follows the rules. Agents appointed by the owner can freeze wallets, force transfers, and move a lost wallet's balance to a new one.
+
+Stellar gives you two ways to do that job, and it's worth deciding between them before you port a single function:
+
+- **A Stellar asset with issuer controls.** Every [asset](/docs/tokens/anatomy-of-an-asset) issued by a Stellar account can require the issuer's approval before anyone holds it, and it can let the issuer freeze holders and claw back balances. There's no contract to write, and contracts use the asset through its built-in [Stellar Asset Contract](/docs/tokens/stellar-asset-contract) (SAC).
+- **A contract token that follows [SEP-57](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0057.md).** SEP-57 is based on T-REX as ERC-3643 implements it, with identity and compliance in contracts next to the token. If you're porting T-REX itself, this is the one that will look familiar.
+
+We'll start with how the two compare, then cover the Stellar asset route, and then go through SEP-57 one function at a time.
+
+<Info>
+
+SEP-57 is a draft (version 0.4.0, as of this writing), which means details can still change. It's still a reasonable thing to build on: OpenZeppelin, who wrote it, ship an implementation of it in their Stellar library. Check the version at the top of the SEP before you finalize a contract.
+
+</Info>
+
+## The short version {#two-routes}
+
+| ERC-3643 feature | Stellar asset | SEP-57 contract token |
+| --- | --- | --- |
+| Only verified investors can hold | The [authorization required](#classic-asset) flag, then the issuer approves each holder | The [identity verifier](#identity-compliance) checks every sender and receiver |
+| Compliance rules on each transfer (`canTransfer`) | [SEP-8](#classic-asset): the issuer approves each transaction off-chain | [Compliance hooks](#compliance-hooks) that run inside every transfer |
+| Freeze a wallet (`setAddressFrozen`) | `set_authorized(holder, false)`, if the issuer set the revocable flag. An account's open offers [can still trade](#classic-asset) | [`set_address_frozen`](#setaddressfrozen) |
+| Freeze part of a balance | Not available | [`freeze_partial_tokens`](#freezepartialtokens) |
+| Pause the token | Not available | [`pause`](#pause) |
+| Force a transfer, or recover a lost wallet | `clawback` from one holder and `mint` to the other, if the issuer set the clawback flag | [`forced_transfer`](#forcedtransfer) and [`recover_balance`](#recoveryaddress) |
+| Agents | The SAC's admin, which can be [a contract](/docs/build/guides/tokens/custom-sac-admin) with its own rules | An [`operator` argument](#agent-roles) on every admin function, with a role check you choose |
+
+The Stellar asset route gets you to production sooner and with fewer moving parts, as long as your rules fit those flags. What usually tips the balance toward a contract token is a rule they can't express, like a cap on the number of holders, a restriction that depends on the investor's country, a lockup period, or an identity attestation that's checked on-chain. [The asset issuance stack](/docs/tokens/asset-issuance-stack) walks through that decision in more detail.
+
+## A Stellar asset with issuer controls {#classic-asset}
+
+A Stellar asset is issued by an ordinary Stellar account, and its controls are [flags](/docs/tokens/control-asset-access#controlling-access-to-an-asset-with-flags) on that account. Here's how they line up with what a T-REX agent does:
+
+- **Authorization required** is your allowlist. An account opens a [trustline](/docs/learn/fundamentals/stellar-data-structures/accounts#trustlines) to hold the asset, and it can't receive anything until the issuer approves that trustline. A contract address doesn't need a trustline, but it does need the same approval, through `set_authorized(id, true)` on the SAC.
+- **Authorization revocable** lets the admin freeze a holder with `set_authorized(holder, false)`. Without this flag, that call fails with `Error(Contract, #2)`. For a contract address, that's a full freeze. For an account, it leaves the trustline authorized to maintain its liabilities, so the account's open offers on the DEX stay, and other traders can still fill them, and its liquidity pool deposits stay in the pool. To cancel the offers and redeem the pool shares too, the issuer clears both authorization flags with the [Set Trustline Flags operation](/docs/learn/fundamentals/transactions/list-of-operations#set-trustline-flags), which an admin contract can't do.
+- **Clawback enabled** lets the admin burn from a holder with `clawback(from, amount)`, and it needs the revocable flag too. Paired with a `mint` to a new address, that's how you'd do a forced transfer or a recovery.
+
+These are the SAC's admin functions, and the admin starts out as the issuer. You can [hand the admin role to a contract](/docs/build/guides/tokens/custom-sac-admin), which lets you put a multisig, a timelock, or your own rules in front of it. The issuer account keeps its own powers, though: until you lock it, it can still mint, claw back, and change trustline flags with ordinary operations, outside those rules. The SAC never asks the admin about ordinary transfers, though, so an admin contract can freeze holders one at a time, but it can't look at a particular payment and block it.
+
+<Warning>
+
+**Turn on clawback before anybody holds your asset.** The flag only applies to trustlines, and contract balances, created _after_ the issuer sets it. You can't turn it on later and reach the holders you already have. [Flags and contracts](/docs/tokens/control-asset-access#flags-and-contracts) covers what each flag does for a balance held by a contract.
+
+</Warning>
+
+For per-transfer rules, there's [SEP-8](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0008.md), the standard for regulated assets. A wallet sends each transaction to the issuer's approval server, which checks it against the issuer's rules. If it passes, the issuer signs it, usually after wrapping the payment between operations that authorize the holders and then take that authorization away again. That's the job `canTransfer` does in T-REX, done off-chain. Keep in mind that SEP-8 was written for transactions that a wallet builds from ordinary operations, and it doesn't cover contract calls. A transaction that calls a contract can only have one operation, so the issuer can't wrap it the same way. And a contract that holds the asset needs its own balance authorized, after which it can pass the asset on with no approval per transfer. So SEP-8 isn't a good fit for an asset that's meant to move through contracts.
+
+If you want more detail on the classic route, [Pausing, freezing, and admin burns](/docs/learn/migrate/evm/design/tokens-and-value#issuer-controls) compares each control with a contract token, and [Choosing between a Stellar asset and a contract token](/docs/learn/migrate/evm/design/tokens-and-value#asset-or-token) covers the wider choice. The rest of this page is about SEP-57.
+
+## Where the code comes from {#library}
+
+There are three sources you'll want to keep open:
+
+- **The standards.** [ERC-3643](https://eips.ethereum.org/EIPS/eip-3643) is final. [SEP-57](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0057.md) is a draft, and its `RWAToken` trait extends the SEP-41 token interface. Its "Deviations from ERC-3643" section lists what it changed, and why.
+- **OpenZeppelin.** [Their Stellar library](/docs/tools/openzeppelin-contracts) implements SEP-57 in the `rwa` module of its `stellar-tokens` crate, along with a set of compliance modules and identity contracts. Their `RWAToken` trait also requires their `Pausable` and `FungibleTotalSupply` traits. Release 0.8.0 is built on soroban-sdk 28, and a contract that uses soroban-sdk 30 won't compile with it, so check your SDK version first.
+- **The [T-REX reference implementation](https://github.com/ERC-3643/ERC-3643/tree/4.1.3).** It's handy for comparing behavior, since it sometimes differs from the ERC's text. We'll point those spots out as we go.
+
+## Functions and events {#functions}
+
+| ERC-3643 | SEP-57 | What's different |
+| --- | --- | --- |
+| [`transfer`, `transferFrom`](#transfer), and the other ERC-20 functions | The SEP-41 functions, plus `total_supply()` | The sender is verified too, and compliance runs as a hook after the balances move |
+| [`forcedTransfer(from, to, amount)`](#forcedtransfer) | `forced_transfer(from, to, amount, operator)` | Compliance modules see it, flagged as forced, and can still refuse it |
+| [`mint(to, amount)`](#mint) | `mint(to, amount, operator)` | Compliance runs too |
+| [`burn(userAddress, amount)`](#burn) | `burn(user_address, amount, operator)` | Same name as SEP-41's holder `burn` |
+| [`recoveryAddress(lost, new, onchainID)`](#recoveryaddress) | `recover_balance(old_account, new_account, operator)` | Split into two steps |
+| [`setAddressFrozen`, `isFrozen`](#setaddressfrozen) | `set_address_frozen`, `is_frozen` | The setter takes `operator` |
+| [`freezePartialTokens`, `unfreezePartialTokens`, `getFrozenTokens`](#freezepartialtokens) | `freeze_partial_tokens`, `unfreeze_partial_tokens`, `get_frozen_tokens` | The setters take `operator` |
+| [`pause()`, `unpause()`, `paused()`](#pause) | `pause(caller)`, `unpause(caller)` | No `paused` getter in the SEP |
+| [`onchainID()`, `setOnchainID`](#onchainid) | `onchain_id()` | No setter in the SEP |
+| [`version()`](#version) | `version()` | Nothing |
+| [`setName`, `setSymbol`](#setname) | None | No setters in the SEP |
+| [`identityRegistry()`, `setIdentityRegistry`](#identityregistry) | `identity_verifier()`, `set_identity_verifier(..., operator)` | An identity verifier replaces the registry |
+| [`compliance()`, `setCompliance`](#compliance) | `compliance()`, `set_compliance(..., operator)` | The setter takes `operator` |
+| [Seven `batch` functions](#batch) | None | Not part of the SEP |
+| [`addAgent`, `removeAgent`, `isAgent`](#agent-roles) | None | Each admin function takes the acting address |
+| [Events](#events) | Mostly the same names | A few fields and events are gone |
+
+## Compliance checks on transfer {#compliance-hooks}
+
+```solidity Solidity
+function canTransfer(address _from, address _to, uint256 _amount) external view returns (bool);
+function transferred(address _from, address _to, uint256 _amount) external;
+```
+
+```rust Rust
+fn transferred(
+    e: &Env,
+    from: AccountSnapshot,
+    to: AccountSnapshot,
+    amount: i128,
+    kind: TransferKind,
+    token: Address,
+);
+```
+
+This is the biggest change in SEP-57, so it's worth understanding before you port anything else. ERC-3643 checks first and acts second: the token calls `canTransfer` before it moves anything, and `transferred` afterward so the compliance contract can update its records.
+
+SEP-57 has no pre-check. The token moves the balances, then calls one hook on the compliance contract (`transferred`, `created`, or `destroyed`), still inside the same call. A module that doesn't like what it sees panics, and the failure takes the whole call with it, balance changes included. So the result is the same as refusing up front, and there's only one function per operation to get right.
+
+There's a second reason for the design. While a hook runs, the token is still in the middle of its call, and Stellar refuses any call back into a contract that's already running ([Reentrancy](/docs/learn/migrate/evm/design/call-patterns#re-entry) explains that rule). A module can't ask the token for a balance, so the token hands each account over as an `AccountSnapshot` (its address, its balance before the operation, and how much of it is frozen), along with a `TransferKind` that says whether this was a standard transfer, a delegated one with the spender's address, or a forced one. OpenZeppelin's version adds a fourth kind, `Recovery`, for a [recovered wallet](#recoveryaddress).
+
+What about the people who called `canTransfer` (along with `isVerified`) to see whether a transfer would go through?
+
+- **An app or a wallet** can [simulate](/docs/learn/migrate/evm/start/platform#transaction) the transfer instead. Simulation runs the call, hooks included, against a recent copy of the ledger, and tells you whether it failed. Unlike `canTransfer`, which only covered the compliance rules, it also catches a frozen wallet, a pause, or an unverified receiver.
+- **A contract**, like an exchange, can't simulate. It calls the token's `transfer` through the client's `try_transfer`, which returns an error instead of failing the caller, and undoes everything the failed transfer did. [`try`/`catch`](/docs/learn/migrate/evm/design/call-patterns#failing-calls) covers how that works.
+
+If you're writing a compliance module that keeps state for each token, protect its hooks. The token calls the compliance contract, and the compliance contract calls each module, so inside a module `token.require_auth()` always fails: the host only accepts a contract's authorization for the calls it makes directly. Instead, store which compliance contract is bound to each token, let only the module's admin change that, and have each hook call `require_auth()` on the compliance contract bound to `token`. That's the job `onlyComplianceCall` does in T-REX, and OpenZeppelin's modules do it with `get_compliance_address`. The checks SEP-57 lists, `token.require_auth()` and refusing a `token` that isn't bound, belong in the compliance contract's own hooks, which the token calls directly (T-REX's `onlyToken`). Without these checks, anybody could call a hook directly, with a token they don't control, and corrupt that token's records in your module. A module that only checks a rule and stores nothing doesn't need them, since the worst a stranger can do is fail their own call.
+
+## `transfer` and `transferFrom` {#transfer}
+
+In ERC-3643, a transfer fails unless the sender has enough unfrozen balance, the receiver is verified, neither wallet is frozen, the token isn't paused, and compliance allows it.
+
+SEP-57 keeps SEP-41's `transfer` and `transfer_from`, with the same signatures you'll find in [ERC-20 on Stellar](/docs/learn/migrate/evm/standards/erc-20#transfer). Inside, the token asks the identity verifier about _both_ the sender and the receiver, where T-REX only checks the receiver, then calls the `transferred` hook. So an investor whose verification lapses can't send tokens either, until they're verified again or an agent moves the tokens with `forced_transfer` (which, in OpenZeppelin's token, only checks the receiver). A `transfer_from` reaches the hook as a delegated transfer, carrying the spender's address.
+
+## `forcedTransfer` {#forcedtransfer}
+
+```solidity Solidity
+function forcedTransfer(address _from, address _to, uint256 _amount) external returns (bool);
+```
+
+```rust Rust
+fn forced_transfer(e: &Env, from: Address, to: Address, amount: i128, operator: Address);
+```
+
+ERC-3643's text says a forced transfer only needs a verified receiver, and skips the compliance rules. The reference implementation skips `canTransfer` but still calls `transferred` afterward, so modules keep their books up to date without being asked whether the transfer may happen. SEP-57 has no separate check to skip: the `transferred` hook runs with the kind set to `Forced`, and each module decides for itself whether its rule applies. A rule like a lockup is expected to let a court-ordered seizure through, while a module that keeps count of holdings still updates its books. Since any module can still refuse, check how each one you use treats `Forced`. Nothing is returned, so there's no `bool` to check.
+
+## `mint` {#mint}
+
+```solidity Solidity
+function mint(address _to, uint256 _amount) external;
+```
+
+```rust Rust
+fn mint(e: &Env, to: Address, amount: i128, operator: Address);
+```
+
+Here's one of those spots where the ERC's text and the reference implementation disagree. The text says `mint` skips the compliance rules, but [the reference `mint`](https://github.com/ERC-3643/ERC-3643/blob/4.1.3/contracts/token/Token.sol#L454-L459) calls `canTransfer` before it mints. SEP-57 mints only to a verified address and then calls the `created` hook, which is closer to the reference implementation.
+
+## `burn` {#burn}
+
+```solidity Solidity
+function burn(address _userAddress, uint256 _amount) external;
+```
+
+```rust Rust
+fn burn(e: &Env, user_address: Address, amount: i128, operator: Address);
+```
+
+This is an agent's burn, and in SEP-57 it calls the `destroyed` hook. Watch out for the name, though. SEP-41 already has a `burn(from, amount)` that a holder uses on their own tokens, and a contract can't export two functions with the same name. If you implement both traits as written, the build fails, starting with this error:
+
+```text wrap
+error[E0428]: the name `__RwaToken__burn__invoke_raw` is defined multiple times
+```
+
+So you'll have to choose. OpenZeppelin's example RWA token keeps the operator's `burn`, and doesn't export a holder burn at all.
+
+## `recoveryAddress` {#recoveryaddress}
+
+```solidity Solidity
+function recoveryAddress(address _lostWallet, address _newWallet, address _investorOnchainID)
+    external
+    returns (bool);
+```
+
+```rust Rust
+fn recover_balance(
+    e: &Env,
+    old_account: Address,
+    new_account: Address,
+    operator: Address,
+) -> bool;
+```
+
+In T-REX, `recoveryAddress` does it all in one agent call: it checks that the new wallet is a key on the investor's ONCHAINID, registers it, moves the balance, carries over any freezes, and deletes the lost wallet's entry. SEP-57 splits that into two steps on two contracts. First, `recover_identity` on the identity registry storage moves the investor's identity to the new account and records where it went. Then the token's `recover_balance` asks the identity verifier for that recovery target, and moves the balance only if it matches. SEP-57 says the move reaches compliance as a forced transfer, but OpenZeppelin's token reports it with a kind of its own, `TransferKind::Recovery`, so a module written for their library has four kinds to handle, not three.
+
+## `setAddressFrozen` {#setaddressfrozen}
+
+```solidity Solidity
+function setAddressFrozen(address _userAddress, bool _freeze) external;
+function isFrozen(address _userAddress) external view returns (bool);
+```
+
+```rust Rust
+fn set_address_frozen(e: &Env, user_address: Address, freeze: bool, operator: Address);
+fn is_frozen(e: &Env, user_address: Address) -> bool;
+```
+
+The setter takes `operator`, and otherwise works the way you'd expect. For a Stellar asset, the closest match is `set_authorized(holder, false)` on the SAC, which only works if the issuer set the revocable flag, and which leaves an account's open offers trading ([A Stellar asset with issuer controls](#classic-asset) has the rest).
+
+## `freezePartialTokens` {#freezepartialtokens}
+
+```solidity Solidity
+function freezePartialTokens(address _userAddress, uint256 _amount) external;
+function unfreezePartialTokens(address _userAddress, uint256 _amount) external;
+function getFrozenTokens(address _userAddress) external view returns (uint256);
+```
+
+```rust Rust
+fn freeze_partial_tokens(e: &Env, user_address: Address, amount: i128, operator: Address);
+fn unfreeze_partial_tokens(e: &Env, user_address: Address, amount: i128, operator: Address);
+fn get_frozen_tokens(e: &Env, user_address: Address) -> i128;
+```
+
+The two setters take `operator`. A Stellar asset has nothing like this: a holder is either frozen or not.
+
+## `pause` {#pause}
+
+```solidity Solidity
+function pause() external;
+function unpause() external;
+function paused() external view returns (bool);
+```
+
+```rust Rust
+fn pause(e: &Env, caller: Address);
+fn unpause(e: &Env, caller: Address);
+```
+
+`pause` and `unpause` take a `caller`. OpenZeppelin's example token ignores it and checks the stored admin's authorization instead, through their `#[only_admin]` macro. SEP-57 doesn't declare a `paused` getter, but OpenZeppelin's token gets one from their `Pausable` trait. A Stellar asset can't be paused at all.
+
+## `onchainID` {#onchainid}
+
+```solidity Solidity
+function onchainID() external view returns (address);
+function setOnchainID(address _onchainID) external;
+```
+
+```rust Rust
+fn onchain_id(e: &Env) -> Address;
+```
+
+SEP-57 keeps the getter and leaves out the setter, so how the value gets set is up to your implementation.
+
+## `version` {#version}
+
+```solidity Solidity
+function version() external view returns (string memory);
+```
+
+```rust Rust
+fn version(e: &Env) -> String;
+```
+
+This one hasn't changed.
+
+## `setName` and `setSymbol` {#setname}
+
+```solidity Solidity
+function setName(string calldata _name) external;
+function setSymbol(string calldata _symbol) external;
+```
+
+SEP-57 doesn't declare either one. If your token needs to rename itself, that's a function you'll add, with its own access check.
+
+## `identityRegistry` {#identityregistry}
+
+```solidity Solidity
+function identityRegistry() external view returns (IIdentityRegistry);
+function setIdentityRegistry(address _identityRegistry) external;
+```
+
+```rust Rust
+fn identity_verifier(e: &Env) -> Address;
+fn set_identity_verifier(e: &Env, identity_verifier: Address, operator: Address);
+```
+
+The token points at an identity verifier, which does the job of the registry's `isVerified`. [Identity registry and compliance contracts](#identity-compliance) shows where the rest of the registry went.
+
+## `compliance` {#compliance}
+
+```solidity Solidity
+function compliance() external view returns (IModularCompliance);
+function setCompliance(address _compliance) external;
+```
+
+```rust Rust
+fn compliance(e: &Env) -> Address;
+fn set_compliance(e: &Env, compliance: Address, operator: Address);
+```
+
+The setter takes `operator`. (ERC-3643's text gives the getter's return type as `ICompliance`, while its interface file says `IModularCompliance`. We've used the file here.)
+
+## Batch functions {#batch}
+
+```solidity Solidity
+function batchTransfer(address[] calldata _toList, uint256[] calldata _amounts) external;
+```
+
+ERC-3643 has seven batch functions, from `batchTransfer` to `batchUnfreezePartialTokens`. SEP-57 doesn't declare any of them, although OpenZeppelin's library does. Either way, a batch over many holders can run into the per-transaction resource limits, so find the largest batch that fits with a test before you rely on it. [Patterns that hit a limit](/docs/build/guides/fees/resource-limits#limit-patterns) explains what to look for.
+
+## Agent roles {#agent-roles}
+
+```solidity Solidity
+function addAgent(address _agent) external;
+function removeAgent(address _agent) external;
+function isAgent(address _agent) external view returns (bool);
+```
+
+In ERC-3643, the owner (from ERC-173) appoints agents, and T-REX splits the admin functions between them. Agents do the day-to-day work (`mint`, `burn`, `forcedTransfer`, `recoveryAddress`, the freezes, and `pause`), and only the owner can call the setters (`setIdentityRegistry`, `setCompliance`, `setOnchainID`, `setName`, and `setSymbol`). Both checks read `msg.sender`. There's no `msg.sender` on Stellar, so every SEP-57 admin function, the setters included, takes the acting address as an argument, called `operator` (or `caller`, for `pause` and `unpause`). SEP-57 expects you to require that address's authorization and check its role, but it doesn't say which access control model to use. To keep T-REX's split, give the setters a role of their own: an address that can replace the compliance contract or the identity verifier can switch off every rule the token enforces.
+
+<Warning>
+
+**An `operator` argument protects nothing on its own.** Anybody can pass any address. The function has to call `operator.require_auth()`, and then check that `operator` holds the role, or anyone can mint, freeze, and force transfers. [Authorization](/docs/learn/migrate/evm/design/authorization#msg-sender) explains why the check is a line you write.
+
+</Warning>
+
+OpenZeppelin's example token uses their `#[only_role(operator, "manager")]` macro on the agent functions, which does both: it checks the role and calls `require_auth()`. It also puts `set_compliance` and `set_identity_verifier` behind that same `manager` role, which T-REX keeps for the owner, so change that if your agents shouldn't be able to replace them. Their similar-looking `#[has_role]` macro only checks the role, so don't swap one for the other.
+
+## Identity registry and compliance contracts {#identity-compliance}
+
+Both standards keep identity and compliance in contracts next to the token, but SEP-57 rearranges them. Only two functions are required of an identity verifier, `verify_identity` and `recovery_target`, and the claim topics and trusted issuers you know from T-REX appear in an appendix as one reference design, not a requirement.
+
+| ERC-3643 contract | SEP-57 counterpart |
+| --- | --- |
+| Identity registry (`isVerified`) | An identity verifier, whose `verify_identity(user_address)` panics for an account that isn't verified |
+| Identity registry storage | Identity registry storage, which also does `recover_identity` |
+| Trusted issuers registry and claim topics registry | One `ClaimTopicsAndIssuers` contract, in the claim-based reference design |
+| Modular compliance | A compliance contract with modules registered for each hook (`transferred`, `created`, `destroyed`) |
+| ONCHAINID identity contracts (ERC-734 and ERC-735) | Whatever your identity verifier checks: claims, a Merkle tree, a zero-knowledge proof, or a rule of your own |
+
+## Events {#events}
+
+```solidity Solidity
+event AddressFrozen(address indexed _userAddress, bool indexed _isFrozen, address indexed _owner);
+```
+
+```rust Rust
+#[contractevent]
+pub struct AddressFrozen {
+    #[topic]
+    pub user_address: Address,
+    #[topic]
+    pub is_frozen: bool,
+}
+```
+
+The events mostly keep their names, with a few changes:
+
+- `AddressFrozen` drops the address that did the freezing, and `RecoverySuccess` drops the investor's identity.
+- `ComplianceAdded` and `IdentityRegistryAdded` become `ComplianceSet` and `IdentityVerifierSet`.
+- There's no `Paused`, `Unpaused`, or `UpdatedTokenInformation` event in SEP-57.
+
+SEP-57's `transfer`, `mint`, and `burn` events have the same names and topics as SEP-41's, and forced transfers and recoveries show up as ordinary `transfer` events. ([The `Transfer` event](/docs/learn/migrate/evm/standards/erc-20#transfer-event) covers what an indexer should watch for.)
+
+## What doesn't carry over {#no-counterpart}
+
+A few parts of ERC-3643 don't have a match in SEP-57:
+
+- **`canTransfer`.** The compliance hook runs inside the operation instead. Apps simulate, and contracts call with `try_` ([Compliance checks on transfer](#compliance-hooks)).
+- **ONCHAINID.** SEP-57 doesn't fix an identity system, so the verifier checks whatever you decide ([Identity registry and compliance contracts](#identity-compliance)).
+- **`paused`, `setOnchainID`, `setName`, and `setSymbol`.** They're not in the SEP, so add them if you need them, with an access check on each setter.
+- **The batch functions.** Not in the SEP ([Batch functions](#batch)).
+- **`Paused`, `Unpaused`, and `UpdatedTokenInformation` events.** Not in the SEP ([Events](#events)).
+
+## Related pages {#related}
+
+- [Assets overview and comparison](/docs/tokens/anatomy-of-an-asset): Stellar assets, SEP-41 contract tokens, and SEP-57 tokens side by side.
+- [Control access to an asset](/docs/tokens/control-asset-access): the issuer flags, and what each one does for a contract's balance.
+- [Tokens and value for Solidity developers](/docs/learn/migrate/evm/design/tokens-and-value): decimals, payouts, and admin controls.
+- [ERC-20 on Stellar](/docs/learn/migrate/evm/standards/erc-20): the SEP-41 functions that SEP-57 builds on.

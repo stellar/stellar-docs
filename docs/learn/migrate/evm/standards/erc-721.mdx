@@ -1,0 +1,277 @@
+---
+title: "ERC-721 on Stellar: the SEP-50 NFT interface"
+sidebarTitle: ERC-721
+description: "Port an ERC-721 NFT collection to Stellar smart contracts. See how ownerOf, transferFrom, approve, setApprovalForAll, and safeTransferFrom map to SEP-50."
+---
+
+If you know ERC-721, you already know most of [SEP-50](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0050.md), Stellar's interface for non-fungible tokens. It was modeled on ERC-721, with changes where Ethereum and Stellar work differently. (SEP stands for [Stellar Ecosystem Proposal](/docs/learn/fundamentals/stellar-ecosystem-proposals), which is our version of an ERC.)
+
+Most of the porting work comes down to four changes:
+
+- **Whoever is acting is an argument.** There's no `msg.sender`, so each function takes the address that's acting, and the token calls `require_auth()` on it. [Authorization for Solidity developers](/docs/learn/migrate/evm/design/authorization#msg-sender) covers how that works.
+- **Approvals expire.** Both kinds of approval take a `live_until_ledger`, which is the last [ledger](/docs/learn/fundamentals/stellar-data-structures/ledgers) (Stellar's word for a block) in which they're good.
+- **There's no safe transfer.** Nothing calls `onERC721Received`, so it's on the sender to make sure the recipient can handle an NFT.
+- **Token IDs are usually a `u32`.** If your IDs are hashes, they won't fit, and you'll have a decision to make.
+
+As with our ERC-20 page, this one is meant for looking things up, so jump to whichever function you're working on.
+
+<Info>
+
+SEP-50 is a draft (version 0.2.0, as of this writing). You can build on it today, and there's library support for it, but details may still change. Version 0.2.0 added two events and settled on a recommended ID type, for example. Check the version at the top of the SEP before you finalize a contract.
+
+</Info>
+
+## Functions and events {#functions}
+
+| ERC-721 | SEP-50 | What's different |
+| --- | --- | --- |
+| [`balanceOf(owner)`](#balanceof) | `balance(owner)` | The return type is up to the token |
+| [`ownerOf(tokenId)`](#ownerof) | `owner_of(token_id)` | Nothing but the name |
+| None | [`transfer(from, to, token_id)`](#stellar-only) | New, for when the owner sends their own token |
+| [`transferFrom(from, to, tokenId)`](#transferfrom) | `transfer_from(spender, from, to, token_id)` | `spender` is an argument |
+| [`safeTransferFrom(...)`](#safetransferfrom) | None | The sender checks the recipient |
+| [`approve(to, tokenId)`](#approve) | `approve(approver, approved, token_id, live_until_ledger)` | The approval expires |
+| [`setApprovalForAll(operator, approved)`](#setapprovalforall) | `approve_for_all(owner, operator, live_until_ledger)` | A ledger number instead of a `bool` |
+| [`getApproved(tokenId)`](#getapproved) | `get_approved(token_id)` | Returns an `Option<Address>` |
+| [`isApprovedForAll(owner, operator)`](#getapproved) | `is_approved_for_all(owner, operator)` | Returns `false` after the approval expires |
+| [`name()`, `symbol()`, `tokenURI(tokenId)`](#metadata) | `name()`, `symbol()`, `token_uri(token_id)` | They're required |
+| [`totalSupply()`, `tokenByIndex`, `tokenOfOwnerByIndex`](#enumerable) | None | Available from a library, or write your own |
+| [`supportsInterface(interfaceId)`](#supportsinterface) | None | Clients read the interface from the contract's Wasm |
+| [`Transfer`, `Approval`, and `ApprovalForAll` events](#events) | `transfer`, `mint`, `approve`, and `approve_for_all` | Minting has its own event |
+| [`MetadataUpdate`, `BatchMetadataUpdate` events (ERC-4906)](#metadata) | `metadata` and `batch_metadata` | Built into the standard |
+
+## Where the code comes from {#library}
+
+Unlike fungible tokens, NFTs don't have a trait or a client in the Rust SDK, and there's no built-in contract that does the work for you. That leaves you with two options.
+
+You can use [OpenZeppelin's Stellar library](/docs/tools/openzeppelin-contracts), which has a `non_fungible` module with all eleven SEP-50 functions, plus extensions for burning, enumeration, royalties, and more. There are two things to know before you choose it. Its 0.8.0 release is built on soroban-sdk 28, and some of its events are shaped differently from what SEP-50 describes. [The NFT page](/docs/tokens/non-fungible-tokens#library) lists exactly which ones, which will matter to you if you're writing an indexer.
+
+Or, you can copy the trait out of the SEP and implement it yourself. The trait won't compile until you define its `TokenID` and `Balance` types (see [Token IDs](#token-ids)), and then you're on your way.
+
+You may also hear about NFTs made from classic [Stellar assets](/docs/tokens/anatomy-of-an-asset), with one asset for each NFT. That does work, but you'd be issuing a brand new asset every time you mint. SEP-50 explains why contracts are a better fit.
+
+## `balanceOf` {#balanceof}
+
+```solidity Solidity
+function balanceOf(address owner) external view returns (uint256 balance);
+```
+
+```rust Rust
+fn balance(e: &Env, owner: Address) -> u32;
+```
+
+This one works the way you'd expect. ERC-721 reverts when you ask about the zero address, but Stellar doesn't have a [zero-address convention](/docs/learn/migrate/evm/lookup/solidity-constructs#zero-address), so there's no equivalent check to port. We've written `u32` in the signatures on this page because it's what SEP-50 recommends.
+
+## `ownerOf` {#ownerof}
+
+```solidity Solidity
+function ownerOf(uint256 tokenId) external view returns (address owner);
+```
+
+```rust Rust
+fn owner_of(e: &Env, token_id: u32) -> Address;
+```
+
+If the token doesn't exist, the call fails, just like in ERC-721. SEP-50 doesn't define error codes, so each collection picks its own.
+
+## `transferFrom` {#transferfrom}
+
+```solidity Solidity
+function transferFrom(address from, address to, uint256 tokenId) external;
+```
+
+```rust Rust
+fn transfer_from(e: &Env, spender: Address, from: Address, to: Address, token_id: u32);
+```
+
+Use this when somebody other than the owner is moving the token, like a marketplace. The `spender` authorizes the call, and the token contract checks that they have an approval. When owners move their own tokens, there's a simpler [`transfer`](#stellar-only) for that.
+
+You might remember that ERC-721 declares its transfers and `approve` as `payable` (though it lets implementations be stricter, and OpenZeppelin's are). There's nothing to port there, because calls on Stellar [don't carry any value](/docs/learn/migrate/evm/design/tokens-and-value#msg-value).
+
+## `safeTransferFrom` {#safetransferfrom}
+
+```solidity Solidity
+function safeTransferFrom(address from, address to, uint256 tokenId, bytes calldata data) external;
+function safeTransferFrom(address from, address to, uint256 tokenId) external;
+```
+
+SEP-50 leaves this out. In ERC-721, a safe transfer calls `onERC721Received` on a contract recipient, and reverts if it doesn't get the right answer back. On Stellar, a transfer doesn't run any code in the recipient. SEP-50 puts the responsibility on the caller, and warns that otherwise "the NFT may be permanently lost." (ERC-721 says nearly the same thing about its plain `transferFrom`, so treat every SEP-50 transfer like one of those.)
+
+<Warning>
+
+A plain SEP-50 transfer to a contract address will succeed even if that contract has no way to ever send the NFT back out, or if no contract has been deployed there at all.
+
+</Warning>
+
+So before you send an NFT to a contract, make sure that it's deployed, and that it has a function that can transfer the token onward. Your own contract can check the first part with `Address::exists()`. The second part is something you need to know about the recipient ahead of time. You're also free to add a safe transfer to your collection, but remember that other contracts won't know about your hook unless their authors decide to support it.
+
+If you used `onERC721Received` to _do_ something when an NFT arrives (staking it, for example), turn that around. Give your contract a `stake` function that the owner calls, and have it pull the NFT in with `transfer`. The owner's authorization for `stake` can cover the transfer, too. [Callbacks and hooks](/docs/learn/migrate/evm/design/call-patterns#callbacks-hooks) has more on this pattern.
+
+## `approve` {#approve}
+
+```solidity Solidity
+function approve(address to, uint256 tokenId) external;
+```
+
+```rust Rust
+fn approve(
+    e: &Env,
+    approver: Address,
+    approved: Address,
+    token_id: u32,
+    live_until_ledger: u32,
+);
+```
+
+A lot of this will be familiar. Only one address can be approved for a token at a time, the approval can come from the owner or from one of their operators, and it's cleared when the token moves.
+
+What's new is the expiration, and how you take an approval back early. In ERC-721, you'd approve the zero address. In SEP-50, the approver approves _themselves_, which replaces whoever was approved before.
+
+## `setApprovalForAll` {#setapprovalforall}
+
+```solidity Solidity
+function setApprovalForAll(address operator, bool approved) external;
+```
+
+```rust Rust
+fn approve_for_all(e: &Env, owner: Address, operator: Address, live_until_ledger: u32);
+```
+
+Instead of a `bool`, you pass the last ledger in which the operator should have access. Passing 0 revokes it right away.
+
+This is a nice upgrade for your users, since a forgotten marketplace approval eventually stops working on its own. It does mean that a marketplace has to keep an eye on the expiration and ask for a new approval in time, so plan for that in your UI.
+
+## `getApproved` and `isApprovedForAll` {#getapproved}
+
+```solidity Solidity
+function getApproved(uint256 tokenId) external view returns (address operator);
+function isApprovedForAll(address owner, address operator) external view returns (bool);
+```
+
+```rust Rust
+fn get_approved(e: &Env, token_id: u32) -> Option<Address>;
+fn is_approved_for_all(e: &Env, owner: Address, operator: Address) -> bool;
+```
+
+Where `getApproved` returns the zero address to mean "nobody," `get_approved` returns `None`. It still fails if the token doesn't exist. Once an operator's approval has expired, `is_approved_for_all` returns `false`.
+
+## `name`, `symbol`, and `tokenURI` {#metadata}
+
+```solidity Solidity
+function name() external view returns (string memory);
+function symbol() external view returns (string memory);
+function tokenURI(uint256 tokenId) external view returns (string memory);
+```
+
+```rust Rust
+fn name(e: &Env) -> String;
+fn symbol(e: &Env) -> String;
+fn token_uri(e: &Env, token_id: u32) -> String;
+```
+
+ERC-721 keeps these in an optional extension, and SEP-50 requires all three. The JSON that `token_uri` points to has the `name`, `description`, and `image` fields from ERC-721, along with `external_url` and `attributes`. If your files already have those, you may not need to change them at all.
+
+If a token's metadata can change after it's minted, SEP-50 says that you have to publish an event when it does, so that marketplaces know to fetch it again. Use `metadata` for a single token, or `batch_metadata` for a range of them. OpenZeppelin's 0.8.0 release doesn't publish either one, so if you build on it, you'll need to publish them yourself. They're based on `MetadataUpdate` and `BatchMetadataUpdate` from ERC-4906. The [metadata section](/docs/tokens/non-fungible-tokens#metadata) of our NFT page has more about URIs, including IPFS.
+
+## `totalSupply`, `tokenByIndex`, and `tokenOfOwnerByIndex` {#enumerable}
+
+SEP-50 doesn't include enumeration. OpenZeppelin's library has an extension for it, with `total_supply`, `get_token_id(index)`, and `get_owner_token_id(owner, index)`.
+
+It's worth asking if your contract needs this, or if it's only there for a frontend. If it's for a frontend, you can build the list off-chain from `mint` and `transfer` events. If you do need it on-chain, don't keep all of the IDs in one big `Vec`. A storage entry is read and written as a whole, so each mint would cost more than the last, until you [run into a limit](/docs/build/guides/fees/resource-limits#limit-patterns).
+
+## `supportsInterface` {#supportsinterface}
+
+There's no ERC-165 on Stellar, and no interface IDs. What you get instead depends on who's asking:
+
+- **A client or an indexer** can read the contract's whole interface, with every function and type. A contract that's built with the Rust SDK stores it right in the Wasm file ([SEP-48](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0048.md)).
+- **Another contract** can't look up an interface while it's running. It has to be told what kind of contract it's calling, or call a function and [handle the failure](/docs/learn/migrate/evm/design/call-patterns#failing-calls).
+
+You can also declare which SEPs your contract follows, by adding a line of metadata to it. This comes from [SEP-47](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0047.md), which is a draft as well. It's a claim rather than a guarantee, and it's only readable off-chain:
+
+```rust
+contractmeta!(key = "sep", val = "50");
+```
+
+## Events {#events}
+
+```solidity Solidity
+event Transfer(address indexed from, address indexed to, uint256 indexed tokenId);
+event Approval(address indexed owner, address indexed approved, uint256 indexed tokenId);
+event ApprovalForAll(address indexed owner, address indexed operator, bool approved);
+```
+
+```rust Rust
+#[contractevent(data_format = "single-value")]
+pub struct Transfer {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub to: Address,
+    pub token_id: u32,
+}
+
+#[contractevent]
+pub struct Approve {
+    #[topic]
+    pub owner: Address,
+    #[topic]
+    pub token_id: u32,
+    pub approved: Address,
+    pub live_until_ledger: u32,
+}
+
+#[contractevent]
+pub struct ApproveForAll {
+    #[topic]
+    pub owner: Address,
+    pub operator: Address,
+    pub live_until_ledger: u32,
+}
+```
+
+A `#[topic]` field is like an `indexed` parameter. The fields don't line up exactly with ERC-721, though, so check these against your indexer:
+
+- `transfer` has the token ID in its data, not in a topic. You can't filter by token ID the way you would with an `indexed` one.
+- `approve` has the owner and token ID as topics. The approved address moves to the data, along with the expiration.
+- `approve_for_all` has only the owner as a topic. A `live_until_ledger` of 0 means that the approval was revoked.
+
+Minting publishes a `mint` event, not a `transfer` from the zero address. Its topic is the new owner, and its data is the token ID.
+
+<Note>
+
+If you're reading the SEP itself, you'll notice that the comments in its trait describe some of these events differently from its Events section. Follow the Events section. [Events](/docs/tokens/non-fungible-tokens#events) on our NFT page shows all six of them.
+
+</Note>
+
+## `transfer`, minting, and burning {#stellar-only}
+
+```rust Rust
+fn transfer(e: &Env, from: Address, to: Address, token_id: u32);
+```
+
+ERC-721 doesn't have a plain `transfer`, but SEP-50 does. It's the one to use when owners send their own tokens. It matches how fungible tokens work on Stellar, and it's a little cheaper than `transfer_from`, since there's no approval to look up.
+
+SEP-50 defines a `mint` event but no `mint` function, so who can mint, and how, is entirely up to you. It doesn't cover burning at all. If your collection needs it, OpenZeppelin's burnable extension adds `burn`, `burn_from`, and a `burn` event.
+
+## Token IDs {#token-ids}
+
+ERC-721 made every ID a `uint256`, partly so that a hash could be used as one. SEP-50 leaves the type up to you, but recommends `u32` because some wallets and integrations don't support anything bigger. OpenZeppelin's library uses `u32`, too.
+
+If your collection counts up from 0 or 1, there's nothing to think about. A `u32` has room for more than four billion tokens. If your IDs come from hashes, you've got two choices:
+
+- **Switch to sequential IDs.** Store the original hash next to each token, so you can still look it up. This works with the most wallets, and we'd suggest it unless something outside of your contract depends on the old IDs.
+- **Use a wider type.** A 32-byte hash fits in a `U256`. You'd have to write the interface yourself instead of using OpenZeppelin's trait, and you should test with every wallet and marketplace that you care about.
+
+## What doesn't carry over {#no-counterpart}
+
+- **`onERC721Received`.** [Check the recipient](#safetransferfrom) before you send.
+- **ERC-165.** [Clients read the interface](#supportsinterface) from the Wasm instead.
+- **The zero address.** "Nobody" is `None`, and minting has its own event.
+- **ERC-1155.** There isn't a SEP for multi-token contracts yet, and OpenZeppelin's Stellar library doesn't have a module for one as of 0.8.0. You can write your own, of course, but you won't have a standard for wallets and marketplaces to follow. Splitting it up into SEP-41 and SEP-50 contracts may be the easier route.
+
+## Related pages {#related}
+
+- [Non-Fungible Tokens](/docs/tokens/non-fungible-tokens): SEP-50 in detail, with the output of a working collection.
+- [ERC-20 on Stellar](/docs/learn/migrate/evm/standards/erc-20): the same kind of mapping for fungible tokens.
+- [Tokens and value for Solidity developers](/docs/learn/migrate/evm/design/tokens-and-value): how money moves in and out of your contracts.
+- [OpenZeppelin Contracts and Toolings](/docs/tools/openzeppelin-contracts): the library's modules and extensions.
