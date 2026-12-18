@@ -1,0 +1,279 @@
+---
+title: Stellar for EVM developers
+sidebarTitle: Stellar for EVM developers
+description: "EOAs and nonces, gas, chain ID, CREATE2, the ABI, and blocks, as they work on Stellar: account reserves, sequence numbers, simulation, resource fees, and finality."
+---
+
+If you've built on Ethereum, you carry a mental model around with you. An address can receive ether the moment someone generates its key. A nonce counts your transactions. You estimate gas, sign with the chain ID, wait in the mempool, and count confirmations. Most of that has a counterpart on Stellar, and a lot of it will feel familiar within an afternoon. A few pieces work differently enough to change how you build, though, and it's worth knowing them before you write your first contract.
+
+Here are three that tend to surprise people:
+
+- **An account has to be created, and it holds a minimum balance.** Generating a key isn't enough. Someone creates the account on the network, and it keeps a small amount of XLM (Stellar's native currency) locked as a reserve, unless another account sponsors it.
+- **You simulate a contract call before you send it.** Simulation tells you which stored entries the call reads and writes, who needs to sign what, and what it costs. The transaction then declares all of that up front, and the network holds it to those numbers.
+- **A transaction is final when its ledger closes.** A ledger is Stellar's version of a block, and a new one closes about every five seconds. There are no confirmations to wait for, and no reorgs.
+
+On this page, we'll walk through accounts, transactions, fees, deployment, and ordering, each starting from the Ethereum habit you already have. Along the way, we'll look at a real deposit into a small vault contract on Testnet, so you can see what the footprint and the fee actually look like.
+
+## The short version
+
+| On Ethereum | On Stellar |
+| --- | --- |
+| Externally owned account (EOA) | An [account](#accounts), created on the network with a minimum balance |
+| Nonce | A [sequence number](#accounts) |
+| Chain ID | The [network passphrase](#accounts) |
+| `eth_call`, `eth_estimateGas` | [Simulation](#transaction), with the RPC method `simulateTransaction` |
+| Access list (EIP-2930) | The [footprint](#transaction), which is required and enforced |
+| Gas | A [resource fee plus an inclusion fee](#fees) |
+| Paymaster | A [fee-bump transaction, or a relayer](#fees) |
+| Bytecode and `CREATE2` | [Wasm](#deployment), uploaded once and shared by any number of contracts |
+| ABI | The contract's [interface, stored in its Wasm](#deployment) |
+| ERC-20 tokens and ether | [Classic assets, XLM, and contract tokens](#classic-and-contracts) |
+| Block | A [ledger](#ordering) |
+| Mempool | Each node's [transaction queue](#ordering) |
+| Confirmations | [None](#ordering): final when the ledger closes |
+
+## Accounts, nonces, and chain ID {#accounts}
+
+On Ethereum, an account needs no setup and no deposit. Any key can receive ether, and the account simply shows up in the state when it does. (Whoever sends that first ether may pay some extra gas for creating the account, but nothing stays locked in it.) Its nonce counts the transactions it has sent.
+
+On Stellar, an [account](/docs/learn/fundamentals/stellar-data-structures/accounts) is an entry in the ledger, and it only exists once a `create_account` [operation](/docs/learn/fundamentals/transactions/list-of-operations) creates it. (An operation is one action inside a transaction. More on those [below](#classic-and-contracts).) Every account holds a [minimum balance](/docs/learn/fundamentals/lumens#minimum-balance) of XLM: two base reserves, plus one more for each trustline, offer, signer, or data entry it owns. A base reserve is 0.5 XLM today, so a brand-new account needs at least 1 XLM. If that's a hurdle for your users, another account can [sponsor their reserves](/docs/build/guides/transactions/sponsored-reserves), and a sponsored account can start with a balance of zero. On Testnet, [Friendbot](/docs/networks#friendbot) creates and funds accounts for you.
+
+### Sequence numbers instead of nonces
+
+Each account has one sequence number, and every transaction it sends uses the next one. That part will feel just like a nonce. A transaction that fails when the network applies it still uses its sequence number (and still pays its fee), so reload the account before you retry.
+
+Here's the difference you'll notice: you can't line up a queue of transactions from one account. A ledger includes [at most one transaction](/docs/learn/fundamentals/transactions/transaction-lifecycle#3-submitting-transaction-submitter) from each source account, and a node that's already holding one from your account refuses the next with the status `TRY_AGAIN_LATER`. A service that needs to send many transactions at once uses [channel accounts](/docs/build/guides/transactions/channel-accounts): several accounts that each send one transaction and pay its fee, while the funds move from a single base account.
+
+### The network passphrase instead of a chain ID
+
+Ethereum's typed transactions sign over the chain ID. On Stellar, the hash that every signer signs includes the [network passphrase](/docs/networks#network-passphrases), so a transaction signed for Testnet is never valid on mainnet, and vice versa.
+
+### Addresses
+
+Stellar addresses are _strkeys_: base32 strings whose first letter tells you what kind of thing they are ([SEP-23](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0023.md)). These are the four you'll meet most:
+
+| Starts with | What it is |
+| --- | --- |
+| `G` | An account's ed25519 public key. These accounts sign and send transactions |
+| `C` | A contract |
+| `M` | A `G` account plus a 64-bit ID, for telling apart the users of one shared account, like an exchange's deposits ([muxed accounts](/docs/build/guides/transactions/pooled-accounts-muxed-accounts-memos)) |
+| `W` | A contract plus a 64-bit ID, the same idea for a contract. It's new in Protocol 30 ([address conversions](/docs/build/guides/conversions/address-conversions)) |
+
+You'll also see `S`, which is a secret key. Treat it like a private key, because that's exactly what it is.
+
+### Contract accounts
+
+Inside a contract, one `Address` type stands for either kind of account, `G` or `C`, and your code rarely needs to care which. A _contract account_ plays the part of an ERC-4337 smart wallet: it's a contract that checks signatures in a special `__check_auth` function, using ed25519 keys, passkeys (secp256r1), or any other scheme it can verify. See [smart wallets](/docs/build/guides/contract-accounts/smart-wallets), and [ERC-4337 on Stellar](/docs/learn/migrate/evm/standards/erc-4337#check-auth) for the side-by-side.
+
+Contract accounts are part of the protocol, so there's no EntryPoint contract to route calls through. A contract account can't be a transaction's source, though, because a source account is always a `G` account that pays the fee. Instead, a relayer's account submits the transaction and pays for it, and the user signs only the [authorization entries](/docs/learn/fundamentals/contract-development/authorization) for their call.
+
+## Simulating and sending a contract call {#transaction}
+
+On Ethereum, a client estimates gas with `eth_estimateGas`, signs, sends with `eth_sendRawTransaction`, and reads the receipt once a block includes the transaction. For a read, `eth_call` runs the call without creating a transaction at all.
+
+On Stellar, the client starts by simulating the call with the RPC method `simulateTransaction`. Simulation runs the call against a recent copy of the ledger, throws away its effects, and returns what the real transaction needs:
+
+- the _footprint_, which is the list of ledger entries the call reads and writes, each marked read-only or read-write
+- the resources the call uses, like CPU instructions and bytes written
+- the authorization entries that each account involved needs to sign
+- the minimum resource fee
+
+The client adds those to the transaction, collects signatures, and submits it. You'll rarely do this by hand: the JavaScript SDK's `prepareTransaction` fills in the simulation's results for you, and `stellar contract invoke` in the CLI does the whole thing in one command. The [transaction simulation](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation) page covers what's going on under the hood.
+
+The footprint is a lot like an EIP-2930 access list, except that it isn't optional. A call that touches an entry outside its footprint fails, the same way on every validator. And because the transaction declares its resources up front, a call that uses more than it declared fails too. State can change between simulation and submission, so simulate as close to sending as you can.
+
+Two more things carry over from Ethereum:
+
+- **Reads are free.** Just like `eth_call`, a read-only call is a simulation that you never submit, so it pays no fee.
+- **One contract call per transaction.** A Stellar transaction can hold several operations, but one that calls a contract holds exactly that one. To batch calls, you write a contract that makes them, much as you'd use a multicall contract on Ethereum ([multicall and batching](/docs/learn/migrate/evm/design/call-patterns#multicall)).
+
+Here's how the steps of one contract call line up on each chain:
+
+| Step | Ethereum | Stellar |
+| --- | --- | --- |
+| Estimate | `eth_estimateGas` returns a gas estimate | `simulateTransaction` returns the footprint, the resources, the authorization entries, and the minimum resource fee |
+| Assemble | Set the gas limit and fees | Add the simulation's results to the transaction |
+| Sign | The sender signs, with the chain ID | Each account that authorizes the call signs its authorization entry, and the source account signs the transaction, with the network passphrase |
+| Send | `eth_sendRawTransaction` | `sendTransaction`, which returns a status such as `PENDING` |
+| Wait | In the mempool | In the nodes' transaction queues |
+| Include | The block's builder (often not the proposer), in the order it chooses | The ledger's transaction set, in an [order no sender picks](#ordering) |
+| Result | `eth_getTransactionReceipt` | `getTransaction`, polled until the result is in |
+
+### What a real footprint looks like {#footprint}
+
+To make this concrete, let's take apart the deposit at the end of [Port a Solidity vault](/docs/learn/migrate/evm/start/port-a-vault): a user deposits 10 XLM into the tutorial's vault on Testnet, with XLM as the vault's token. The vault keeps its settings and its running total of shares in instance storage, and each user's shares in an entry of their own. Here's the footprint that simulation returned for that deposit:
+
+| Access | Ledger entry | Why the deposit needs it |
+| --- | --- | --- |
+| Read-only | The [Stellar Asset Contract](/docs/tokens/stellar-asset-contract) for XLM: its instance | The vault calls the token's `transfer`. This contract is built into the network, so there's no Wasm to load for it |
+| Read-only | The vault's Wasm, named by its hash | The vault's code |
+| Read-write | The user's account | A `G` account's XLM balance lives in the account entry itself, and the transfer changes it |
+| Read-write | The vault's instance | The total of shares is in instance storage, so every deposit writes it |
+| Read-write | The vault's `Shares(user)` entry | The user's own share balance |
+| Read-write | The vault's XLM balance, `Balance(vault)`, stored by the asset contract | Where the 10 XLM ends up. A contract's balance of an asset is kept by that asset's contract |
+
+There's no entry here for the user's signature. That's because the user was also the transaction's source account, so their signature on the transaction covered the vault's authorization check too. When we simulated the same deposit with a different account as the source (the way a relayer would send it), the footprint gained one more read-write entry: a temporary nonce entry for the user's signed authorization, which keeps it from being replayed.
+
+Those read-write entries are worth a second look. Two transactions that write the same entry can't run in parallel, and every deposit here writes both the vault's instance (where the total of shares lives) and the vault's own XLM balance. So deposits into one vault always take turns, whatever you do with the counter. Where per-user calls could otherwise run side by side, a shared total is the entry to question, and [Storage for Solidity developers](/docs/learn/migrate/evm/design/storage#assumptions) has some advice on those.
+
+## Gas and fees {#fees}
+
+On Ethereum, a transaction pays `gas used × (base fee + priority fee)`. The base fee is burned, and the priority fee goes to the block's fee recipient. You're charged for the whole gas limit up front, and the unused gas is refunded.
+
+On Stellar, a smart contract transaction pays two fees ([fees](/docs/learn/fundamentals/fees-resource-limits-metering)):
+
+- **The resource fee** pays for what the transaction uses, and it has two parts.
+  - The _non-refundable_ part is computed from the resources the transaction declares: CPU instructions, entries and bytes read from disk, entries and bytes written, and the transaction's size. Only accounts, trustlines, and archived entries being restored are read from disk. Live contract entries are read from memory, at no charge, which is why the two read-only entries above cost nothing to read. You pay for what you declared, even if the call used less.
+  - The _refundable_ part covers [rent](/docs/learn/migrate/evm/design/storage#rent) for stored entries, plus the events and the return value. After the call runs, whatever it didn't use goes back to the account that paid.
+- **The inclusion fee** is a bid for a place in the ledger, with a network minimum of [100 stroops](/docs/learn/fundamentals/fees-resource-limits-metering#inclusion-fee) (a stroop is one ten-millionth of an XLM). When a ledger has room for everyone, everyone pays the minimum. When it doesn't, the highest bids get in, and every included transaction pays the [lowest bid that made it](/docs/learn/fundamentals/fees-resource-limits-metering#surge-pricing). Smart contract transactions compete only with each other for their own share of the ledger. [`getFeeStats`](/docs/data/apis/rpc/api-reference/methods/getFeeStats) reports recent inclusion fees for them separately.
+
+### Our deposit's fee
+
+Here's what the network charged for that deposit, next to the second of two deposits that one user made into another copy of the same vault. These are one run's numbers, so if you follow the tutorial, your first deposit will come out a little different (more on why below):
+
+| Part of the fee | First deposit (stroops) | Second deposit (stroops) |
+| --- | --- | --- |
+| Inclusion fee | 100 | 100 |
+| Non-refundable resource fee | 9,199 | 9,209 |
+| Rent | 992,064 | 0 |
+| Events and return value | 860 | 860 |
+| **Total charged** | **1,002,223** (about 0.1 XLM) | **10,169** (about 0.001 XLM) |
+| Refunded, of what the transaction offered | 153,777 | 4,967 |
+
+The first deposit cost about a hundred times as much as the second, and nearly all of the difference is rent. That deposit _created_ two entries (the user's share record and the vault's XLM balance), and creating an entry pays for its first stretch of lifetime up front. The second deposit only updated those entries, so it paid no rent at all. That's a pattern you'll see everywhere on Stellar: the first interaction with a contract costs more than the ones after it.
+
+These figures come from Testnet in December 2026. The rent rate follows the amount of data the network stores, so it drifts: an identical first deposit into a fresh copy of the vault paid 1,705 stroops more rent about 17 minutes (202 ledgers) later. Expect the rent part of your own first deposit to differ by a little. Mainnet's rate is different again, and both networks' settings can change by validator vote. Read the table as a sense of proportion, not a price list. [Resource Limits & Fees](/docs/networks/resource-limits-fees) has the current values.
+
+### One limit per resource, instead of one gas limit
+
+An Ethereum transaction draws every computation, memory expansion, storage access, and log from a single gas limit. A Stellar transaction meets a separate limit for each resource, and a call over any one of them fails, no matter how much you're willing to pay. Ethereum caps a transaction too (at 16,777,216 gas since the Fusaka upgrade), but today that one number covers everything. (Glamsterdam, the next upgrade, which has no Mainnet date yet, is set to apply the cap to execution gas only and meter new state separately.) [Fit your contract in the resource limits](/docs/build/guides/fees/resource-limits) goes through the rules and the patterns that run into them.
+
+| On Ethereum | On Stellar |
+| --- | --- |
+| Gas limit of a transaction | The resources the transaction declares, each capped by a [per-transaction network limit](/docs/networks/resource-limits-fees) |
+| Block gas limit | Per-ledger limits on the total of all transactions in the ledger |
+| `gasleft()` | **Nothing like it.** No function reports the budget left, so bound each loop by the size of its input ([metering](/docs/build/guides/fees/resource-limits#metering)) |
+| Out of gas | `Error(Budget, ExceededLimit)` for CPU and memory, or a message naming the limit for the others ([limits in unit tests](/docs/build/guides/fees/resource-limits#tests)) |
+| `forge test --gas-report` | `env.cost_estimate()` in a unit test ([cost estimates](/docs/build/guides/fees/resource-limits#cost-estimate)) |
+
+### Who pays
+
+A transaction that fails when the ledger applies it still pays its fee, while a transaction rejected at submission pays nothing. Fees go into the ledger's [fee pool](/docs/learn/fundamentals/stellar-data-structures/ledgers#fee-pool), not to a validator.
+
+You don't need a paymaster contract to cover a user's fees. Another account can pay from its own balance, with nothing deployed ([choose a fee sponsorship approach](/docs/build/guides/transactions/fee-sponsorship)):
+
+| Approach | What it covers |
+| --- | --- |
+| [Fee-bump transaction](/docs/build/guides/transactions/fee-bump-transactions) | Another account wraps a transaction the user already signed, and pays its fee. The user's sequence number is still used |
+| [Relayer](/docs/build/guides/transactions/fee-sponsorship) | The relayer's account is the source of the transaction and pays everything, rent included. The user signs only their authorization entries |
+| [Sponsored reserves](/docs/build/guides/transactions/sponsored-reserves) | Another account pays the user's base reserves. It doesn't cover fees or contract storage |
+
+If your user's account is a contract account, the relayer is the option that works, since a contract account can't sign a transaction for a fee bump to wrap.
+
+## Deployment, CREATE2, and the ABI {#deployment}
+
+On Ethereum, `CREATE` derives a contract's address from the deployer and its nonce, and `CREATE2` from the deployer, a salt, and the hash of the init code. Every deployment pays a code deposit for each byte of its runtime bytecode, even when the code is identical to a contract that's already out there. ERC-1167 clones get around that by forwarding every call to one implementation with `delegatecall`.
+
+On Stellar, code and contracts are separate things. You upload the Wasm once, and it's stored under its hash. Each contract is an _instance_ that points to that hash, with its own address and its own storage, and any number of instances can point to the same Wasm. Deploying the second, third, or hundredth vault doesn't upload the code again.
+
+```mermaid
+---
+title: One uploaded Wasm, three vault instances
+---
+flowchart TD
+    W["Vault Wasm, stored under its hash"] --> A["Vault A"]
+    W --> B["Vault B"]
+    W --> C["Vault C"]
+    A --> SA["Storage A"]
+    B --> SB["Storage B"]
+    C --> SC["Storage C"]
+```
+
+You'll see the two steps when you deploy with the CLI. `stellar contract deploy --wasm` sent two transactions for our vault: it printed `Uploading contract WASM…` for the first, then `Deploying contract using wasm hash` and the hash for the second. (`stellar contract upload` and `stellar contract deploy --wasm-hash` run those steps one at a time.)
+
+A few more things to know:
+
+- **Addresses are predictable, per network.** A contract's address is derived from the deployer's address, a salt, and the network. Unlike `CREATE2`, the code isn't part of it, so a predicted address doesn't tell you which Wasm will run there. The same deployer and salt give the same address every time on one network, and a different one on Testnet than on mainnet. [Deploy a contract](/docs/build/guides/conventions/deploy-contract) shows the steps, and [Solidity constructs](/docs/learn/migrate/evm/lookup/solidity-constructs#deploy) ports `new`, `CREATE2`, and factories.
+- **Constructors run as part of the deployment.** A `__constructor` function runs inside the deployment transaction, and if it fails, the whole deployment is rolled back. That's how a Solidity constructor works too, but here it holds for a contract you can upgrade as well: there's no separate `initialize` function, like the one behind a proxy, that has to run in the deployment transaction so that nobody else calls it first ([initialization and constructors](/docs/learn/migrate/evm/design/authorization#initialize)).
+- **Upgrades don't need a proxy.** A contract can replace its own Wasm and keep its address and storage ([upgrading contracts](/docs/build/guides/conventions/upgrading-contracts), and [proxies and upgrades](/docs/learn/migrate/evm/design/call-patterns#proxies) for the EVM comparison). For a whole fleet that should upgrade at once, like a beacon proxy, see [executable references](/docs/learn/migrate/evm/design/call-patterns#beacon).
+- **Code has a lifetime too.** The Wasm and each instance are ledger entries, and like every entry, they have to be [kept alive](/docs/learn/fundamentals/contract-development/storage/state-archival) or restored before the contract can run.
+
+### The interface lives in the Wasm
+
+There's no separate ABI file to publish. A contract's interface is stored in a custom section of its own Wasm ([SEP-48](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0048.md)), so anyone can read it straight from the network. Here's part of what `stellar contract info interface --id <contract> --network testnet` printed for our vault:
+
+```rust
+#[soroban_sdk::contractargs(name = "Args")]
+#[soroban_sdk::contractclient(name = "Client")]
+pub trait Contract {
+    fn shares(env: soroban_sdk::Env, user: soroban_sdk::Address) -> i128;
+    fn deposit(
+        env: soroban_sdk::Env,
+        user: soroban_sdk::Address,
+        amount: i128,
+    ) -> Result<(), Error>;
+    // ...
+}
+#[soroban_sdk::contracterror]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Error {
+    Paused = 1,
+    NotEnoughShares = 2,
+    InvalidAmount = 3,
+}
+```
+
+Typed clients are generated from the same interface: Rust with `stellar contract bindings rust`, and TypeScript with the JavaScript SDK's generator ([fully-typed contracts](/docs/learn/fundamentals/contract-development/types/fully-typed-contracts)).
+
+## Assets, payments, and smart contracts {#classic-and-contracts}
+
+On Ethereum, ether is each account's native balance, and every other token is a contract, usually an ERC-20.
+
+Stellar has two halves. The first runs without any contract at all: built-in _operations_ issue [assets](/docs/learn/fundamentals/stellar-data-structures/assets) from an account, send payments, and trade on a built-in exchange of order books and liquidity pools. To hold an asset other than XLM, an account needs a _trustline_ for it, an entry that says "I'm willing to hold this asset." The second half is smart contracts.
+
+The [Stellar Asset Contract](/docs/tokens/stellar-asset-contract) joins the two. Every classic asset, XLM included, has a contract address reserved for it, which anyone can deploy, and that contract gives the asset a standard token interface. Your contract moves the real asset through it, with no wrapped token in between. That's exactly what our vault did with XLM. [Tokens and value](/docs/learn/migrate/evm/design/tokens-and-value#asset-or-token) helps you choose between a classic asset and a token written as a contract.
+
+```mermaid
+---
+title: The two halves of the network
+---
+flowchart TD
+    subgraph classic["Without a contract"]
+        I["Issuer account"] -->|issues| A["Classic asset"]
+        A -->|held in| T["Trustlines"]
+        A -->|traded on| X["Built-in exchange"]
+    end
+    A --> S["Stellar Asset Contract"]
+    S -->|transfer| K["Your contract"]
+    X ~~~ S
+```
+
+In words: an issuer account issues a classic asset, accounts hold it in trustlines, and the built-in exchange trades it. The asset's Stellar Asset Contract gives it a token interface, and your contract calls that interface to move it.
+
+Since a transaction that calls a contract can't hold any other operation, a classic payment and a contract call never share a transaction ([list of operations](/docs/learn/fundamentals/transactions/list-of-operations)).
+
+## Finality, ordering, and front-running {#ordering}
+
+On Ethereum, a slot is 12 seconds, and a block is finalized after two to three epochs of 32 slots (roughly 13 to 19 minutes), so clients watch the `safe` and `finalized` block tags. Pending transactions wait in a public mempool, and the block's proposer, or more often a specialized builder that the proposer takes the block from, picks them and orders them. Some transactions skip the public mempool entirely, through private channels to builders.
+
+On Stellar, validators agree on each ledger using the [Stellar Consensus Protocol](/docs/learn/fundamentals/stellar-consensus-protocol) (SCP). Each validator chooses which other nodes it trusts, and there's no staking involved. A new ledger closes about every five seconds, a target the network sets ([Resource Limits & Fees](/docs/networks/resource-limits-fees)).
+
+A transaction is [final](/docs/learn/fundamentals/transactions/transaction-lifecycle#finality) as soon as its ledger closes. Closed ledgers aren't reorganized, so there's nothing to wait for. Just remember that a transaction in a closed ledger can still have _failed_, so read its result.
+
+### Who sees your transaction, and who orders it
+
+Front-running doesn't go away on Stellar, but it looks different:
+
+- **Pending transactions are public.** A node passes every valid transaction on to the nodes it's connected to, and each one keeps it in its queue until a ledger includes it or the node drops it.
+- **A higher bid buys a place in the ledger, not a place in line.** When a ledger is full, the higher inclusion bids get in. Once the transaction set is agreed on, though, the [apply order](/docs/learn/fundamentals/transactions/transaction-lifecycle#8-transaction-apply-order-is-determined-validator-network) is shuffled, so a sender can't predict or choose where its transaction lands.
+- **Validators have some say.** The set chosen for a ledger is built from one validator's queue, and validators have some control over what goes into it ([CAP-63](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/core/cap-0063.md#security-concerns)). The validator whose set is chosen can see the order before anyone else.
+
+So when you port a swap or a vault, keep your slippage limits (like `amountOutMin`) and your deadlines. Simulation also reads state that can change before your transaction applies, so an amount your contract computes from a price can come out different from what you simulated. [Amounts computed from state](/docs/learn/migrate/evm/design/authorization#amount-from-state) covers how to bound it.
+
+A deadline can live in the transaction itself, too. A transaction's [time bounds and ledger bounds](/docs/learn/fundamentals/transactions/operations-and-transactions#preconditions) make it invalid outside a window you choose, which also keeps an old, signed transaction from turning up later. Inside a contract, time comes in whole seconds, and from Protocol 30 two ledgers in a row can show the same timestamp ([close time](/docs/learn/fundamentals/stellar-data-structures/ledgers#close-time)). Don't assume the timestamp goes up with every ledger.
+
+## Where to go next {#next}
+
+- To set up the tools and deploy a first contract, follow [Getting Started](/docs/build/smart-contracts/getting-started).
+- Then put it all together in [Port a Solidity vault](/docs/learn/migrate/evm/start/port-a-vault), which builds the vault from this page step by step.
+- If you're integrating a wallet, an exchange, or an on/off ramp, the [transaction guides](/docs/build/guides/transactions) are your next stop.
