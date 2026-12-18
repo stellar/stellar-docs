@@ -3,6 +3,86 @@ title: Sign authorization entries
 description: Use Varial's API to sign an authorization entry
 ---
 
-In order to take advantage of [contract authorization](../../../learn/fundamentals/contract-development/authorization), you can use Varial's API to sign an authorization entry. A good example of how signing an authorization entry works can be found in the [`authorizeEntry` helper of `stellar-sdk`](https://github.com/stellar/js-stellar-base/blob/e3d6fc3351e7d242b374c7c6057668366364a279/src/auth.js#L97).
+In order to take advantage of [contract authorization](/docs/learn/fundamentals/contract-development/authorization), you can use Varial's API to sign an authorization entry. A good example of how signing an authorization entry works can be found in the [`authorizeEntry` helper of `stellar-sdk`](https://github.com/stellar/js-stellar-sdk/blob/v17.4.0/docs/reference/core-soroban-primitives.md#authorizeentry), which builds the preimage that the entry's credentials call for.
 
-Like in the helper, you can construct a [`HashIdPreimageSorobanAuthorization`](https://github.com/stellar/js-stellar-base/blob/a9567e5843760bfb6a8b786592046aee4c9d38b2/types/next.d.ts#L6895) and use the xdr representation of that structure to call `await varialSdk.signAuthEntry(preimageXdr)` (from `@stellar/varial-sdk`). This call will return an object whose `signedAuthEntry` field holds the signed hash of the `HashIdPreimageSorobanAuthorization` passed in, as a base64 string, which can then be used to submit to the network during a contract authorization workflow.
+The entry comes from simulating the contract call with another account as the transaction's source, so that it carries the user's address and a nonce; [Signing Soroban contract invocations](/docs/build/guides/transactions/signing-soroban-invocations#simulate-from-another-source-account) shows how, and how a fee-payer then submits it. Varial signs with the key of the account selected in the wallet.
+
+## Sign with `signAuthEntries` {#sign-with-signauthentries}
+
+The JavaScript SDK's `signAuthEntries` passes each of the user's entries to the wallet as a base64 preimage and writes the returned signature into the entry. It builds the preimage that each entry's credentials call for, so the same code signs both kinds of address credentials. Pass Varial's `signAuthEntry` to it:
+
+```typescript
+import varialSdk from "@stellar/varial-sdk";
+import { AssembledTransaction } from "@stellar/stellar-sdk/contract";
+import { Api } from "@stellar/stellar-sdk/rpc";
+
+// tx is built and simulated without a publicKey, as in Step 1 of
+// "Signing Soroban contract invocations"
+async function signWithVarial(
+  tx: AssembledTransaction<unknown>,
+  userAddress: string,
+): Promise<string> {
+  await tx.signAuthEntries({
+    address: userAddress,
+    // @stellar/varial-sdk types `signedAuthEntry` as `string | null`, where
+    // the SDK expects a string: on an error, signAuthEntries throws first
+    signAuthEntry: async (preimageXdr, opts) => {
+      const result = await varialSdk.signAuthEntry(preimageXdr, opts);
+      return { ...result, signedAuthEntry: result.signedAuthEntry ?? "" };
+    },
+  });
+
+  // Enforcing Mode: checks the signature before the transaction leaves the client
+  await tx.simulate();
+  if (Api.isSimulationError(tx.simulation!)) {
+    throw new Error(`Signature check failed: ${tx.simulation.error}`);
+  }
+  return tx.built!.toXDR(); // for the fee-payer
+}
+```
+
+When the user rejects the request, Varial returns its error code `-4`, "The user rejected this request.", and `signAuthEntries` throws `AssembledTransaction.Errors.UserRejected`.
+
+## Use the client's network {#use-the-clients-network}
+
+The preimage holds the network ID, the SHA-256 hash of the client's network passphrase, and `signAuthEntries` passes the wallet no network passphrase. Varial compares the preimage's network ID with the network it is set to: when they differ, it tells the user that signing is not possible, and the request ends as a rejection. Ask the user to set Varial to the client's network before signing.
+
+Varial also refuses a with-address preimage whose address is not the account selected in the wallet. That rules out entries for a contract account, and entries for an account where the selected key is only an added signer. The code on this page adds one signature, so it doesn't cover an account that needs several.
+
+## Sign a single entry {#build-the-preimage-yourself}
+
+To sign one entry without an `AssembledTransaction`, pass the SDK's `authorizeEntry` a callback. It builds the preimage that the entry's credentials call for, checks the signature that Varial returns, and writes it into the entry with the expiration ledger.
+
+```typescript
+import { authorizeEntry, xdr } from "@stellar/stellar-sdk";
+import varialSdk from "@stellar/varial-sdk";
+
+async function signEntry(
+  entry: xdr.SorobanAuthorizationEntry,
+  expirationLedger: number,
+  networkPassphrase: string,
+): Promise<xdr.SorobanAuthorizationEntry> {
+  return authorizeEntry(
+    entry,
+    async (preimage) => {
+      const { signedAuthEntry, signerAddress, error } =
+        await varialSdk.signAuthEntry(preimage.toXDR("base64"), {
+          networkPassphrase,
+        });
+      if (error || !signedAuthEntry) {
+        throw new Error(error?.message ?? "No signature returned");
+      }
+      return {
+        signature: Uint8Array.from(atob(signedAuthEntry), (c) =>
+          c.charCodeAt(0),
+        ),
+        publicKey: signerAddress,
+      };
+    },
+    expirationLedger,
+    networkPassphrase,
+  );
+}
+```
+
+Put the signed entry in the operation's `auth` in place of the unsigned one, simulate again in Enforcing Mode, and assemble the transaction with that simulation's result before it is submitted.
