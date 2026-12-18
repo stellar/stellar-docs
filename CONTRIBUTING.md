@@ -97,7 +97,7 @@ We follow [Mintlify's conventions](https://www.mintlify.com/docs) wherever we ca
 - Multi-language examples use `<CodeGroup>`: one fenced block per language, each with a title after the language (` ```js JavaScript `). Single-language examples are plain fenced code blocks. See the [README](README.md#code-groups) for an example.
 - Reusable content goes in `snippets/` and is imported with a root path: `import Security from "/snippets/anchor-platform/security.mdx";`.
 - In multi-part guides, show imports and shared setup in the first snippet; later snippets on the same page may assume them.
-- Generic example assets are `astroDollar` (and use a second clearly named non-native asset when you need two).
+- Generic example assets are `astroDollar` (and use a second clearly named issued asset when you need two).
 
 ### Meeting notes
 
