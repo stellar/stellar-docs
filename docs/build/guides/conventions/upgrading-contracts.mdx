@@ -21,10 +21,7 @@ The [upgradeable contract example] demonstrates how to upgrade a Wasm contract.
 
 [![Open in Codespaces](https://github.com/codespaces/badge.svg)][open-in-github-codespaces]
 
-[![Open in Codeanywhere](https://codeanywhere.com/img/open-in-codeanywhere-btn.svg)][open-in-code-anywhere]
-
 [open-in-github-codespaces]: https://github.com/codespaces/new?repo=stellar/soroban-examples&editor=web
-[open-in-code-anywhere]: https://app.codeanywhere.com/#https://github.com/stellar/soroban-examples
 [upgradeable contract example]: https://github.com/stellar/soroban-examples/tree/main/upgradeable_contract
 [Rust programming language]: https://www.rust-lang.org/
 
@@ -191,7 +188,7 @@ mod new_contract {
 }
 ```
 
-We register the old contract, initialize it with an admin, and verify the version it returns. The note in the code below is important:
+We register the old contract, initialize it with an admin, and verify the version it returns:
 
 ```rust
 let admin = Address::generate(&env);
@@ -217,7 +214,7 @@ assert_eq!(2, client.version());
 
 ## Build the contract
 
-To build the contract `.wasm` files, run `stellar contract build` in both `upgradeable_contract/old_contract` and `upgradeable_contract/new_contract` in that order. Both `.wasm` files should be found in both contract `target` directories after building both contracts:
+To build the contract `.wasm` files, run `stellar contract build` in both `upgradeable_contract/new_contract` and `upgradeable_contract/old_contract`. Build the new contract before you run `cargo test` in `old_contract`: its test imports the new contract's `.wasm` file and does not compile until that file exists. Each `.wasm` file is in the `target` directory of its own contract:
 
 ```
 target/wasm32v1-none/release/soroban_upgradeable_contract_old_contract.wasm
@@ -227,7 +224,7 @@ target/wasm32v1-none/release/soroban_upgradeable_contract_old_contract.wasm
 target/wasm32v1-none/release/soroban_upgradeable_contract_new_contract.wasm
 ```
 
-## Run the contract
+## Run the contract {#run-the-contract}
 
 If you have [`stellar-cli`] installed, you can invoke contract functions. Deploy the old contract and install the Wasm for the new contract.
 
@@ -289,6 +286,344 @@ stellar contract invoke \
 ```
 
 Hooray, our contract has been upgraded!
+
+The new version can't be upgraded again yet. Its `upgrade` reads the admin from the `NewAdmin` key, which the old version never wrote, and the upgrade kept the contract's stored entries as the old version left them. Until `handle_upgrade` runs, the new version's `upgrade` fails in simulation, even when the admin authorizes it:
+
+```text
+❌ error: transaction simulation failed: HostError: Error(WasmVm, InvalidAction)
+Error(WasmVm, InvalidAction): [VM call trapped: UnreachableCodeReached, upgrade]
+```
+
+Call the new version's `handle_upgrade`, authorized by the admin. It copies the stored `Admin` address into `NewAdmin`:
+
+```sh
+stellar contract invoke \
+  --id CAS6FKBXGVXFGU2SPPPJJOIULJNPMPR6NVKWLOQP24SZJPMB76TGH7Y3 \
+  --source-account alice \
+  --network testnet \
+  -- handle_upgrade
+```
+
+After that, the `upgrade` command above works on the new version.
+
+## What changes and when
+
+`update_current_contract` replaces only the contract's executable, the Wasm code it runs. The contract keeps its address and every entry it has stored, so the new code reads the data the old code wrote.
+
+The new code runs from the contract's next invocation. The invocation that calls `update_current_contract` finishes on the old code. Another contract that reads the upgrading contract's executable with `Address::executable()` later in that same invocation already gets the new Wasm hash.
+
+An upgrade runs no `__constructor`. A value the new version needs and the old one never stored is written by a function the new version adds, such as `handle_upgrade` in this guide's example ([Run the contract](#run-the-contract)).
+
+Keep an `upgrade` entry point in every new version, unless the contract is meant never to change again. `update_current_contract` replaces the code of the contract that calls it and of no other, so the entry point that calls it is part of the code it replaces. A version without one, whose executable is its own Wasm, can never change its code again.
+
+## Upgrade and migrate in one transaction
+
+Because the upgrading invocation finishes on the old code, a migration called inside `upgrade` runs the old code too. To run the migration in the same transaction as the upgrade, call the contract's `upgrade` and then its `migrate` from a separate upgrader contract.
+
+The examples in this section use a vault. Version 1 stores a `Config { fee_bps }` and has an admin, set in its constructor, who can upgrade it. Version 2 adds a field, so its `Config` is `Config { fee_bps, paused }`, and it adds a `migrate` function that rewrites the stored config in the new shape.
+
+<Accordion title="Version 1 of the vault">
+
+```rust
+#![no_std]
+use soroban_sdk::{contract, contractimpl, contracttype, Address, BytesN, ContractExecutable, Env};
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Config {
+    pub fee_bps: u32,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub enum DataKey {
+    Admin,
+    Config,
+}
+
+#[contract]
+pub struct Vault;
+
+#[contractimpl]
+impl Vault {
+    pub fn __constructor(env: Env, admin: Address, fee_bps: u32) {
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Config, &Config { fee_bps });
+    }
+
+    pub fn version() -> u32 {
+        1
+    }
+
+    pub fn config(env: Env) -> Config {
+        env.storage().instance().get(&DataKey::Config).unwrap()
+    }
+
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+    }
+}
+```
+
+</Accordion>
+
+### The upgrader contract
+
+The upgrader has one entry point. It takes the admin, the target contract, and the hash of the new Wasm, uploaded beforehand as for any upgrade. It calls the target's `upgrade`, then the target's `migrate`. The first call ends before the second starts, so `migrate` runs the new code.
+
+```rust
+#![no_std]
+use soroban_sdk::{contract, contractimpl, symbol_short, Address, BytesN, Env, IntoVal};
+
+#[contract]
+pub struct Upgrader;
+
+#[contractimpl]
+impl Upgrader {
+    pub fn upgrade_and_migrate(env: Env, admin: Address, target: Address, wasm_hash: BytesN<32>) {
+        admin.require_auth();
+        // The target's stored code is replaced during this call; the call itself finishes on the old code.
+        let _: () = env.invoke_contract(
+            &target,
+            &symbol_short!("upgrade"),
+            (wasm_hash,).into_val(&env),
+        );
+        // A second call into the target runs the new code. If it fails, the transaction fails
+        // and the upgrade above is undone with it.
+        let _: () = env.invoke_contract(&target, &symbol_short!("migrate"), ().into_val(&env));
+    }
+}
+```
+
+No call from another transaction reaches the target between the two calls, because both are part of one transaction, and a [ledger](/docs/learn/glossary#ledger) applies each transaction whole and in turn ([Transaction lifecycle](/docs/learn/fundamentals/transactions/transaction-lifecycle)).
+
+1. The admin signs one [authorization tree](/docs/learn/fundamentals/contract-development/authorization#matching-authorized-invocation-trees), the upgrader's `upgrade_and_migrate` with the vault's `upgrade` and `migrate` under it, and sends the transaction. One signature covers both calls.
+2. The upgrader calls the vault's `upgrade`. Version 1 runs it, checks the admin, and replaces the vault's code. The next call into the vault runs the new code.
+3. The upgrader calls the vault's `migrate`. Version 2 runs it: it checks the admin and the stored schema version, and rewrites the config in version 2's shape. `Config { fee_bps: 30 }` becomes `Config { fee_bps: 30, paused: false }`.
+4. The transaction ends with the vault on version 2 and its config migrated. If `migrate` fails in step 3, the transaction fails and step 2 is undone.
+
+A contract that starts its own upgrade, by calling the upgrader from one of its own entry points, can't use an upgrader: the upgrader's call back into it is refused as re-entry. It migrates in a later transaction ([Migrating in a later transaction](#later-transaction)).
+
+### Authorizing the upgrade and the migration
+
+`migrate` checks the admin, as `upgrade` does. It is an entry point like any other, so without the check anyone could run it once the new code is in place. In the example, another account that calls `migrate` with its own authorization is refused with `Error(Auth, InvalidAction)`.
+
+`migrate` also refuses a second run, by a schema version it stores: a second call by the admin returns `Err(Ok(AlreadyMigrated))`. Version 2 of the vault keeps the old shape of the config as `ConfigV1`, to read it once in `migrate`:
+
+```rust
+#![no_std]
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env};
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Config {
+    pub fee_bps: u32,
+    pub paused: bool,
+}
+
+/// The config as version 1 stored it, read once by `migrate`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigV1 {
+    pub fee_bps: u32,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub enum DataKey {
+    Admin,
+    Config,
+    SchemaVersion,
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum VaultError {
+    AlreadyMigrated = 1,
+    NotMigrated = 2,
+    InvalidConfig = 3,
+}
+
+const SCHEMA_VERSION: u32 = 2;
+
+#[contract]
+pub struct Vault;
+
+#[contractimpl]
+impl Vault {
+    /// Rewrites version 1's config in version 2's shape. Admin only, and once.
+    pub fn migrate(env: Env) -> Result<(), VaultError> {
+        Self::admin(&env).require_auth();
+        let storage = env.storage().instance();
+        if Self::schema_version(&env) >= SCHEMA_VERSION {
+            return Err(VaultError::AlreadyMigrated);
+        }
+        let old: ConfigV1 = storage.get(&DataKey::Config).unwrap();
+        if old.fee_bps > 10_000 {
+            return Err(VaultError::InvalidConfig);
+        }
+        storage.set(
+            &DataKey::Config,
+            &Config {
+                fee_bps: old.fee_bps,
+                paused: false,
+            },
+        );
+        storage.set(&DataKey::SchemaVersion, &SCHEMA_VERSION);
+        Ok(())
+    }
+
+    // The other entry points: __constructor, version, config, set_fee, quote_fee, upgrade.
+}
+
+impl Vault {
+    fn admin(env: &Env) -> Address {
+        env.storage().instance().get(&DataKey::Admin).unwrap()
+    }
+
+    /// 1 when no version is stored: version 1 stored none.
+    fn schema_version(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::SchemaVersion)
+            .unwrap_or(1)
+    }
+}
+```
+
+### Migrating in a later transaction {#later-transaction}
+
+When the upgrade and the migration are two transactions, every call between them runs the new code on data stored by the old. What such a call gets depends on how the stored type changed. When the new version is built with soroban-sdk 28 or later, a field missing from a stored `#[contracttype]` struct is read as a void value: an `Option` field reads as `None`, and the read fails for a field of a type that doesn't accept a void value, such as `bool`. A stored field the new struct lacks is ignored, and lost on the next write.
+
+| Change in version 2 | What a call between the two transactions gets |
+| --- | --- |
+| A field added as `Option`, such as `paused: Option<bool>` | The read works and the field is `None`: `Config { fee_bps: 30, paused: None }`. No migration is needed before calls. |
+| A field added with another type, such as `paused: bool` | The read fails. A `try_` call gets `Err(Ok(Error(Context, InvalidAction)))`, the plain call fails with `Error(WasmVm, InvalidAction)`, and the event log reads "VM call trapped: UnreachableCodeReached", which doesn't name the missing field. Needs `migrate` before calls. |
+| A field removed, so the stored value has one the struct lacks | The read works and the extra field is ignored: `Config { fee_bps: 30 }`. The field is lost when the value is written back: if the version with the field stored `paused: Some(true)`, then after `set_fee(50)`, an entry point that writes the config back with a new fee, that version reads `Config { fee_bps: 50, paused: None }`. |
+
+A later transaction is enough when the new code reads both shapes, through an added `Option` field, a version marker for each entry, or a versioned enum that the old version already stored its values in. The [storage migration guide](/docs/build/guides/storage/migrate-contract-storage) shows the versioned enum and the version marker.
+
+Otherwise, a contract that migrates in a later transaction can refuse its other entry points until `migrate` has run. In the example, version 2's `quote_fee` returns `Err(Ok(NotMigrated))` after the upgrade, and the fee after `migrate`:
+
+```rust
+/// The fee on `amount`. Refused until the migration has run.
+pub fn quote_fee(env: Env, amount: i128) -> Result<i128, VaultError> {
+    if Self::schema_version(&env) < SCHEMA_VERSION {
+        return Err(VaultError::NotMigrated);
+    }
+    Ok(amount * Self::config(env).fee_bps as i128 / 10_000)
+}
+```
+
+Data too large to migrate in one transaction is migrated lazily, entry by entry as it is read, or in batches over several transactions. Either way, the new code reads both shapes until every entry is converted ([Lazy vs eager migration](/docs/build/guides/storage/migrate-contract-storage#lazy-vs-eager-migration)).
+
+### Testing the upgrade and migration
+
+A test uploads version 2, supplies the admin's tree with `mock_auths`, and calls the upgrader once. `mock_auths` enforces the tree without verifying signatures. The test then reads the tree back with `env.auths()` and checks that the stored config is in version 2's shape.
+
+```rust
+use soroban_sdk::{
+    testutils::{Address as _, MockAuth, MockAuthInvoke},
+    Address, BytesN, Env, IntoVal,
+};
+
+struct Setup {
+    env: Env,
+    admin: Address,
+    vault: Address,
+    v2_hash: BytesN<32>,
+}
+
+fn admin_tree(s: &Setup, upgrader: &Address) {
+    let env = &s.env;
+    env.mock_auths(&[MockAuth {
+        address: &s.admin,
+        invoke: &MockAuthInvoke {
+            contract: upgrader,
+            fn_name: "upgrade_and_migrate",
+            args: (s.admin.clone(), s.vault.clone(), s.v2_hash.clone()).into_val(env),
+            sub_invokes: &[
+                MockAuthInvoke {
+                    contract: &s.vault,
+                    fn_name: "upgrade",
+                    args: (s.v2_hash.clone(),).into_val(env),
+                    sub_invokes: &[],
+                },
+                MockAuthInvoke {
+                    contract: &s.vault,
+                    fn_name: "migrate",
+                    args: ().into_val(env),
+                    sub_invokes: &[],
+                },
+            ],
+        },
+    }]);
+}
+```
+
+`Setup` holds the `Env`, the admin, the vault's address, and the hash of version 2's uploaded Wasm.
+
+A second test stores a fee of 20,000 basis points, which `migrate` rejects with `InvalidConfig` (code 3). The upgrader's call fails with `Error(Contract, #3)`, and the vault still runs version 1 with its config unchanged.
+
+## Point many contracts at one executable {#executable-references}
+
+A contract's executable can also be an executable reference: a persistent entry that holds the hash of uploaded Wasm, stored under a tag by a contract called the entry's owner. The owner can be another contract or the contract itself. Once created, the entry can never be removed. Like any persistent entry, it has a TTL and can be archived when the TTL runs out, and restored. While it is archived, no contract that uses it can be invoked. Extending a contract's instance and code TTL also extends the entry it uses. [CAP-85](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/core/cap-0085.md) added executable references in Protocol 28 ([Software Versions](/docs/networks/software-versions)).
+
+A contract deployed with `ContractExecutable::ExternalRef` runs the Wasm that the owner's entry points to. When the owner points the entry at new Wasm, every contract that uses the entry runs the new Wasm from its next invocation, so one update moves all of them. Pointing the entry at new Wasm emits no `executable_update` event for the contracts that use it, so watching those events doesn't show this kind of update. To see which Wasm such a contract runs, read its executable with `Address::executable()`, which returns the Wasm hash the entry points to. The owner controls the code of every contract that uses its entry. A contract can also switch itself to an executable reference by passing `ContractExecutable::ExternalRef` to `update_current_contract`.
+
+In this example, the owner contract has two entry points: `set_code` points an entry at uploaded Wasm, and `deploy_instance` deploys a contract that runs whatever the entry points to.
+
+```rust
+#![no_std]
+use soroban_sdk::{
+    contract, contractimpl, symbol_short, Address, BytesN, ContractExecutable,
+    ContractExecutableRef, Env, String, Symbol,
+};
+
+const ADMIN: Symbol = symbol_short!("admin");
+
+#[contract]
+pub struct CodeOwner;
+
+#[contractimpl]
+impl CodeOwner {
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage().instance().set(&ADMIN, &admin);
+    }
+
+    /// Points the entry `tag` at the uploaded Wasm `wasm_hash`.
+    pub fn set_code(env: Env, tag: String, wasm_hash: BytesN<32>) {
+        Self::admin(&env).require_auth();
+        env.executable_refs().set(&tag, &wasm_hash);
+    }
+
+    /// Deploys a contract whose code is whatever the entry `tag` points to.
+    pub fn deploy_instance(env: Env, tag: String, salt: BytesN<32>, admin: Address) -> Address {
+        Self::admin(&env).require_auth();
+        let executable = ContractExecutable::ExternalRef(ContractExecutableRef {
+            owner: env.current_contract_address(),
+            tag,
+        });
+        env.deployer()
+            .with_current_contract(salt)
+            .deploy_contract(executable, (admin,))
+    }
+}
+
+impl CodeOwner {
+    fn admin(env: &Env) -> Address {
+        env.storage().instance().get(&ADMIN).unwrap()
+    }
+}
+```
+
+`set_code` must run before `deploy_instance`: deploying on an entry that doesn't exist panics. The Wasm the entry points to must have a `__constructor` that takes the `admin` address that `deploy_instance` passes.
+
+When the entry points at version 1 of a contract and the owner deploys two contracts on it, both return version 1. After one call to `set_code` points the entry at version 2, both return version 2 from their next invocation.
 
 [`stellar-cli`]: ../../smart-contracts/getting-started/setup#install-the-stellar-cli
 [identities]: /docs/build/smart-contracts/getting-started/deploy-to-testnet#configure-a-source-account

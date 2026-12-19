@@ -3,15 +3,212 @@ title: Analyzing smart contract cost and efficiency
 description: Create efficient and cost-effective contracts
 ---
 
-Several factors influence how quickly and efficiently your smart contracts execute on the Stellar network. This guide will help you understand these factors and provide tips on how to write cost-effective contracts.
+This guide shows how to measure what a contract call costs, in a unit test, in simulation and on the network, and then how to reduce that cost one resource at a time. Measure before you change code, so that you know which resource a change should reduce.
 
-## How to optimize smart contract cost:
+## What a call pays for {#what-a-call-pays}
 
-Complex contracts with numerous conditions, loops, and computations require more processing power on Stellar. This can lead to higher gas costs (transaction fees) and slower execution times.
+A contract call pays an inclusion fee and a resource fee. The resource fee is charged on CPU instructions, entries read from disk, entries written, bytes read from disk and written, transaction size, events and return value, and rent. Memory is capped and never charged. The non-refundable part of the fee is computed from the resources the transaction declares, not from what the call ends up using, and simulation computes the declared resources and the fee before you send it.
 
-### 1. Efficient loop and storage calls usage
+Part of the resource fee is non-refundable: instructions, disk reads, writes and transaction size. The rest is refundable: rent, events and the return value are charged on what the call used, and the unused part is returned. [Fees, Resource Limits, and Metering](/docs/learn/fundamentals/fees-resource-limits-metering#resource-fee) explains each part, and [Fit your contract in the resource limits](/docs/build/guides/fees/resource-limits) covers the per-transaction limits a call must stay under.
 
-A contract that requires multiple loops and conditions to execute will cost more than a simple contract that executes a single operation.
+## Measure first {#measure}
+
+### In a unit test {#3-unit-testing-with-gas-measurements}
+
+`env.cost_estimate().resources()` returns what the last top-level call used, and `.fee()` an estimate of its fee; the next call replaces both. `.budget()` breaks CPU and memory down by the host's cost types. Register the contract from its compiled Wasm when you measure: a contract registered natively runs as Rust without the Wasm virtual machine, and its figures leave out every cost of the VM.
+
+This test imports the Wasm of the `update_values` contract shown under [Loops](#loops), the version with one read and one write, and measures one call with 100 values.
+
+Build the contract first with `stellar contract build`, and set the path below to the Wasm file it prints, relative to the test crate's `Cargo.toml`. Run the test with `cargo test -- --nocapture` to see the figures.
+
+```rust
+extern crate std;
+use soroban_sdk::{Env, Vec};
+use std::println;
+
+mod update_once {
+    soroban_sdk::contractimport!(file = "target/wasm32v1-none/release/update_once.wasm");
+}
+
+#[test]
+fn measure_one_call() {
+    let env = Env::default();
+    let id = env.register(update_once::WASM, ());
+    let client = update_once::Client::new(&env, &id);
+    let mut values = Vec::new(&env);
+    for i in 1..=100u32 {
+        values.push_back(i);
+    }
+
+    client.update_values(&values);
+    let resources = env.cost_estimate().resources();
+    println!("{resources:#?}");
+    println!("{:#?}", env.cost_estimate().fee());
+    assert_eq!(resources.write_entries, 1);
+}
+```
+
+```text
+test test::measure_one_call ... InvocationResources {
+    instructions: 328494,
+    mem_bytes: 1131441,
+    disk_read_entries: 0,
+    memory_read_entries: 3,
+    write_entries: 1,
+    disk_read_bytes: 0,
+    write_bytes: 80,
+    contract_events_size_bytes: 0,
+    persistent_rent_ledger_bytes: 327600,
+    persistent_entry_rent_bumps: 1,
+    temporary_rent_ledger_bytes: 0,
+    temporary_entry_rent_bumps: 0,
+}
+FeeEstimate {
+    total: 10064,
+    instructions: 230,
+    disk_read_entries: 1563,
+    write_entries: 2500,
+    disk_read_bytes: 0,
+    write_bytes: 69,
+    contract_events: 0,
+    persistent_entry_rent: 5702,
+    temporary_entry_rent: 0,
+}
+```
+
+The call wrote one entry of 80 bytes and paid rent once, for the entry it created. `fee()` splits its estimate by resource, which shows where the fee goes: here more than half of it is rent. The estimate also counts a disk read for each entry the call writes, which is why `fee()` shows a disk-read fee of 1,563 stroops while `resources()` shows no disk reads; since Protocol 23 the network charges that fee only for entries read from disk, which for contract entries means archived ones, so for a call that writes the test host's estimate overstates the read fee. Read its totals as a comparison between two versions of a function, not as the price on the network. soroban-sdk 30.0.0 prices `fee()` at a snapshot of mainnet's fee rates taken on 2026-07-10, before the [network settings change of October 22, 2026](/docs/networks/software-versions#network-settings-changes) cut every resource fee rate except rent in half, and its rent rate is set above the network's on purpose. The test host's default lifetimes are also shorter than mainnet's: a new persistent entry starts with 4,096 ledgers in a test and 2,073,600 on mainnet, so under the defaults the rent of a new entry comes out far too low. [Set mainnet's lifetimes](/docs/build/guides/archival/test-ttl-extension#test-settings) before you compare versions that create entries.
+
+### In simulation and on the network {#measure-on-the-network}
+
+Simulation ([`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction)) runs the call against the network's current state without submitting it, and returns the resources and the resource fee to declare. With the [Stellar CLI](/docs/tools/cli/stellar-cli), build the transaction, simulate it and decode the result. The command assumes the contract is deployed under the alias `update_once` and that `alice` is a funded testnet key; `seq` and `paste` write out the hundred values:
+
+```bash
+stellar contract invoke --id update_once --source-account alice --network testnet \
+  --build-only -- update_values --values "[$(seq 1 100 | paste -sd, -)]" \
+  | stellar tx simulate --source-account alice --network testnet \
+  | stellar tx decode --output json-formatted
+```
+
+The decoded transaction ends with the declared resources: the footprint (the ledger entries the call reads and writes), the instructions, the bytes read from disk and written, and the resource fee. For the call above on testnet, simulated before the `total` entry existed, simulation declared 476,913 instructions, 80 bytes written and a resource fee of 29,457 stroops. Its footprint held the contract's instance and code entries as read-only and the `total` entry as read-write.
+
+Another way to understand your smart contract's cost is to use the `stellar contract invoke` command with the `--cost` flag. After a transaction is submitted, this prints a breakdown of what the network charged: the inclusion fee, the resource fee, how much of the resource fee was non-refundable versus refundable, and how much was refunded.
+
+```bash
+stellar contract invoke \
+  --id update_once \
+  --source-account alice \
+  --network testnet \
+  --cost \
+  -- \
+  update_values --values "[$(seq 1 100 | paste -sd, -)]"
+```
+
+`--cost` reports the fee the network actually charged, so it only produces output when a transaction is sent. Combining it with `--send=no` simulates the call and prints the result with no cost breakdown. `stellar tx fetch fee --hash <hash>` prints the same table for a transaction that your RPC server still holds, about the last seven days on the public Testnet server.
+
+Reference: [Stellar CLI Guides](/docs/tools/cli/cookbook).
+
+The `update_values` call simulated above, sent twice on testnet on 2026-12-02:
+
+| Call | Non-refundable charged | Refundable charged | Refunded |
+| --- | --- | --- | --- |
+| First: creates the `total` entry | 4,658 | 17,358 | 7,441 |
+| Second: rewrites it at the same size | 4,660 | 10 | 4,839 |
+
+All figures are in stroops, and each call also paid an inclusion fee of 100. These figures are one run's. The rent part of a fee follows the rent rate, which follows the size of the network's contract state, so it moves from run to run: the same simulation, run again later the same day and against other deployments of the contract, declared other resource fees with the same instructions and bytes written, and the rent in the table moves with it. The non-refundable part barely moved, from 4,658 to 4,660. The refundable part fell from 17,358 to 10 because the second call created no entry, so it paid no rent. For a call that creates entries, rent is the first lever to look at.
+
+## Reduce the cost, resource by resource {#reduce}
+
+Complex contracts with numerous conditions, loops, and computations require more processing power on Stellar. This can lead to higher fees and slower execution times.
+
+### Ledger entries and bytes {#state-variables}
+
+Contract storage lives in ledger entries, and the fee counts each entry once per transaction, with the bytes of its final value. Live contract entries are read from memory and cost no per-entry fee, though each still counts toward the limit on the entries a transaction may touch; an entry whose [lifetime](/docs/learn/fundamentals/contract-development/storage/state-archival) has ended is read from disk. Writes are charged per entry and per byte.
+
+Store data in entries keyed by what a call needs, so that each call reads and writes only those entries. Storing many items in a `Vec` can be inefficient due to the linear time complexity of membership checks. A contract that keeps every player's moves in one `Vec` loads and rewrites the whole list on every call, and searches it to find one player's moves. Keyed by player, each call touches one entry of one player:
+
+#### Alternative: using keyed vecs ✅ {#alternative-using-keyed-vecs-}
+
+```rust
+#![no_std]
+use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Symbol, Vec};
+
+#[derive(Clone)]
+#[contracttype]
+pub enum DataKey {
+    Moves(Address),
+    Achievements(Address),
+}
+
+#[contract]
+pub struct GameContract;
+
+#[contractimpl]
+impl GameContract {
+    // Function to record a move for a specific player
+    pub fn record_move(env: Env, player: Address, move_type: Symbol) {
+        player.require_auth();
+        let key = DataKey::Moves(player.clone());
+        let mut moves: Vec<Symbol> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        moves.push_back(move_type);
+        env.storage().persistent().set(&key, &moves);
+    }
+
+    // Function to get moves for a specific player
+    pub fn get_moves(env: Env, player: Address) -> Vec<Symbol> {
+        let key = DataKey::Moves(player);
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    // Function to unlock an achievement for a specific player
+    pub fn unlock_achievement(env: Env, player: Address, achievement: Symbol) {
+        player.require_auth();
+        let key = DataKey::Achievements(player.clone());
+        let mut achievements: Vec<Symbol> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        if !achievements.contains(&achievement) {
+            achievements.push_back(achievement);
+            env.storage().persistent().set(&key, &achievements);
+        }
+    }
+
+    // Function to get achievements for a specific player
+    pub fn get_achievements(env: Env, player: Address) -> Vec<Symbol> {
+        let key = DataKey::Achievements(player);
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+}
+```
+
+[One entry per entity](/docs/build/guides/storage/storage-strategies#strategy-2-one-entry-per-entity--keyed-by-a-datakey-enum) in Storage strategies in production contracts explains the pattern and the limits a single entry meets.
+
+### Use of appropriate `env.storage` mechanisms {#5-use-of-appropriate-envstorage-mechanisms}
+
+[How to choose the right storage type](/docs/build/guides/storage/choosing-the-right-storage) compares instance, persistent and temporary storage, and [Storage strategies in production contracts](/docs/build/guides/storage/storage-strategies) shows how deployed contracts lay out their entries. Expired persistent entries can be restored but can't be recreated. Temporary entries stay in the ledger until their TTL expires: they are not cleared at the end of the contract invocation, and any function of the same contract can read them while they are live. (Contracts still can't read data stored by other contracts.)
+
+Instance storage is held in the contract instance entry, which is in the footprint of every call to the contract: read-only when the call does not write instance storage, read-write when it does. Keep it for small values most calls need, such as an admin address or a configuration, since every call loads all of it.
+
+### Rent {#rent}
+
+Rent is the fee for an entry's lifetime, charged per byte of the entry and per ledger added to its lifetime. The fee payer of the transaction that creates, extends or restores an entry pays its rent, from the refundable part of the resource fee. Each extension also pays a fixed fee for writing the entry's lifetime record: one entry written and the record's bytes, whatever the entry's size and however many ledgers the extension adds. A temporary entry pays a lower rent rate than a persistent entry, by a ratio the network sets; [the ratio on mainnet](/docs/learn/fundamentals/fees-resource-limits-metering#rent) is on the fees page.
+
+For a contract that creates an entry per user, rent can be most of the fee, as the measurement under [Measure first](#measure-on-the-network) shows for a single new entry. We recommend keeping entries small, putting data that only needs to live for a bounded time in temporary storage, and extending only the entries your contract still uses: rent grows with each entry's size and with each ledger added to its lifetime, and a temporary entry pays a lower rate. [Rent](/docs/learn/fundamentals/fees-resource-limits-metering#rent) on the fees page explains how the rate is set, and [Default lifetime policies](/docs/build/guides/storage/storage-strategies#default-policies) works through what a lifetime policy costs.
+
+### Loops {#loops}
+
+A contract that requires multiple loops and conditions to execute will cost more than a simple contract that executes a single operation. No function of the host reports the budget left, so a loop can't stop itself when the budget runs low: bound each loop by the size of its input, and reject an input that is too large. Inside a loop, keep storage calls out.
 
 #### Not Optimal Contract ❎
 
@@ -41,7 +238,7 @@ impl ExampleContract {
 
 **Problem**: Each iteration of the loop performs a separate read and write operation to update total_count in storage.
 
-**Inefficient**: This results in multiple expensive storage operations (read and write) within the loop, increasing gas costs significantly as the array size (values.len()) grows.
+**Inefficient**: The transaction pays for the `TOTAL_COUNT` ledger entry only once, however many times the loop reads and writes it. But each storage call uses CPU instructions, so the resource fee increases faster than it needs to as the array size (values.len()) grows.
 
 </Danger>
 
@@ -74,15 +271,17 @@ impl ExampleContract {
 
 <Tip>
 
-In this optimized approach, we'll accumulate the changes outside the loop and perform a single storage update and also a single read operation. This reduces the number of storage operations and the overall gas cost of the contract.
+In this optimized approach, we'll accumulate the changes outside the loop and perform a single storage update and also a single read operation. The call still pays for the same ledger entry, but it makes fewer storage calls, so it uses fewer CPU instructions and has a lower resource fee.
 
 </Tip>
 
-### 2. Proper use of batch operations
+Both versions write one entry of 80 bytes. With 100 values, built to Wasm on the SDK's test host, the first version used 1,482,319 instructions and the second 328,494. Instructions are a small part of this call's fee: the first version's `fee()` estimate was 808 stroops higher, about 8%.
 
-From the first example, we can see that batch operations are more efficient than individual operations. This is because batch operations reduce the number of external calls to the blockchain, which can be costly. However, there are some scenarios where the use of batch operations can be further optimized. Examples are shown below.
+### Calls to other contracts {#calls}
 
-#### Not Optimal Contract ❎ {#not-optimal-contract--1}
+A contract can send a token to many recipients in one transaction. The sender then pays one inclusion fee and signs once, instead of once for each recipient. Within that transaction, each token transfer is a cross-contract call that uses instructions and writes ledger entries, so an extra transfer is not free. The two contracts below show the difference.
+
+#### Direct transfers {#not-optimal-contract--1}
 
 ```rust
 #![no_std]
@@ -94,14 +293,16 @@ pub struct TokenTransferContract;
 
 #[contractimpl]
 impl TokenTransferContract {
-    // Inefficient way: Multiple individual transfers
-    pub fn transfer_tokens_inefficient(
+    // Transfers from the sender to each recipient
+    pub fn transfer_tokens_direct(
         env: Env,
         token: Address,
         from: Address,
         to: Vec<MuxedAddress>,
         amount_each: i128,
     ) {
+        from.require_auth();
+
         let token_client = TokenClient::new(&env, &token);
 
         for recipient in to.iter() {
@@ -111,13 +312,13 @@ impl TokenTransferContract {
 }
 ```
 
-<Danger>
+<Tip>
 
-This function performs individual transfers for each recipient. While straightforward, it's inefficient because each transfer is a separate subcontract call, potentially leading to higher gas costs and slower execution.
+This function makes one token transfer for each recipient, all in one transaction. The sender authorizes the whole call once, with `from.require_auth()`. That authorization lists every transfer, so the transaction gets larger with each recipient.
 
-</Danger>
+</Tip>
 
-#### Optimal Contract ✅ {#optimal-contract--1}
+#### Collecting the total first {#optimal-contract--1}
 
 ```rust
 #![no_std]
@@ -129,14 +330,16 @@ pub struct TokenTransferContract;
 
 #[contractimpl]
 impl TokenTransferContract {
-    // Efficient way: Batch transfer
-    pub fn transfer_tokens_efficient(
+    // Transfers the total to the contract, then from the contract to each recipient
+    pub fn transfer_tokens_via_contract(
         env: Env,
         token: Address,
         from: Address,
         to: Vec<MuxedAddress>,
         amount_each: i128,
     ) {
+        from.require_auth();
+
         let token_client = TokenClient::new(&env, &token);
         let total_amount = amount_each * (to.len() as i128);
 
@@ -155,20 +358,22 @@ impl TokenTransferContract {
 }
 ```
 
-<Tip>
+<Note>
 
-This function optimizes the process by:
+This function uses more instructions and writes more than the first one:
 
-- First transferring the total amount to the contract itself in a single operation.
-- Then distributing the tokens from the contract to each recipient.
+- It makes one more token transfer: the total amount to the contract, then one transfer to each recipient.
+- It also writes the contract's own balance entry. The first call for a token pays rent to create that entry.
 
-Internal distributions are cheaper due to the reduction in the number of costly external blockchain transactions. By transferring the total amount to the contract and then distributing it internally, the contract minimizes the number of external calls, reducing gas costs and improving efficiency.
+The transfers from the contract are not cheaper to execute than the transfers from the sender: each one is the same cross-contract call to the token. However, the sender authorizes only the transfer of the total, so the transaction is smaller, and a transaction also pays for its size.
 
-</Tip>
+For a few recipients, direct transfers cost less. With more recipients, the smaller transaction can make collecting the total first cost less. Where the two cross depends on the token, the network fee rates, and whether the contract's balance entry already exists. Simulate both versions with your own token and number of recipients to compare their resource fees.
 
-### 3. Use of events over storage
+</Note>
 
-Events are a cost-effective way to store data that doesn't need to be accessed frequently. Events are cheaper than storage operations and can be used to store data that doesn't need to be accessed frequently.
+### Events {#events}
+
+Data that only off-chain applications read can go in an event in place of storage: an event is not stored in a ledger entry and pays no rent. Events are charged a refundable fee for each kilobyte of their encoded size, and the total size of a transaction's events and return value is capped by a network setting. Emitting an event also uses CPU instructions, so keep events small and emit only what your application needs.
 
 #### Default Contract
 
@@ -186,6 +391,7 @@ pub struct GameContract;
 impl GameContract {
     // Function to record a game move and update storage
     pub fn record_move(env: Env, player: Address, move_type: Symbol) {
+        player.require_auth();
         let mut player_moves: Map<Address, Vec<Symbol>> = env
             .storage()
             .persistent()
@@ -201,6 +407,7 @@ impl GameContract {
 
     // Function to unlock an achievement and update storage
     pub fn unlock_achievement(env: Env, player: Address, achievement: Symbol) {
+        player.require_auth();
         let mut player_achievements: Map<Address, Vec<Symbol>> = env
             .storage()
             .persistent()
@@ -249,12 +456,14 @@ pub struct GameContract;
 impl GameContract {
     // Function to record a game move and emit an event
     pub fn record_move(env: Env, player: Address, move_type: Symbol) {
+        player.require_auth();
         // Emit event for the game move
         GameMove { player, move_type }.publish(&env);
     }
 
     // Function to unlock an achievement and emit an event
     pub fn unlock_achievement(env: Env, player: Address, achievement: Symbol) {
+        player.require_auth();
         // Emit event for the unlocked achievement
         AchievementUnlocked { player, achievement }.publish(&env);
     }
@@ -263,18 +472,20 @@ impl GameContract {
 
 <Tip>
 
-In this optimized approach, we use events to store data that doesn't need to be accessed frequently. This reduces the number of storage operations and the overall gas cost of the contract.
+In this optimized approach, we use events to store data that doesn't need to be accessed frequently. This reduces the number of storage operations and the overall resource fee of the call.
 
 </Tip>
 
+An off-chain application reads these events through the RPC method [`getEvents`](/docs/data/apis/rpc/api-reference/methods/getEvents).
+
 #### Trade-offs:
 
-The current approach using events is indeed optimized for gas efficiency, but it comes with its own set of trade-offs. Let's see different approaches and their implications:
+The current approach using events is indeed optimized for low fees, but it comes with its own set of trade-offs. Let's see different approaches and their implications:
 
 #### Current Approach (Using Events) {#current-approach-using-events}
 
 - Pros:
-  - Extremely gas-efficient as it minimizes storage operations
+  - Keeps fees low as it minimizes storage operations
   - Useful for off-chain applications that can listen to and process events
   - Ideal for data that doesn't need to be accessed on-chain frequently
 
@@ -293,323 +504,18 @@ This approach offers a balance between accessibility and efficiency.
   - More flexible for in-contract logic that might need recent history
 
 - Cons:
-  - Slightly higher gas cost than using only events
+  - Slightly higher resource fee than using only events
   - Temporary entries expire when their TTL runs out, not at the end of the transaction, so historical data is only readable on-chain for that bounded window
 
-### 4. Use of efficient data structures
+### Contract size {#wasm-size}
 
-Heap allocated arrays are slow and costly. Prefer fixed-sized arrays or `soroban_sdk::vec!`. This is crucial for large arrays, as exceeding the current linear memory size (a multiple of 64KB) triggers `wasm32::memory_grow`, which is highly computationally intensive.
-
-#### Example (Heap Allocated Array) ❎ {#example-heap-allocated-array-}
-
-```rust
-let mut v1 = alloc::vec![];
-```
-
-#### Example (Fixed-Sized Array) ✅ {#example-fixed-sized-array-}
-
-```rust
-let mut v2 = [0; 100];
-```
-
-Storing many items in a `Vec` can be inefficient due to the linear time complexity of membership checks. However, there are some alternatives to having a cumbersome `Vec`:
-
-#### Example (Inefficient Data Storage) ❎ {#example-inefficient-data-storage-}
-
-```rust
-#![no_std]
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec};
-
-#[derive(Clone)]
-#[contracttype]
-pub struct PlayerMove {
-    player: Address,
-    move_type: Symbol,
-}
-
-#[derive(Clone)]
-#[contracttype]
-pub struct PlayerAchievement {
-    player: Address,
-    achievement: Symbol,
-}
-
-const ALL_MOVES: Symbol = symbol_short!("all_mv");
-const ALL_ACHV: Symbol = symbol_short!("all_ac");
-
-#[contract]
-pub struct NonOptimalGameContract;
-
-#[contractimpl]
-impl NonOptimalGameContract {
-    // Function to record a move for a specific player
-    pub fn record_move(env: Env, player: Address, move_type: Symbol) {
-        let mut all_moves: Vec<PlayerMove> = env
-            .storage()
-            .persistent()
-            .get(&ALL_MOVES)
-            .unwrap_or_else(|| Vec::new(&env));
-        all_moves.push_back(PlayerMove {
-            player: player.clone(),
-            move_type,
-        });
-        env.storage().persistent().set(&ALL_MOVES, &all_moves);
-    }
-
-    // Function to get moves for a specific player
-    pub fn get_moves(env: Env, player: Address) -> Vec<Symbol> {
-        let all_moves: Vec<PlayerMove> = env
-            .storage()
-            .persistent()
-            .get(&ALL_MOVES)
-            .unwrap_or_else(|| Vec::new(&env));
-        let mut moves = Vec::new(&env);
-        for m in all_moves.iter() {
-            if m.player == player {
-                moves.push_back(m.move_type);
-            }
-        }
-        moves
-    }
-
-    // Function to unlock an achievement for a specific player
-    pub fn unlock_achievement(env: Env, player: Address, achievement: Symbol) {
-        let mut all_achievements: Vec<PlayerAchievement> = env
-            .storage()
-            .persistent()
-            .get(&ALL_ACHV)
-            .unwrap_or_else(|| Vec::new(&env));
-        let mut exists = false;
-        for a in all_achievements.iter() {
-            if a.player == player && a.achievement == achievement {
-                exists = true;
-            }
-        }
-        if !exists {
-            all_achievements.push_back(PlayerAchievement {
-                player: player.clone(),
-                achievement,
-            });
-            env.storage().persistent().set(&ALL_ACHV, &all_achievements);
-        }
-    }
-
-    // Function to get achievements for a specific player
-    pub fn get_achievements(env: Env, player: Address) -> Vec<Symbol> {
-        let all_achievements: Vec<PlayerAchievement> = env
-            .storage()
-            .persistent()
-            .get(&ALL_ACHV)
-            .unwrap_or_else(|| Vec::new(&env));
-        let mut achievements = Vec::new(&env);
-        for a in all_achievements.iter() {
-            if a.player == player {
-                achievements.push_back(a.achievement);
-            }
-        }
-        achievements
-    }
-}
-```
-
-<Danger>
-
-**This non-optimal version has several inefficiencies:**
-
-- Single Vec for All Data:
-
-  All moves and achievements are stored in single Vecs (all_moves and all_achievements), regardless of the player. This means every operation requires loading and saving the entire dataset, which becomes increasingly expensive as the number of entries grows.
-
-- Linear Search Operations:
-
-  Retrieving moves or achievements for a specific player requires iterating through the entire Vec, which has O(n) time complexity. This becomes very slow and gas-intensive as the number of entries increases.
-
-- Redundant Data Storage:
-
-  The player's address is stored repeatedly for each move and achievement, leading to unnecessary data duplication.
-
-- Inefficient Achievement Checking:
-
-  Before adding a new achievement, the code iterates through all achievements to check for duplicates, which is an O(n) operation.
-
-- Gas Inefficiency:
-
-  Every operation (adding a move, unlocking an achievement, retrieving data) requires loading and saving the entire dataset, which is extremely gas-inefficient.
-
-- Scalability Issues:
-
-  As the number of players and their actions increase, the performance of this contract will degrade significantly.
-
-- Lack of Data Separation:
-
-  Moves and achievements are not clearly separated in the storage structure, making it harder to manage and potentially leading to confusion in more complex scenarios.
-
-</Danger>
-
-#### Alternative: using keyed vecs ✅ {#alternative-using-keyed-vecs-}
-
-```rust
-#![no_std]
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Symbol, Vec};
-
-#[derive(Clone)]
-#[contracttype]
-pub enum DataKey {
-    Moves(Address),
-    Achievements(Address),
-}
-
-#[contract]
-pub struct GameContract;
-
-#[contractimpl]
-impl GameContract {
-    // Function to record a move for a specific player
-    pub fn record_move(env: Env, player: Address, move_type: Symbol) {
-        let key = DataKey::Moves(player.clone());
-        let mut moves: Vec<Symbol> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(&env));
-        moves.push_back(move_type);
-        env.storage().persistent().set(&key, &moves);
-    }
-
-    // Function to get moves for a specific player
-    pub fn get_moves(env: Env, player: Address) -> Vec<Symbol> {
-        let key = DataKey::Moves(player);
-        env.storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(&env))
-    }
-
-    // Function to unlock an achievement for a specific player
-    pub fn unlock_achievement(env: Env, player: Address, achievement: Symbol) {
-        let key = DataKey::Achievements(player.clone());
-        let mut achievements: Vec<Symbol> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(&env));
-        if !achievements.contains(&achievement) {
-            achievements.push_back(achievement);
-            env.storage().persistent().set(&key, &achievements);
-        }
-    }
-
-    // Function to get achievements for a specific player
-    pub fn get_achievements(env: Env, player: Address) -> Vec<Symbol> {
-        let key = DataKey::Achievements(player);
-        env.storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(&env))
-    }
-}
-```
-
-<Tip>
-
-Here's a breakdown of the optimizations and benefits:
-
-- Address-Specific Storage:
-
-  Each player's moves and achievements are stored separately, allowing for efficient retrieval of player-specific data. The DataKey enum provides a clear structure for organizing different types of data associated with addresses.
-
-- Efficient Data Access:
-
-  By using the enum as a key, we can directly access the data for a specific player without needing to search through a larger data structure. This approach is particularly efficient when you need to frequently access or update data for individual players.
-
-- Flexible Data Structure:
-
-  The use of `Vec<Symbol>` for both moves and achievements allows for an unlimited number of entries for each player. This structure is suitable for storing ordered lists of moves or unique achievements.
-
-- Gas Efficiency:
-
-  By storing data separately for each player, we avoid having to load and modify a large, all-encompassing data structure for every operation. This can lead to significant gas savings, especially as the number of players and amount of data grows.
-
-- Clear Separation of Concerns:
-
-  The enum clearly separates different types of data (moves vs. achievements), making the code more readable and maintainable.
-
-- Easy Extensibility:
-
-  If you need to add new types of data associated with players, you can easily extend the DataKey enum without changing the existing structure.
-
-</Tip>
-
-### 5. Use of appropriate `env.storage` mechanisms {#5-use-of-appropriate-envstorage-mechanisms}
-
-There are three types of storage mechanisms in Stellar:
-
-#### [`env.storage().persistent()`](https://docs.rs/soroban-sdk/latest/soroban_sdk/storage/struct.Storage.html#method.persistent) {#envstoragepersistent}
-
-Persistent storage is used to store data that needs to be retained across contract invocations. Data stored in persistent storage is maintained between contract invocations and is accessible to all contract functions. Storage for data here is intended to stay in the ledger indefinitely until explicitly deleted. Expired entries can be restored but cannot be recreated.
-
-#### Use cases
-
-- Data requiring long-term persistence, such as token balances and user properties.
-- When data needs to be stored indefinitely and must survive even if it expires and needs restoration.
-- Examples: Token balances, user properties.
-
-#### Cost
-
-- Highest cost compared to others due to long-term persistence.
-
-#### Lifetime
-
-- Data behaves as if it were stored forever but can expire and be restored.
-
-#### [`env.storage().temporary()`](https://docs.rs/soroban-sdk/latest/soroban_sdk/storage/struct.Storage.html#method.temporary) {#envstoragetemporary}
-
-Temporary storage is used for data that only needs to exist for a limited period of time. Entries stay in the ledger until their TTL expires: they are not cleared at the end of the contract invocation, and any function of the same contract can read them while they are live. (Contracts still cannot read data stored by other contracts.) Expired temporary entries are removed permanently and cannot be restored, but they can be recreated, potentially with different values. The shortest lifetime temporary entries can be given is itself a network setting, so check the current value rather than assuming a fixed duration.
-
-#### Use cases {#use-cases-1}
-
-- Data that only needs to exist temporarily, such as oracle data, claimable balances, and offers.
-- When data only needs to exist for a limited time and can be recreated if needed.
-- Examples: Oracle data, claimable balances, offers.
-
-#### Cost {#cost-1}
-
-- Cheaper than persistent storage due to the limited lifespan of data. (Cheapest cost).
-
-#### Lifetime {#lifetime-1}
-
-- Data exists for a predefined period and is then removed.
-
-#### [`env.storage().instance()`](https://docs.rs/soroban-sdk/latest/soroban_sdk/storage/struct.Storage.html#method.instance) {#envstorageinstance}
-
-Storage here is done for a small amount of persistent data tightly coupled with the contract instance. Data is loaded from the ledger every time the contract instance is loaded and it is limited by the ledger entry size, which is a network setting that can change; see the current value [on the Stellar Lab](https://lab.stellar.org/network-limits).
-
-#### Use cases
-
-- Small data directly associated with the contract, such as admin details, configuration settings, and tokens. For small, frequently used data that is integral to the contract instance and benefits from being loaded every time the contract is used.
-- Examples: Contract admin details, configuration settings, tokens operated by the contract.
-
-#### Cost
-
-- Likely cheaper than storing data separately in persistent storage.
-
-#### Lifetime
-
-- Similar lifetime properties to persistent storage but does not appear in the ledger footprint.
-
-### 6. Contract size
-
-The size of your smart contract's `wasm` binary influences the cost of running your smart contract on the Stellar network. Larger `wasm` binaries require more processing power and memory to execute, leading to higher gas costs. Larger binaries also cost more gas to deploy and invoke.
+The size of your contract's `wasm` binary sets what it costs to upload and to keep live: the upload pays for the transaction's size and the bytes written, and the code entry pays rent by its size. Size alone does not raise the cost of a call, since live contract code is read from memory at no charge.
 
 To optimize the size of your `wasm` binary, you can:
 
 - Remove unnecessary code
 - Minimize the use of external dependencies
 - Use built-in tools to optimize the size of your `wasm` binary
-
-## Other tips to optimize smart contract cost:
-
-### 1. Use of built-in tools
 
 One way to control the size of your `wasm` binary is the `--optimize` flag of the [Stellar CLI](/docs/tools/cli/stellar-cli). It rewrites the binary to remove unnecessary code and reduce its size.
 
@@ -625,69 +531,36 @@ If your CLI predates that change, `--optimize` is opt-in and you pass it on its 
 stellar contract build --optimize
 ```
 
-Check `stellar contract build --help` to see which behaviour your version has: the flag is described as "Enabled by default" when optimization already runs.
+Check `stellar contract build --help` to see which behaviour your version has: the flag is described as "Enabled by default" when optimization already runs. The two `update_values` contracts above came out at 645 and 643 bytes, from 722 and 726 before optimization.
 
-Another way to understand your smart contract's cost is to use the `stellar contract invoke` command with the `--cost` flag. After a transaction is submitted, this prints a breakdown of what the network charged: the inclusion fee, the resource fee, how much of the resource fee was non-refundable versus refundable, and how much was refunded.
+### Memory and the `alloc` feature {#memory}
 
-```bash
-stellar contract invoke \
-  --id CC6MWZMG2JPQEENRL7XVICAY5RNMHJ2OORMUHXKRDID6MNGXSSOJZLLF \
-  --source-account alice \
-  --network testnet \
-  --cost \
-  -- \
-  increment
-```
+Memory is capped per transaction and not charged. Each contract on the call stack holds its own linear memory, and Rust places the contract's stack inside it, 1 MiB by default. A contract's linear memory, its stack included, counts toward the limit until its call returns, when the host gives it back; what the host allocates for values stays counted; [Fit your contract in the resource limits](/docs/build/guides/fees/resource-limits#call-depth) shows how to build a contract with a smaller stack.
 
-`--cost` reports the fee the network actually charged, so it only produces output when a transaction is sent. Combining it with `--send=no` simulates the call and prints the result with no cost breakdown.
+For a buffer of known size that only the contract uses, prefer a fixed-size array such as `[0; 100]`: it needs no allocator and no host calls. Use the SDK's `Vec`, `Map`, and `Bytes` for values that the contract stores, returns, or passes to another contract. They live in the host, and `push_back` copies the whole `Vec`, so don't build a large array in one, an element at a time. On the SDK's test host, pushing and summing 1,000 `u32` values took 4,326,980 instructions, against 873,907 with `alloc::vec!`.
 
-Reference: [Stellar CLI Guides](/docs/tools/cli/cookbook).
+`alloc::vec!` needs the SDK's `alloc` feature, whose allocator never frees memory during a contract invocation, and the SDK describes the feature as the last choice for contracts with no better option. The [Allocator](/docs/build/smart-contracts/example-contracts/alloc) example shows a contract that uses it.
 
-### 2. Manual code review
-
-Perform a manual code review of your smart contract to identify areas where you can optimize the code. Look for redundant loops, conditions, and storage operations that can be minimized or removed.
-
-### 3. Unit testing with gas measurements
-
-Use unit tests to measure the gas cost of your smart contract functions. This will help you identify functions that are consuming a lot of gas and optimize them accordingly.
-
-Also, using [simulateTransaction](../../../data/apis/rpc/api-reference/methods/simulateTransaction) rpc helper method can give you an insight of the gas cost of your contract functions.
-
-### 4. Static analysis tools
-
-Tools like [Clippy](https://doc.rust-lang.org/clippy) (part of the Rust compiler) can identify potential performance issues during the compilation stage. These tools can warn about:
-
-- Unnecessary allocations
-- Redundant code
-
-### 5. Reconsidering storage locations
-
-#### State Variables
-
-- **Cost**: State variables are stored directly on the blockchain's storage. The cost is primarily influenced by the amount of data stored (measured in bytes) and the frequency of read and write operations.
-
-- **Considerations**: Writing data to state variables typically incurs higher gas costs compared to reading data. Complex data structures (e.g., arrays, mappings) or large amounts of data increase storage costs and gas consumption. Stellar charges gas fees for each byte of data stored and updated, making efficient data management crucial for cost optimization.
-
-#### Event Logs
-
-- **Cost**: Emitting events in Rust contracts does not incur direct storage costs since events are not permanently stored on the blockchain. Instead, they are included in transaction logs.
-
-- **Considerations**: Emitting events consumes gas, primarily due to the computational resources required to execute event emission and log generation. Events are useful for off-chain applications and event-driven architectures but do not contribute directly to on-chain storage costs.
-
-#### External Data Sources
-
-- **Cost**: Interacting with external data sources like oracles involves transaction fees for data retrieval and processing.
-
-- **Considerations**: Oracle calls incur gas costs for contract execution, which can vary depending on the complexity and frequency of data fetching. Contract developers should consider gas limits and optimize oracle interactions to minimize costs while ensuring reliable data integration.
-
-#### Immutable Data and Constants
-
-- **Cost**: Constants and immutable variables incur negligible storage costs since they are typically stored as part of the contract's bytecode or metadata.
-
-- **Considerations**: Constants and immutable data are crucial for contract configuration and parameterization but do not impact transaction or storage costs significantly. They are pre-defined during contract deployment and do not change during contract execution, avoiding additional gas costs for storage updates.
-
-#### Off-Chain Storage and IPFS
+### Data kept off chain {#off-chain}
 
 - **Cost**: Storing data off-chain using solutions like IPFS avoids direct on-chain storage costs but incurs costs for data retrieval and IPFS network usage.
 
-- **Considerations**: Contracts store only the hash or reference to off-chain data on-chain, minimizing on-chain storage costs. Gas costs may apply when retrieving and processing off-chain data, depending on the complexity and frequency of access. Off-chain storage solutions offer scalability and flexibility but require careful consideration of network fees and data availability.
+- **Considerations**: Contracts store only the hash or reference to off-chain data on-chain, minimizing on-chain storage costs. A contract can't retrieve off-chain data: your application retrieves it, and passes it to the contract as an argument if the contract needs to check it against the stored hash. Off-chain storage solutions offer scalability and flexibility but require careful consideration of network fees and data availability.
+
+Resource fees apply to the data a transaction passes in, by its size and the instructions spent processing it.
+
+### External Data Sources
+
+- **Cost**: Interacting with external data sources like oracles involves transaction fees for data retrieval and processing.
+
+- **Considerations**: Oracle calls incur resource fees for contract execution, which can vary depending on the complexity and frequency of data fetching. Contract developers should consider resource limits and optimize oracle interactions to minimize costs while ensuring reliable data integration.
+
+### Immutable Data and Constants
+
+- **Cost**: Constants and immutable variables incur negligible storage costs since they are typically stored as part of the contract's bytecode or metadata.
+
+- **Considerations**: Constants and immutable data are crucial for contract configuration and parameterization but do not impact transaction or storage costs significantly. They are pre-defined during contract deployment and do not change during contract execution, avoiding additional fees for storage updates.
+
+## Review and static analysis {#review}
+
+Read the contract for loops over storage, entries loaded and not used, and data written that no call reads. [Clippy](https://doc.rust-lang.org/clippy), the Rust linter, which you run with `cargo clippy`, warns about general patterns such as needless allocations and redundant code. On the first `update_values` above it raised no warning about its storage calls in a loop, under its default lints or with `clippy::pedantic` and `clippy::nursery` added. Measure again after each change, with the same test and the same input.

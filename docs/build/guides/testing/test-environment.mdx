@@ -1,0 +1,70 @@
+---
+title: The Test Environment
+description: The environment a Rust contract test runs in, its defaults, the resource limits it checks, and how it differs from the network.
+---
+
+A contract test runs in a test environment: the `Env` that `Env::default()` creates when `soroban-sdk` has its `testutils` feature. That environment is the SDK's _test host_, which is the name this page and the other testing guides use for it. The test host runs the `soroban-env-host` crate, the same host that validators run in stellar-core to execute contracts. soroban-sdk 30.0.0 depends on version 30.0.1 of the crate, and stellar-core v30.0.0 builds version 30.0.0.
+
+The test host is not a network, though. There are no transactions and no fees, the ledger is held in memory and starts empty, and its settings are its own. This page lists the defaults a test starts with, the resource limits it checks each call against, and the differences that can let a call pass its test and fail on the network. [Unit Tests](/docs/build/guides/testing/unit-tests) shows how to write the tests themselves.
+
+## Defaults of the Test Environment {#env-defaults}
+
+`Env::default()` starts with these settings (soroban-sdk 30.0.0):
+
+| Setting | Default |
+| --- | --- |
+| Protocol version | 30 |
+| Ledger sequence number and timestamp | 0 and 0 |
+| Network ID | 32 zero bytes |
+| [Base reserve](/docs/learn/fundamentals/stellar-data-structures/accounts#base-reserves) | 0 |
+| Lifetime ([TTL](/docs/learn/fundamentals/contract-development/storage/state-archival)) of a new persistent entry, of a new temporary entry, and the maximum lifetime | 4,096 ledgers, 16 ledgers, and 6,312,000 ledgers |
+| Authorization | No mode set: every `require_auth` fails, except a check for the contract that directly called the function and a check that the calling contract covered with `authorize_as_current_contract` ([Authorization modes in tests](/docs/build/guides/testing/test-contract-auth#modes)) |
+| Resource limits | Each top-level call is checked against the SDK's snapshot of mainnet's per-transaction limits ([Resource Limits in Tests](#resource-limits)) |
+| Random numbers | `env.prng()` starts from a seed of zeros, so a test gets the same values on every run |
+| Diagnostic events | Recorded, and printed with the panic message when a call fails |
+| Test snapshot | A JSON file written to `test_snapshots/` when the `Env` is dropped, if the test left any ledger entries, events, or authorizations ([Differential Tests with Test Snapshots](/docs/build/guides/testing/differential-tests-with-test-snapshots)) |
+
+Change the ledger settings through `env.ledger()`: `set_protocol_version`, `set_sequence_number`, `set_timestamp`, `set_base_reserve`, or `with_mut` to change several fields at once. [TTL settings in tests](/docs/build/guides/archival/test-ttl-extension#test-settings) shows how to set a network's lifetimes. To stop the test snapshot file from being written, create the environment with `Env::new_with_config(EnvTestConfig { capture_snapshot_at_drop: false })`, importing `EnvTestConfig` from `soroban_sdk::testutils`.
+
+## Resource Limits in Tests {#resource-limits}
+
+Since soroban-sdk 25.0.0, `Env::default()` checks each top-level contract call in a test against a snapshot of mainnet's per-transaction limits built into the SDK. In soroban-sdk 30.0.0 the snapshot is dated 2026-07-10, and its values are in [`cost_estimate.rs`](https://github.com/stellar/rs-soroban-sdk/blob/v30.0.0/soroban-sdk/src/testutils/cost_estimate.rs). [Resource Limits & Fees](/docs/networks/resource-limits-fees#transaction-limits) says where to find the current values.
+
+Each call of a generated client's method from the test is a top-level call, and so is each `env.invoke_contract`, `env.as_contract`, and `env.register`. CPU instructions and memory are checked while the call runs. The ledger entries and bytes read and written, the size of the events, and the size of each entry and key are checked when the call returns. A call that crosses a limit panics with `Error(Budget, ExceededLimit)`, from the `try_` method as well as the plain one, and the test's output lists the limits it crossed. CPU instructions and memory stop the call at once, and the list names them when a host function made the last charge. A Wasm loop that calls no host function, or a contract's own linear memory, crosses the limit with no list. This call, to a contract registered from its Wasm, wrote 201 persistent entries:
+
+```text
+Invocation exceeded the transaction resource limits, it's likely going to fail when executed in a real network. The following limits are exceeded:
+total footprint ledger entries: 404 > 400
+write ledger entries: 201 > 200
+See diagnostic events for invocation trace.
+```
+
+To assert the failure, mark the test `#[should_panic(expected = "Error(Budget, ExceededLimit)")]`, and make the call that crosses the limit the last call of the test.
+
+To read what a call used:
+
+- `env.cost_estimate().resources()` returns the resources the last top-level call used, and `env.cost_estimate().fee()` an estimate of its fee. The next top-level call replaces both, an `env.as_contract` or an `env.register` included, so read them right after the call you measure.
+- `env.cost_estimate().budget()` breaks the CPU instructions and memory down by the host's cost types.
+
+Register the contract from its Wasm file when you read these figures. A contract registered from its Rust type leaves out the costs of the Wasm virtual machine ([Register a Contract](/docs/build/guides/testing/unit-tests#register)).
+
+To change the check:
+
+- `env.cost_estimate().disable_resource_limits()` turns the limits off for the rest of the test, CPU instructions and memory included.
+- `env.cost_estimate().enforce_resource_limits(limits)` checks each call against limits of your own, for example `InvocationResourceLimits::mainnet()` with one field lowered. Import both from the SDK: `use soroban_sdk::testutils::cost_estimate::{InvocationResourceLimits, NetworkInvocationResourceLimits};`.
+- `env.cost_estimate().budget().reset_default()` lowers the CPU limit to the host's default of 100,000,000 instructions (soroban-env-host 30.0.1), below mainnet's, for every later call in the test.
+
+[Fit your contract in the resource limits](/docs/build/guides/fees/resource-limits) covers each limit and the patterns that hit one, and [Call depth and memory](/docs/build/guides/fees/resource-limits#call-depth) covers chains of contract calls in a test.
+
+## How the Test Host Differs from the Network {#differences}
+
+These differences can let a call pass its test and fail on the network:
+
+| Difference | What to do |
+| --- | --- |
+| A contract registered from its Rust type runs without the Wasm virtual machine: its cost figures leave out the virtual machine's costs, and a contract built with too small a stack does not overflow | Register the contract from its Wasm file in at least the tests that measure costs or make deep calls ([Register a Contract](/docs/build/guides/testing/unit-tests#register)) |
+| Authorization follows the mode the test sets: under `mock_all_auths()`, a `require_auth` passes with no signature | [Test Authorization](/docs/build/guides/testing/test-contract-auth#modes) gives each mode and what it checks |
+| The test host does not check the transaction's size, and leaves the return value out of the limit on a call's events and return value | Keep a call's arguments under the transaction size limit, and its events and return value together under their shared limit. [Resource Limits & Fees](/docs/networks/resource-limits-fees#transaction-limits) lists both |
+| The base reserve is 0, and `Address::generate` returns contract addresses, which hold a Stellar asset with no [trustline](/docs/learn/fundamentals/stellar-data-structures/accounts#trustlines) | With a base reserve of 0, an XLM payment that creates an account passes whatever its amount, and an account can send its whole balance. Set the network's base reserve with `env.ledger().set_base_reserve` to see the Stellar Asset Contract refuse both, with `Error(Contract, #14)` and `Error(Contract, #10)`. A payment of an asset to an account with no trustline fails with `Error(Contract, #13)`, so test payments to accounts as well as to generated addresses |
+| A new entry's default lifetimes are below the networks', and the default maximum lifetime is above them. Extending a temporary entry past the network's maximum passes in the test and fails on the network with `Error(Storage, InvalidAction)`. A persistent entry's extension is cut to the network's maximum, which a test with the default maximum does not show | Set the network's lifetimes, the maximum included, with `env.ledger().with_mut` before you test expiry or an extension ([TTL settings in tests](/docs/build/guides/archival/test-ttl-extension#test-settings)) |
+| The resource limits and the fee rates are the SDK's snapshot of mainnet's, dated 2026-07-10 in soroban-sdk 30.0.0, and `fee()` overestimates rent on purpose | Keep the SDK current, compare the limits a call comes close to with the current values, and simulate the transaction for its real fee |

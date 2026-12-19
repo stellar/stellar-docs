@@ -22,13 +22,17 @@ Managing state archival is crucial for Stellar dapps for several reasons:
 
 This method involves invoking the [`extend_ttl()` method](https://docs.rs/soroban-sdk/latest/soroban_sdk/storage/struct.Instance.html#method.extend_ttl) from your smart contract to extend the TTL of the contract instance and its associated data. This method is useful when you want to keep the data accessible for a longer period. To use this method, your contract must not be archived at the time of calling.
 
-`extend_ttl()` has two important parameters (T,N):
+An entry's TTL, as the SDK defines it, is the number of ledgers between the current ledger and the last ledger in which the entry can still be accessed. `extend_ttl()` has two important parameters (T,N):
 
-- T is threshold, the current ledger height at which the extension should happen.
-- N is the new ledger height at which the data will expire.
-- Current TTL must be less than T for the extension to happen.
-- If N is less than the current ledger height, the TTL will not be extended and the call will be regarded as a no-op.
-- If N is greater than the current ledger height, the TTL will be extended to N.
+- T is threshold, a number of ledgers counted from the current ledger.
+- N is the new TTL, also a number of ledgers counted from the current ledger. Neither one is a ledger height.
+- Current TTL must be less than or equal to T for the extension to happen. Otherwise, the call is a no-op.
+- If T is greater than N, the call fails.
+- When the extension happens, the TTL becomes N. If N is above the network's maximum TTL, a persistent or instance entry gets the maximum, which is one ledger less than the `max_entry_ttl` setting, and the call fails for a temporary entry.
+
+The network's minimum and maximum TTLs are listed under [Entry lifetimes](/docs/networks/resource-limits-fees#lifetimes).
+
+Passing ledger sequence numbers instead of numbers of ledgers is a mistake the compiler does not catch: with Mainnet's lifetime settings on the SDK's test host, `extend_ttl(&key, sequence + 1000, sequence + 5000)` extends a persistent entry to the maximum TTL on every call, and fails for a temporary entry with `Error(Storage, InvalidAction)`. A `try_` client of the contract returns `Error(Context, InvalidAction)` for the same call.
 
 Let's see a sample of how we can implement this in a smart contract:
 
@@ -56,7 +60,7 @@ impl TtlContract {
     }
 
     /// Extend the persistent entry TTL to 5000 ledgers, when its
-    /// TTL is smaller than 1000 ledgers.
+    /// TTL is 1000 ledgers or less.
     pub fn extend_persistent(env: Env) {
         env.storage()
             .persistent()
@@ -64,13 +68,13 @@ impl TtlContract {
     }
 
     /// Extend the instance entry TTL to become at least 10000 ledgers,
-    /// when its TTL is smaller than 2000 ledgers.
+    /// when its TTL is 2000 ledgers or less.
     pub fn extend_instance(env: Env) {
         env.storage().instance().extend_ttl(2000, 10000);
     }
 
     /// Extend the temporary entry TTL to become at least 7000 ledgers,
-    /// when its TTL is smaller than 3000 ledgers.
+    /// when its TTL is 3000 ledgers or less.
     pub fn extend_temporary(env: Env) {
         env.storage()
             .temporary()
@@ -83,7 +87,7 @@ mod test;
 
 <Info>
 
-The above contract shows how to extend the TTL of a `Persistent`, `Instance`, and `Temporary` data entry. The `extend_ttl()` method is used to extend the TTL of the data entry to a new ledger height.
+The above contract shows how to extend the TTL of a `Persistent`, `Instance`, and `Temporary` data entry. The `extend_ttl()` method is used to extend the TTL of the data entry to a number of ledgers counted from the current ledger.
 
 </Info>
 
@@ -91,7 +95,7 @@ The above contract shows how to extend the TTL of a `Persistent`, `Instance`, an
 
 When we create DApps, we do not typically create buttons to extend the TTL of data entries. Instead, we can create a function that extends the TTL of the data entries when the DApp is used.
 
-For example, we can increase the TTL of a temporary data entry called `highestBid` in a bidding DApp when a new bid is placed. This will ensure that the bid data remains accessible for as long as it is needed.
+For example, a bidding DApp can extend the TTL of a persistent data entry called `HighestBid` each time a higher bid is placed. The call below acts once 30 days of the longest lifetime have passed, and then extends the entry back to the longest lifetime. The highest bid is read again when the auction settles, so it goes in persistent storage: a temporary entry is deleted when its TTL runs out.
 
 ```rust
 #![no_std]
@@ -107,18 +111,29 @@ pub struct BiddingContract;
 
 #[contractimpl]
 impl BiddingContract {
-    /// Creates a contract entry in every kind of storage.
-    pub fn setup(env: Env) {
-        env.storage().temporary().set(&DataKey::HighestBid, &0);
-    }
-
     /// Place a bid and extend the TTL of the highest bid data entry.
     pub fn place_bid(env: Env, bid: u64) {
-        let highest_bid: u64 = env.storage().temporary().get(&DataKey::HighestBid).unwrap_or(0);
+        let highest_bid: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HighestBid)
+            .unwrap_or(0);
         if bid > highest_bid {
-            env.storage().temporary().set(&DataKey::HighestBid, &bid);
-            env.storage().temporary().extend_ttl(&DataKey::HighestBid, 1000, 5000);
+            env.storage().persistent().set(&DataKey::HighestBid, &bid);
+            // Extend to the longest lifetime once 30 days (518,400 ledgers) of it have passed.
+            let max = env.storage().max_ttl();
+            env.storage()
+                .persistent()
+                .extend_ttl(&DataKey::HighestBid, max.saturating_sub(518_400), max);
         }
+    }
+
+    /// Read the highest bid, for example when the auction settles.
+    pub fn highest_bid(env: Env) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::HighestBid)
+            .unwrap_or(0)
     }
 }
 ```
@@ -165,10 +180,26 @@ This setup provides the foundation for interacting with the Stellar network and 
 Let's create a helper function that attempts to submit a transaction, and if it fails due to archived data, it will restore the data and retry:
 
 ```javascript
+// Send a signed transaction and wait until it is in a ledger
+async function sendAndWait(signedTx) {
+  const sent = await server.sendTransaction(signedTx);
+  if (sent.status === "ERROR" || sent.status === "TRY_AGAIN_LATER") {
+    throw new Error(`Transaction not accepted: ${sent.status}`);
+  }
+
+  // NOT_FOUND after the last attempt means the result is unknown,
+  // not that the transaction failed
+  const result = await server.pollTransaction(sent.hash, { attempts: 30 });
+  if (result.status !== Api.GetTransactionStatus.SUCCESS) {
+    throw new Error(`Transaction did not succeed: ${result.status}`);
+  }
+  return result;
+}
+
 async function submitOrRestoreAndRetry(contractId, method, ...args) {
   try {
-    const { isConnected: hasFreighter } = await isConnected();
-    if (!hasFreighter) {
+    const { isConnected: hasVarial } = await isConnected();
+    if (!hasVarial) {
       return alert("Varial wallet is required for transactions");
     }
 
@@ -201,6 +232,11 @@ async function submitOrRestoreAndRetry(contractId, method, ...args) {
       networkPassphrase,
     });
 
+    // The wallet doesn't throw when the user declines: it returns an error
+    if (signedXDR.error) {
+      throw new Error(signedXDR.error.message);
+    }
+
     let signedTransaction = StellarSdk.TransactionBuilder.fromXDR(
       signedXDR.signedTxXdr,
       networkPassphrase,
@@ -219,8 +255,13 @@ async function submitOrRestoreAndRetry(contractId, method, ...args) {
     if (Api.isSimulationRestore(sim)) {
       console.log("Data archived. Attempting restoration...");
 
-      // Prepare restoration transaction with the preamble's footprint
-      const restoreTx = new StellarSdk.TransactionBuilder(account, { fee })
+      // Prepare restoration transaction with the preamble's footprint. Load the
+      // account again, because the transaction above used the next sequence
+      // number and was never sent.
+      const restoreAccount = await server.getAccount(accountId.address);
+      const restoreTx = new StellarSdk.TransactionBuilder(restoreAccount, {
+        fee,
+      })
         .setNetworkPassphrase(networkPassphrase)
         .setSorobanData(sim.restorePreamble.transactionData.build())
         .addOperation(StellarSdk.Operation.restoreFootprint({}))
@@ -228,22 +269,27 @@ async function submitOrRestoreAndRetry(contractId, method, ...args) {
         .build();
 
       let preparedRestoreTx = await server.prepareTransaction(restoreTx);
-      let signedRestoreXDR = await signTransaction(preparedRestoreTx.toXDR());
+      let signedRestoreXDR = await signTransaction(preparedRestoreTx.toXDR(), {
+        networkPassphrase,
+      });
+
+      if (signedRestoreXDR.error) {
+        throw new Error(signedRestoreXDR.error.message);
+      }
+
       let signedRestoreTx = StellarSdk.TransactionBuilder.fromXDR(
         signedRestoreXDR.signedTxXdr,
         networkPassphrase,
       );
 
-      await server.sendTransaction(signedRestoreTx);
+      await sendAndWait(signedRestoreTx);
       console.log("Restoration complete. Retrying original transaction...");
 
       // Retry the original transaction
       return submitOrRestoreAndRetry(contractId, method, ...args);
     }
 
-    const result = await server.sendTransaction(signedTransaction);
-
-    return result;
+    return await sendAndWait(signedTransaction);
   } catch (error) {
     console.error("Transaction failed:", error);
     throw error;
@@ -251,9 +297,9 @@ async function submitOrRestoreAndRetry(contractId, method, ...args) {
 }
 ```
 
-This function now uses Varial for signing transactions. It first checks if Varial is connected and authorized, then proceeds with the transaction. If the simulation returns a `restorePreamble` (rare since Protocol 23), it creates a separate restoration transaction, signs it with Varial, and submits it before retrying the original transaction.
+This function now uses Varial for signing transactions. It first checks if Varial is connected and authorized, then proceeds with the transaction. If the simulation returns a `restorePreamble` (rare since Protocol 23), it creates a separate restoration transaction from the account read again, signs it with Varial, submits it, and waits for it to succeed before retrying the original transaction. The wait ends after 30 attempts, about a second apart, and the function then throws an error.
 
-#### Step 3: Use the helper function in your dapp
+#### Step 3: Use the helper function in your dapp {#step-3-use-the-helper-function-in-your-dapp}
 
 You can now use this function to make contract calls that automatically handle restoration:
 
@@ -270,7 +316,7 @@ async function performContractAction(contractId, method, ...args) {
 }
 ```
 
-#### Step 4: Handling contract instance restoration
+#### Step 4: Handling contract instance restoration {#step-4-handling-contract-instance-restoration}
 
 For restoring an entire contract instance, you might need a separate function:
 
@@ -279,8 +325,8 @@ Here we will be using the [`getLedgerEntries` method](../../../data/apis/rpc/api
 ```javascript
 async function restoreContractInstance(contractId) {
   try {
-    const { isConnected: hasFreighter } = await isConnected();
-    if (!hasFreighter) {
+    const { isConnected: hasVarial } = await isConnected();
+    if (!hasVarial) {
       return alert("Varial wallet is required for transactions");
     }
 
@@ -301,8 +347,6 @@ async function restoreContractInstance(contractId) {
     const contract = new StellarSdk.Contract(contractId);
     const instance = contract.getFootprint();
 
-    window.ins = instance;
-
     // Read the instance entry to find the ledger key of its WASM code
     const { entries } = await server.getLedgerEntries(instance);
     if (entries.length === 0) {
@@ -311,7 +355,7 @@ async function restoreContractInstance(contractId) {
     const wasmKey = getWasmLedgerKey(entries[0].val);
 
     const restoreTx = new StellarSdk.TransactionBuilder(account, { fee })
-      .setNetworkPassphrase(StellarSdk.Networks.TESTNET)
+      .setNetworkPassphrase(networkPassphrase)
       .setSorobanData(
         // Set the restoration footprint (remember, it should be in the
         // read-write part!)
@@ -319,7 +363,7 @@ async function restoreContractInstance(contractId) {
           .setReadWrite([instance, wasmKey])
           .build(),
       )
-      .setTimebounds(0, Date.now() + 10000)
+      .setTimeout(30)
       .addOperation(StellarSdk.Operation.restoreFootprint({}))
       .build();
 
@@ -327,12 +371,19 @@ async function restoreContractInstance(contractId) {
     let signedXDR = await signTransaction(preparedTx.toXDR(), {
       networkPassphrase: networkPassphrase,
     });
+
+    // The wallet doesn't throw when the user declines: it returns an error
+    if (signedXDR.error) {
+      throw new Error(signedXDR.error.message);
+    }
+
     let signedTx = StellarSdk.TransactionBuilder.fromXDR(
       signedXDR.signedTxXdr,
       networkPassphrase,
     );
 
-    return server.sendTransaction(signedTx);
+    // sendAndWait comes from Step 2
+    return await sendAndWait(signedTx);
   } catch (error) {
     console.error("Error restoring contract instance:", error);
     throw error;

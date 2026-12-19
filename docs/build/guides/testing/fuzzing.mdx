@@ -43,15 +43,15 @@ See the [Rust Fuzz Book] for a general tutorial on using both `cargo-fuzz` and `
    +crate-type = ["lib", "cdylib"]
    ```
 
-5. Open the generated `fuzz/Cargo.toml` file. Add the `soroban-sdk` dependency.
+5. Open the generated `fuzz/Cargo.toml` file. Add the `soroban-sdk` dependency. Use the same version as in the contract's `Cargo.toml`, because the fuzz target does not compile with two different versions of the SDK.
 
    ```diff
     [dependencies]
     libfuzzer-sys = "0.4"
-   +soroban-sdk = { version = "*", features = ["testutils"] }
+   +soroban-sdk = { version = "30", features = ["testutils"] }
    ```
 
-6. Open the generated `fuzz/src/fuzz_target_1.rs` file. It will look like the below.
+6. Open the generated `fuzz/fuzz_targets/fuzz_target_1.rs` file. It will look like the below.
 
    ```rust
    #![no_main]
@@ -67,7 +67,7 @@ See the [Rust Fuzz Book] for a general tutorial on using both `cargo-fuzz` and `
    ```rust
    #![no_main]
    use libfuzzer_sys::fuzz_target;
-   use soroban_increment_with_fuzz_contract::{IncrementContract, IncrementContractClient};
+   use soroban_increment_contract::{IncrementContract, IncrementContractClient};
    use soroban_sdk::{
        testutils::arbitrary::{arbitrary, Arbitrary},
        Env,
@@ -75,7 +75,7 @@ See the [Rust Fuzz Book] for a general tutorial on using both `cargo-fuzz` and `
 
    #[derive(Debug, Arbitrary)]
    pub struct Input {
-       pub by: u64,
+       pub by: u8,
    }
 
    fuzz_target!(|input: Input| {
@@ -84,9 +84,12 @@ See the [Rust Fuzz Book] for a general tutorial on using both `cargo-fuzz` and `
        let client = IncrementContractClient::new(&env, &id);
 
        let mut last: Option<u32> = None;
-       for _ in input.by.. {
+       for _ in 0..input.by {
            match client.try_increment() {
-               Ok(Ok(current)) => assert!(Some(current) > last),
+               Ok(Ok(current)) => {
+                   assert!(Some(current) > last);
+                   last = Some(current);
+               }
                Err(Ok(_)) => {} // Expected error
                Ok(Err(_)) => panic!("success with wrong type returned"),
                Err(Err(_)) => panic!("unrecognised error"),
@@ -98,12 +101,12 @@ See the [Rust Fuzz Book] for a general tutorial on using both `cargo-fuzz` and `
 8. Execute the fuzz target.
 
    ```text
-   cargo +nightly fuzz run --sanitizer=thread fuzz_target_1
+   cargo +nightly fuzz run --sanitizer=thread --build-std fuzz_target_1
    ```
 
    <Info>
 
-   If you're developing on MacOS you need to add the `--sanitizer=thread` flag in order to work around a [known issue](https://github.com/stellar/rs-soroban-sdk/issues/1056).
+   If you're developing on MacOS you need to add the `--sanitizer=thread` flag in order to work around a [known issue](https://github.com/stellar/rs-soroban-sdk/issues/1056). With that flag, recent nightly toolchains also need `--build-std`, which rebuilds the standard library with the same sanitizer. It needs the Rust source code: `rustup component add rust-src --toolchain nightly`.
 
    </Info>
 
@@ -116,7 +119,7 @@ This test uses the same patterns used in [unit tests] and [integration tests]:
 
 <Tip>
 
-For a full detailed example, see the [fuzzing example].
+For a full detailed example, see the [fuzzing example]. To run the same checks under `cargo test` with no extra tooling, write them as a property test: the example's section [Converting a Fuzz Test to a Property Test](/docs/build/smart-contracts/example-contracts/fuzzing#converting-a-fuzz-test-to-a-property-test) converts its first fuzz target.
 
 </Tip>
 
@@ -144,13 +147,13 @@ For a full detailed example, see the [fuzzing example].
    +crate-type = ["lib", "cdylib"]
    ```
 
-4. Create a fuzz target crate, for example with `cargo new --bin fuzz` inside your contract's directory. Unlike a `cargo-fuzz` target, an AFL++ target depends on the `arbitrary` crate directly, because the `fuzz!` macro expands to code that refers to it by an absolute path, which only resolves if `arbitrary` is a direct dependency. Put the following in the new crate's `Cargo.toml`. It replaces the empty `[dependencies]` table that `cargo new` generated.
+4. Create a fuzz target crate, for example with `cargo new --bin fuzz` inside your contract's directory. Unlike a `cargo-fuzz` target, an AFL++ target depends on the `arbitrary` crate directly, because the `fuzz!` macro expands to code that refers to it by an absolute path, which only resolves if `arbitrary` is a direct dependency. Put the following in the new crate's `Cargo.toml`. It replaces the empty `[dependencies]` table that `cargo new` generated. Use the same `soroban-sdk` version as in the contract's `Cargo.toml`.
 
    ```toml
    [dependencies]
    afl = "0.18"
    arbitrary = { version = "~1.3.0", features = ["derive"] }
-   soroban-sdk = { version = "*", features = ["testutils"] }
+   soroban-sdk = { version = "30", features = ["testutils"] }
    # The contract to fuzz. Use the package name from its Cargo.toml.
    soroban-increment-contract = { path = ".." }
 
@@ -222,6 +225,43 @@ Crashing inputs are written to `out/default/crashes/`. The target reads an input
 RUST_BACKTRACE=1 ./target/debug/fuzz_target_1 < out/default/crashes/id:000000*
 ```
 
+## Fuzz Targets and Mainnet's Limits
+
+A fuzz target that creates its environment with `Env::default()` checks each contract call against a copy of mainnet's per-transaction resource limits that is built into the SDK, as every test does (see [Resource Limits in Tests](/docs/build/guides/testing/test-environment#resource-limits)). An input that makes a call cross one of those limits panics with `Error(Budget, ExceededLimit)`, and the fuzzer reports it like any other panic. [Resource Limits & Fees](/docs/networks/resource-limits-fees#transaction-limits) lists mainnet's current values. The SDK's copy changes only when you update the SDK.
+
+- `env.cost_estimate().budget().reset_unlimited()` lifts only the test's CPU and memory budget: a call over mainnet's instruction limit still panics.
+- `env.cost_estimate().disable_resource_limits()` turns the check off, for a target that explores code paths too costly for mainnet on purpose.
+
+The check counts only the work it sees. A contract registered from its Rust type, as `env.register(IncrementContract, ())` does above, runs as native code, and its own code adds no Wasm instructions to the count, so an input that crosses the limit on mainnet can pass. We recommend keeping the check on in at least one target that registers the contract from its Wasm file: an input that costs more than mainnet allows then fails in the fuzzer, before it fails on the network.
+
+## Fuzz a Sequence of Calls
+
+Neither the SDK nor the Stellar CLI generates sequences of calls for you; a fuzz target does it by hand:
+
+1. Make the input a list of actions, each an enum variant that names a contract function and carries its arguments, all deriving `Arbitrary`.
+2. In the target, register the contract once, then run the actions in order, each as its own call.
+3. After each call, assert the invariants that must hold whatever came before, such as a total balance that never changes.
+4. Call `env.mock_all_auths()` before the first action, so that each call's `require_auth` passes for whichever address the input names ([Test Authorization](/docs/build/guides/testing/test-contract-auth#modes)).
+
+The second target of the [fuzzing example], in its section [A More Complex Fuzz Test](/docs/build/smart-contracts/example-contracts/fuzzing#a-more-complex-fuzz-test), applies this pattern to `deposit` and `claim` actions and moves time forward between steps: it saves the state with `env.to_snapshot()`, advances the snapshot's sequence number and timestamp, and runs the next step in a new `Env` created with `Env::from_snapshot`. A new `Env` starts without the previous one's authorization mode, and a contract registered from its Rust type is not registered in it, so call `env.mock_all_auths()` in each new `Env` and register the contract again at the same address with `env.register_at`. A contract registered from its Wasm is part of the snapshot, and the new `Env` calls it at the same address with no new registration.
+
+Each new `Env` generates authorization nonces in the same order as the one before it, while the snapshot keeps the nonces that earlier steps stored. An address that authorizes in one step can therefore fail in a later step with `Error(Auth, ExistingValue)`, "nonce already exists for address". Calling `env.mock_all_auths_allowing_non_root_auth()` instead, or saving the state with `env.to_ledger_snapshot()` and loading it with `Env::from_ledger_snapshot`, fails the same way. Remove the nonce entries from the snapshot before you create each new `Env`:
+
+```rust
+use soroban_sdk::xdr::{LedgerKey, ScVal};
+
+let mut snapshot = prev_env.to_snapshot();
+snapshot.ledger.ledger_entries.retain(|(key, _)| {
+    !matches!(
+        key.as_ref(),
+        LedgerKey::ContractData(data) if matches!(data.key, ScVal::LedgerKeyNonce(_))
+    )
+});
+// Advance the ledger's sequence number and timestamp here.
+let env = Env::from_snapshot(snapshot);
+env.mock_all_auths();
+```
+
 ## How to Get Code Coverage of `cargo-fuzz` Tests
 
 Getting code coverage data for fuzz tests requires some different tooling than when doing the same for regular Rust tests.
@@ -229,7 +269,7 @@ Getting code coverage data for fuzz tests requires some different tooling than w
 1. Run the `cargo-fuzz` target until it has produced a corpus.
 
    ```text
-   cargo +nightly fuzz run --sanitizer thread fuzz_target_1
+   cargo +nightly fuzz run --sanitizer thread --build-std fuzz_target_1
    ```
 
 2. Install the llvm-tools for the nightly compiler.
@@ -241,13 +281,15 @@ Getting code coverage data for fuzz tests requires some different tooling than w
 3. Run the fuzz coverage command that'll execute the corpus and write coverage data to the coverage directory in the `profdata` format.
 
    ```text
-   cargo +nightly fuzz coverage --sanitizer thread fuzz_target_1
+   RUSTFLAGS="-Cunsafe-allow-abi-mismatch=sanitizer" cargo +nightly fuzz coverage --sanitizer thread fuzz_target_1
    ```
+
+   This form is for macOS, and was tested with the 2026-12-15 nightly. `fuzz coverage` doesn't support `--build-std`, and without it, recent nightly toolchains refuse to build with `--sanitizer thread` because the standard library isn't built with the same sanitizer. The `RUSTFLAGS` setting allows that mismatch for this command. It affects how accurate the sanitizer's reports are, not the coverage data.
 
 4. Run the llvm-cov command to convert the profdata file to an lcov file.
 
    ```
-   $(find $(rustc --print sysroot) -name llvm-cov) export \
+   $(find $(rustc +nightly --print sysroot) -name llvm-cov) export \
        -instr-profile=fuzz/coverage/fuzz_target_1/coverage.profdata \
        -object target/$(rustc -vV | sed -n 's|host: ||p')/coverage/$(rustc -vV | sed -n 's|host: ||p')/release/fuzz_target_1 \
        --ignore-filename-regex "rustc" \
