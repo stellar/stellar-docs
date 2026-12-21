@@ -427,7 +427,7 @@ A few choices in there are worth calling out:
 
 - **The contract computes its domain separator from `env.current_contract_address()` on every call,** rather than storing one. A copy of the code deployed at another address, or on another network, computes a different separator, and the signature doesn't recover to the right address there.
 - **`Address::to_payload()` sits behind the SDK's `hazmat-address` feature,** so the contract's `Cargo.toml` turns it on: `soroban-sdk = { version = "30.0.0", features = ["hazmat-address"] }`. The feature's warning is about account addresses, whose 32 bytes are a key that may not even be a signer of the account. We only read our own contract ID.
-- **The recipient is a `string` holding the Stellar address,** like `GCSA...BO4`. A wallet that displays typed data shows the user that text, so they can see where the funds are going, and the contract hashes `to.to_string()` the same way. A `bytes32` would work too, but the user would see hex.
+- **The recipient is a `string` holding the Stellar address,** like `GCSA...BO4`. A wallet that displays typed data shows the user that text, so they can see where the funds are going, and the contract hashes `to.to_string()` the same way. A `bytes32` would work too, but the user would see hex. It would also drop the address kind: an account and a contract can have the same 32 bytes, so a submitter could pay the contract with the user's signature for the account. Put the kind in the signed data too, or accept one kind only.
 - **The type string uses Solidity type names,** since the type hash is computed from it. We picked `uint64` for the nonce and deadline because they're `u64` in Rust. If you're matching an existing Ethereum type that says `uint40` or `uint256`, keep its names (see [integers that widen](#widened-integers)).
 
 On the client side, this is the typed data the user signs, with the deployed contract's ID as the salt. It's the JSON that `eth_signTypedData_v4` and `cast wallet sign --data` take. Libraries split it up: viem's `signTypedData` takes the domain, types, primary type, and message as separate fields, and ethers' `signTypedData(domain, types, value)` refuses a `types` object that still holds `EIP712Domain`, so drop that entry first:
@@ -534,11 +534,11 @@ If an Ethereum tool hands you a high-`s` signature, the client can normalize it 
 
 Everything above keeps the Ethereum key inside one contract. If you want the key to be a real Stellar signer, one that can authorize calls to _any_ contract, make it the signer of a [contract account](/docs/learn/fundamentals/contract-development/authorization#contract-account). When any contract calls `require_auth()` on the account's address, the host calls the account's `__check_auth` with a 32-byte signature payload, and the account decides whether the signature is good. From then on the host does the nonce, expiry, and network work for you, as it does for any authorization entry.
 
-Here's a minimal one, using the two helpers from above:
+Here's a minimal one, using the two helpers from above. Put it in its own crate, and copy in the two helpers and the withdrawals contract's `Error` enum. In the withdrawals contract's crate, `cargo test` passes, but `stellar contract build` fails with `symbol '__constructor' is already defined`, because both contracts export a `__constructor`.
 
 ```rust
 // Imports left out. recover_eth_address and eth_signed_message_hash are the helpers from above,
-// and they return the withdrawals contract's Error, which is in the whole contract below.
+// copied into this crate with the Error enum they return (it's in the whole contract below).
 #[contracttype]
 enum Key {
     Owner,
@@ -853,7 +853,7 @@ EIP-712 encodes every integer as a 32-byte big-endian word, so a `u64` written a
 - **Packed bytes.** `abi.encodePacked` writes a `uint40` in 5 bytes. Write the deadline from the `u64` at its full 8 bytes, and every byte after it moves.
 - **XDR.** `to_xdr()` serializes the struct as [XDR](/docs/learn/fundamentals/data-format/xdr), 172 bytes with a contract owner against the ABI's 160, and its hash never matches.
 
-So check each value against the Solidity type's range before you encode it: reject a deadline at or above 2^40, which no `uint40` holds, and a negative `i128` amount, which no `uint256` holds ([choosing an integer type](/docs/learn/migrate/evm/lookup/porting-solidity-math#integer-types)). A Stellar address goes in as a `bytes32`: its 32 bytes are an account's ed25519 key or a contract's ID, which `Address::to_payload()` returns behind the `hazmat-address` feature.
+So check each value against the Solidity type's range before you encode it: reject a deadline at or above 2^40, which no `uint40` holds, and a negative `i128` amount, which no `uint256` holds ([choosing an integer type](/docs/learn/migrate/evm/lookup/porting-solidity-math#integer-types)). A Stellar address goes in as a `bytes32`: its 32 bytes are an account's ed25519 key or a contract's ID, which `Address::to_payload()` returns behind the `hazmat-address` feature. Those bytes don't say which kind of address it is, so a `G...` account and a `C...` contract can give the same word. When the hash decides who gets paid, also put the kind in the signed data, or accept one kind only.
 
 <CodeGroup>
 
@@ -912,7 +912,8 @@ pub fn hash_input(env: &Env, order: &DepositOrder) -> Result<Bytes, OrderHashErr
     Ok(data)
 }
 
-/// The owner's 32 bytes: an account's ed25519 key or a contract's hash.
+/// The owner's 32 bytes: an account's ed25519 key or a contract's hash. The word doesn't say
+/// which kind it is.
 pub fn owner_word(owner: &Address) -> Result<[u8; 32], OrderHashError> {
     match owner.to_payload() {
         Some(AddressPayload::AccountIdPublicKeyEd25519(key)) => Ok(key.to_array()),
@@ -1011,7 +1012,7 @@ The same contract also worked on Testnet. We deployed it with the native XLM tok
 | --- | --- |
 | `Error(Auth, ExistingValue)`, "nonce already exists for address" | **The entry was used already,** or the signer used its nonce in another entry first. Sign a new entry with a new nonce |
 | `Error(Auth, InvalidInput)`, "signature has expired" | **The ledger is past the entry's expiration ledger.** Sign again with a later one |
-| `Error(Auth, InvalidInput)`, "signature expiration is too late" | **The expiration ledger is further ahead than the network allows** ([`require_auth` implementation details](/docs/learn/fundamentals/contract-development/authorization#require_auth-implementation-details)). The host checks this when the entry is used, not when it's signed, so the entry isn't dead: once the network is within the maximum lifetime of its expiration ledger, anyone who holds it can submit it, up to that ledger. Signing a new entry, even with the same nonce, doesn't cancel it, because the host forgets a used nonce after the new entry's expiration ledger. If the call mustn't run twice, remove the key that signed it from the account (or change a contract account's signer) before the network catches up. Then fix the client so it sets the expiration from the latest ledger, a short window ahead |
+| `Error(Auth, InvalidInput)`, "signature expiration is too late" | **The expiration ledger is further ahead than the network allows** ([`require_auth` implementation details](/docs/learn/fundamentals/contract-development/authorization#require_auth-implementation-details)). The host checks this when the entry is used, not when it's signed, so the entry isn't dead: once the network is within the maximum lifetime of its expiration ledger, anyone who holds it can submit it, up to that ledger. Signing a new entry, even with the same nonce, doesn't cancel it, because the host forgets a used nonce after the new entry's expiration ledger. If the call mustn't run twice, sign no second entry. Submit the first one once the network allows it, and its nonce then stays used through its expiration ledger. Removing the signing key before then also works, but [the account above](#eth-account) has no way to change its signer. Then fix the client so it sets the expiration from the latest ledger, a short window ahead |
 | `Error(Auth, InvalidAction)`, "Unauthorized function call for address", on a relayed call | **The call doesn't match the entry the user signed.** The relayer changed an argument, the user signed the `deposit` without the token `transfer` under it, or the entry was simulated with the user as the transaction's source. Submit the signed arguments, or simulate again from another account and sign the whole tree |
 | `Error(Crypto, InvalidInput)`, "invalid ECDSA-secp256k1 recovery ID" | **`v` reached the host as 27 or 28.** Subtract 27 first |
 | `Error(Crypto, InvalidInput)`, "ECDSA signature 's' part is not normalized to low form" | **The signature has a high `s`.** Normalize it on the client: `s` becomes `n - s`, and `v` flips between 27 and 28 |
