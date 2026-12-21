@@ -5,6 +5,81 @@ description: Understand and debug Soroban errors at each step of the transaction
 
 To understand how to debug Soroban errors, first we must understand how the errors are associated with each step of the transaction flow, and the likely and common errors in each step of the transaction flow.
 
+## Where an Error Appears {#where-errors-appear}
+
+Each stage reports a failure in its own form:
+
+| Where | What you get |
+| --- | --- |
+| Build, `stellar contract build` | For a compile error, cargo's own error, then the CLI's last line, `❌ error: exit status exit status: 101`. For a release profile without `overflow-checks = true`, the CLI's own error alone. [Building the Contract](#build) lists the texts. |
+| A test, `cargo test` | A plain client call that fails panics with `HostError: Error(type, code)`, followed by the diagnostic event log, newest event first. Its `try_` form returns the error as a value with no message: a contract's own code passes through, and any other [recoverable](/docs/learn/fundamentals/contract-development/contract-interactions/overview#recoverable-and-non-recoverable-errors) host error inside the called contract becomes `Error(Context, InvalidAction)`, or `InvokeError::Abort` when the called function declares an error enum. Running out of budget is not returned: the `try_` call panics too. |
+| Simulation, RPC's [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) or `stellar contract invoke --send=no` | The error and the call's diagnostic events. A simulation of a transaction that carries no authorization entries records authorization, as `mock_all_auths()` does in a test, so it refuses a second `require_auth` on the same `Address` value in one invocation ([1. Transaction Simulation](#1-transaction-simulation)). |
+| Acceptance, RPC's [`sendTransaction`](/docs/data/apis/rpc/api-reference/methods/sendTransaction) | `status`, and for `ERROR` the field `errorResultXdr`, often with `diagnosticEventsXdr`, described in [2. Core Accepts the Transaction](#2-core-accepts-the-transaction). |
+| Apply | The transaction's result code, such as `txFAILED`, and the operation's result code, such as `INVOKE_HOST_FUNCTION_TRAPPED`, with no error value. [4. Core Applies the Transaction to the Ledger](#4-core-applies-the-transaction-to-the-ledger) says where the error is. |
+
+### Reading the Event Log
+
+The contract below runs `require_auth` twice on the same address, and the test calls it under `mock_all_auths()`, with the contract registered from its Rust type rather than from its Wasm:
+
+```rust
+use soroban_sdk::{contract, contractimpl, testutils::Address as _, Address, Env};
+
+#[contract]
+pub struct Outer;
+
+#[contractimpl]
+impl Outer {
+    pub fn twice(_env: Env, user: Address) {
+        user.require_auth();
+        user.require_auth();
+    }
+}
+
+#[test]
+fn twice_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = OuterClient::new(&env, &env.register(Outer, ()));
+    let user = Address::generate(&env);
+    client.twice(&user);
+}
+```
+
+The call panics with this message (test host, soroban-sdk 30.0.0):
+
+```text wrap
+HostError: Error(Auth, ExistingValue)
+
+Event log (newest first):
+   0: [Diagnostic Event] topics:[error, Error(Auth, ExistingValue)], data:"escalating error to panic"
+   1: [Diagnostic Event] topics:[error, Error(Auth, ExistingValue)], data:["contract call failed", twice, [CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4]]
+   2: [Failed Diagnostic Event (not emitted)] contract:CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM, topics:[error, Error(Auth, ExistingValue)], data:"caught error from function"
+   3: [Failed Diagnostic Event (not emitted)] contract:CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM, topics:[error, Error(Auth, ExistingValue)], data:"escalating error to panic"
+   4: [Failed Diagnostic Event (not emitted)] contract:CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM, topics:[error, Error(Auth, ExistingValue)], data:"frame is already authorized"
+   5: [Diagnostic Event] topics:[fn_call, CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM, twice], data:CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4
+```
+
+The newest event comes first, so read the log from the bottom to follow the call. Entry 5 is the call, `fn_call` with the function's name, and entry 4 holds the host's message, `frame is already authorized`, which names the cause. Entries 0 to 3 carry the same error code as the failure leaves the function and then the call. The `try_` form of the same call returns `Err(Ok(Error(Context, InvalidAction)))`, so in a test the plain call's log is where the cause appears.
+
+## Errors Raised in the Contract {#contract-errors}
+
+A failure inside a contract takes one of three forms: the contract's own error code, a trap, or an error raised by the host. A contract defines its codes as a `#[contracterror]` enum, whose variants each hold a `u32` value. A function that calls `panic_with_error!` with one of them fails with `Error(Contract, #n)`, where `n` is the variant's value, and a plain call and a `try_` call both carry the code. [Organize contract errors with an error enum type](/docs/build/guides/conventions/error-enum) shows how to return one in a `Result` or pass it to `panic_with_error!`.
+
+The Stellar Asset Contract fails with contract errors of its own, such as `Error(Contract, #9)` when an allowance is missing, too small, or expired. [Stellar Asset Contract: Contract Errors](/docs/tokens/stellar-asset-contract#contract-errors) lists its codes.
+
+The texts below were produced on the SDK's test host, soroban-sdk 30.0.0, with each contract registered from its Wasm.
+
+| Error | Explanation | Fix |
+| --- | --- | --- |
+| `Error(Contract, #n)` | The contract failed with variant `n` of its error enum. | Look up `n` in the contract's `#[contracterror]` enum. |
+| `Err(Ok(Error(Context, InvalidAction)))` from a `try_` call | Any recoverable host error inside the called contract: an authorization failure, a `panic!`, a missing function, an overflow. The message is dropped. When the called function declares an error enum, the same failures come back as `Err(Err(InvokeError::Abort))`. Running out of budget, touching an entry outside the footprint, or calling an address that is not a contract, such as a `G...` account, is not recoverable, and fails the caller as well. | Call the plain method in a test and read the event log in its panic message. [Making cross-contract calls: Failures that look the same](/docs/build/guides/conventions/cross-contract#same-error) covers what a calling contract can do with the error. |
+| `Error(WasmVm, InvalidAction)`, diagnostics: `VM call trapped: UnreachableCodeReached` | The Wasm trapped: a `panic!`, whose message does not reach the caller, or an integer overflow in a contract built with `overflow-checks = true` (see [Integer Arithmetic](/docs/learn/fundamentals/contract-development/types/integer-arithmetic#overflow)). | Fail with `panic_with_error!` where the caller should get a code. |
+| `Error(WasmVm, MissingValue)`, diagnostics: `trying to invoke non-existent contract function` | A call to a function the contract does not export. | Check the function's name and the contract the call goes to. |
+| `Error(Storage, ExistingValue)`, diagnostics: `contract already exists` | A second deployment with the same deployer and salt. | Deploy with a new salt. |
+| `Error(Object, ArithDomain)`, diagnostics: `overflow has occurred` | A `U256` or `I256` operation that overflows or divides by zero, checked by the host whatever the build profile. | Check the operands before the operation. |
+| `Ok(Err(Error(Value, UnexpectedType)))` or `Ok(Err(ConversionError))` from a `try_` call | The call succeeded, and its return value does not convert to the type the caller declared; the called contract's writes stay. A client that declares `i128` gets the first form, and one that declares `Address` or `String` gets the second. | Declare the return type the called contract returns. |
+| `Error(Storage, InvalidAction)`, diagnostics: `trying to extend temporary entry past max TTL allowed by network: {} > {}` | `extend_ttl` on a temporary entry past the largest lifetime the network allows; the two values follow the message in the event data. A `try_` call reports it as `Error(Context, InvalidAction)`. | Extend a temporary entry no further than the network's [maximum TTL](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl). |
+
 ## General Transaction Flow
 
 The typical transaction submission process can be broken down into the following sequential steps, excluding external interactions like wallet interactions. Each step has its own set of potential errors:
@@ -29,7 +104,18 @@ _For more information about fees, please visit [Fees, Resource Limits, and Meter
 
 ## Detailed Soroban Errors
 
-### 1. Transaction Simulation
+### Building the Contract {#build}
+
+When cargo fails, `stellar contract build` prints a line with the `cargo rustc` command it runs, then cargo's output, which ends with cargo's error, and the CLI's exit line last. A release profile without `overflow-checks = true` gives the CLI's own error alone (stellar-cli 30.1.0, soroban-sdk 30.0.0).
+
+| Error | Explanation | Fix |
+| --- | --- | --- |
+| `error: contract function name is too long: 33, max is 32` | A contract function's name is over 32 characters. | Shorten the name to 32 characters or fewer. |
+| `error: argument name too long, max length 30 characters` | An argument's name is over 30 characters. | Shorten the name to 30 characters or fewer. |
+| ``❌ error: invalid Cargo.toml configuration: `overflow-checks` is not enabled for profile `release`. To prevent silent integer overflow, add `overflow-checks = true` to [profile.release] in your Cargo.toml.`` | The release profile does not set `overflow-checks = true`: it sets `false`, or leaves the key out. `stellar contract build` refuses both. | Set `overflow-checks = true` under `[profile.release]`. |
+| `❌ error: exit status exit status: 101` | The last line of a failed build. Cargo's own error is in the lines above it. | Fix the error cargo printed above it. |
+
+### 1. Transaction Simulation {#1-transaction-simulation}
 
 Errors here are returned by the host and propagated through RPC. This doesn’t cover other possible errors (e.g. network errors, errors in RPC itself etc.)
 
@@ -38,9 +124,10 @@ Errors here are returned by the host and propagated through RPC. This doesn’t 
 | `Error(Budget, ExceededLimit)` | A network-defined resource limit has been exceeded (either instructions, or memory). Refer to diagnostic events to check which limit has been exceeded (99% of the time this will be instructions). | Optimize the contract to consume fewer resources. |
 | `Error(Storage, MissingValue)` | Trying to access a ledger entry that does not exist. 99.9% of the time this means that either contract, or Wasm does not exist in the ledger (the remaining cases can only appear when the developer doesn’t use the Soroban SDK for contracts). Diagnostic events should indicate which entry is missing. | Deploy the respective contract or Wasm. |
 | `Error(WasmVm, InvalidAction)` | There was a failure in some Wasm contract, typically a `panic!()` or an integer overflow. Diagnostic events might provide more detailed information, but not always, as the `panic!()` messages are not included in the Wasm builds. | Fix the contract logic or invocation arguments. Since the most typical reason for encountering this is `panic!()`, it might be a good idea to use `panic_with_error!()` instead of `panic!()` everywhere. Writing more unit tests is recommended. |
+| `Error(Auth, ExistingValue)` | The same `Address` value went through `require_auth` twice in one invocation: the same argument, a helper function of the same contract that receives it, or an address read twice from instance storage. Recording mode, used by a simulation of a transaction with no authorization entries and by `mock_all_auths()` in a test, refuses the second check, and the diagnostic events carry the message `frame is already authorized`. | Check each address once per invocation: keep the entry point's check, and call an internal function that does not check it again. |
 | `Error(<some other code>)` | An arbitrary execution error, like accessing a value out of container bounds, incorrect invocation argument type etc. The error code should provide a general idea of what is failing, but refer to diagnostic events for details. | Fix the contract logic or invocation arguments. Additional debugging can be done via unit tests. |
 
-### 2. Core Accepts the Transaction
+### 2. Core Accepts the Transaction {#2-core-accepts-the-transaction}
 
 The error is returned by the core immediately as a response to the transaction being sent and surfaced to the user through RPC. There are a few error-related fields in the [`sendTransaction`](/docs/data/apis/rpc/api-reference/methods/sendTransaction) response:
 
@@ -51,8 +138,8 @@ The error is returned by the core immediately as a response to the transaction b
 
 | Error from Core | Explanation | Fix |
 | --- | --- | --- |
-| status: `TRY_AGAIN_LATER` | There is already a transaction from the same source account in memory. The transaction has been rejected due to too low inclusion fee and has been resubmitted too soon. | Wait for the previous transaction to be applied and resubmit, or switch to channel accounts if higher throughput is needed. Wait more time before re-submitting the transaction. Build a transaction within the network limits. |
-| status: `ERROR`, error: `txMALFORMED` | Transaction is fundamentally wrong: Soroban operation is not the only operation in the transaction; Soroban extension is missing; Fee or resource fee is negative. | Make sure the transaction is well-formed. |
+| status: `TRY_AGAIN_LATER` | There is already a transaction from the same source account in memory. The transaction has been rejected due to too low inclusion fee and has been resubmitted too soon. | Wait for the previous transaction to be applied and resubmit, or switch to channel accounts if higher throughput is needed. Wait more time before re-submitting the transaction. Build a transaction within the network limits. To raise the fee of a transaction that is already in the queue, wrap it in a [fee-bump transaction](/docs/build/guides/transactions/fee-bump-transactions) that bids at least 10 times as much per operation: a new transaction from the same account is refused. |
+| status: `ERROR`, error: `txMALFORMED` | Transaction is fundamentally wrong: Soroban operation is not the only operation in the transaction; Soroban extension is missing; Fee or resource fee is negative; Resource fee is greater than the transaction fee. | Make sure the transaction is well-formed, and that its fee is at least its resource fee. |
 | status: `ERROR`, error: `txINSUFFICIENT_FEE` | Most likely: The inclusion fee is too low during the traffic surge. Unlikely: The inclusion fee is lower than the network minimum (i.e., lower than 100 stroops). | Bump the transaction fee or wait until there is less traffic. |
 | status: `ERROR`, error: `txSOROBAN_INVALID`, diagnostics: “transaction $RESOURCE_NAME resources exceed network config limit” or similar | Some resource value specified in the transaction exceeds the network limit. For example, this would trigger if the transaction specifies 500M instructions, while the [Mainnet limit](https://lab.stellar.org/network-limits) is 400M. Note, that this has nothing to do with what the transaction actually does. Only resource declarations are examined at this point. | Optimize the contract to fit into the resource limit and specify the respective value in transaction (typically by running [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction)). In the case if there is just too big a ‘safety margin’ for the resources (e.g. +20% given that the transaction already needs 90% of the network limit), reduce the resource declaration to fit the limit. |
 | status: `ERROR`, error: `txSOROBAN_INVALID`, diagnostics: footprint-related message | There are a number of footprint requirements, such as it shouldn’t contain duplicate keys, shouldn’t contain entries unsupported by Soroban etc. Diagnostic message will specify the details of which requirement has been violated. | Fix the footprint. This should only occur if the footprint has been built or modified manually; footprints included in the [`simulateTransaction`](../../../../data/apis/rpc/api-reference/methods/simulateTransaction) response should always pass all checks. |
@@ -75,15 +162,15 @@ It is strongly recommended that all transactions should include a time bound or 
 
 </Info>
 
-### 4. Core Applies the Transaction to the Ledger
+### 4. Core Applies the Transaction to the Ledger {#4-core-applies-the-transaction-to-the-ledger}
 
 The errors and diagnostic events are recorded in the transaction meta stream emitted by the Core instance when the ledger is being closed. Then, the RPC ingests the transaction metadata (tx meta) and allows developers to query the tx meta.
 
 When an error occurs, the Core stores a few error-related fields in the transaction result meta:
 
 - The transaction result (error) will be `txFAILED` for Soroban-related failures (or any operation failures in general). It is sometimes possible to get other `tx$ERROR` errors (such as `txBAD_AUTH`), but these are not related to Soroban and are more of an edge case.
-- The operation error will be one of `INVOKE_HOST_FUNCTION_$ERROR`, `RESTORE_FOOTPRINT_$ERROR`, and `EXTEND_FOOTPRINT_TTL_$ERROR` (corresponding to InvokeHostFunction, RestoreFootprint, and ExtendFootprintTTL operations). The operation errors are not very granular, and diagnostic events should typically be used to understand the exact error.
-- If the Core instance producing meta has Soroban diagnostics enabled (they are off by default, but Stellar RPC enables them on the Core instance it runs), the meta will also contain diagnostic events with more detailed error information.
+- The operation error will be one of `INVOKE_HOST_FUNCTION_$ERROR`, `RESTORE_FOOTPRINT_$ERROR`, and `EXTEND_FOOTPRINT_TTL_$ERROR` (corresponding to InvokeHostFunction, RestoreFootprint, and ExtendFootprintTTL operations). The operation errors are not very granular, and diagnostic events should typically be used to understand the exact error. The operation's result holds only its code and no error value.
+- If the Core instance producing meta has Soroban diagnostics enabled (they are off by default, but Stellar RPC enables them on the Core instance it runs), the meta will also contain diagnostic events with more detailed error information. On a local network started with Quickstart they are on by default, and [Diagnostic Events](/docs/tools/quickstart/debugging/diagnostic-events) gives the flags that turn them on and off. When the node that served a transaction did not record them, [Replay a ledger to collect its LedgerCloseMeta](/docs/build/guides/events/replay-ledger-close-meta) replays its ledger with Stellar Core and collects them.
 - Note that there might be a few gaps in diagnostic event coverage. Since this is not a protocol change, Core may add more diagnostic events in future releases.
 
 <Note>
@@ -94,11 +181,23 @@ When an error occurs, the Core stores a few error-related fields in the transact
 
 | Error and Diagnostics | Explanation | Fix |
 | --- | --- | --- |
-| `$OPERATION_RESOURCE_LIMIT_EXCEEDED`, diagnostics: message specifying which resource limit has been exceeded | The transaction has exceeded the resource limit during execution. For most resources (instructions, read bytes, write bytes), this has nothing to do with the network limit; it's the transaction-specified limit. For example, a transaction has 10M instructions specified but consumes at least 10M + 1 instruction and immediately fails. Diagnostic events specify which limit has been exceeded and contain both the limit itself and the value transaction tried to consume. | If exceeding the transaction-specified limit, increase the respective resource declared in the transaction. If [`simulateTransaction`](../../../../data/apis/rpc/api-reference/methods/simulateTransaction) determined the resource limits, likely reason for exceeding is logic dependent on volatile ledger state (e.g., RNG or ledger sequence). Ensure logic is estimated sufficiently by [`simulateTransaction`](../../../../data/apis/rpc/api-reference/methods/simulateTransaction). If exceeding network limits (entry size, memory), modify/ optimize the contract. |
+| `$OPERATION_RESOURCE_LIMIT_EXCEEDED`, diagnostics: message specifying which resource limit has been exceeded | The transaction has exceeded the resource limit during execution. For most resources (instructions, read bytes, write bytes), this has nothing to do with the network limit; it's the transaction-specified limit. For example, a transaction has 10M instructions specified but consumes at least 10M + 1 instruction and immediately fails. Diagnostic events specify which limit has been exceeded and contain both the limit itself and the value transaction tried to consume. | If exceeding the transaction-specified limit, increase the respective resource declared in the transaction. If [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) determined the resource limits, likely reason for exceeding is logic dependent on volatile ledger state (e.g., RNG or ledger sequence). Ensure logic is estimated sufficiently by [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction). If a contract account or a multisig account authorizes the transaction, simulate it again after the authorization entries are signed: the first simulation counts one signature for a `G...` account and does not run `__check_auth`, so its estimate can fall short ([Transaction Simulation: Authorization](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation#authorization)). If exceeding network limits (entry size, memory), modify/ optimize the contract. |
 | `$OPERATION_INSUFFICIENT_REFUNDABLE_FEE` | The refundable resource fee was not sufficient to cover the consumed refundable resources, i.e., not enough to pay for emitted events or TTL extensions. | The simplest fix is to increase the resource fee unconditionally; unspent fees are refunded. [`simulateTransaction`](../../../../data/apis/rpc/api-reference/methods/simulateTransaction) estimates refundable fees but can't predict TTL extensions' actual cost due to ledger state volatility. Thus [`simulateTransaction`](../../../../data/apis/rpc/api-reference/methods/simulateTransaction) can’t always predict the fee that will actually be charged. |
 | `INVOKE_HOST_FUNCTION_ENTRY_ARCHIVED` | Transaction tries to access an archived ledger entry, e.g. when the footprint contains a ledger key for an archived persistent Soroban ledger entry that the transaction's [restore list](/docs/learn/fundamentals/contract-development/storage/state-archival#contract-data-automatic-restoration) does not include. Note, this failure happens before the Soroban host is even created, so this is unrelated to contract logic. | Simulate the transaction again and submit the result. [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) adds archived entries to the restore list, and the contract call then restores them automatically. An entry may have been archived after the previous simulation happened. |
-| `INVOKE_HOST_FUNCTION_TRAPPED`, diagnostics: Error(Storage, ExceededLimit). | Host function tried to access a ledger entry outside of the footprint. Diagnostic events specify the exact missing entry. [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) should usually return the valid footprint, so in the case when [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) is being used, it’s likely that: a) Contract generates non-deterministic keys (e.g. derives them from RNG or ledger sequence), b) Contract has non-deterministic logic that results in access to a different entry set (e.g. a ‘lottery’ contract that non-deterministically performs transfer to either address A or address B). | If [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) is not used, fix client code to build the correct footprint. If using [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction), fix contract or footprint: avoid non-deterministic keys , and add all keys that can be accessed in any scenario, (e.g. balance entries for both A and B in the ‘lottery’ contract example). |
+| `INVOKE_HOST_FUNCTION_TRAPPED`, diagnostics: Error(Storage, ExceededLimit). | Host function tried to access a ledger entry outside of the footprint. Diagnostic events specify the exact missing entry; for a contract data entry the message is `trying to access contract data key outside of the footprint`. [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) should usually return the valid footprint, so in the case when [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) is being used, it’s likely that: a) Contract generates non-deterministic keys (e.g. derives them from RNG or ledger sequence), b) Contract has non-deterministic logic that results in access to a different entry set (e.g. a ‘lottery’ contract that non-deterministically performs transfer to either address A or address B), c) A contract account authorizes the transaction, and its `__check_auth` reads or writes entries that the first simulation did not see, because that simulation does not run `__check_auth`. | If [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) is not used, fix client code to build the correct footprint. If using [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) and a contract account authorizes the transaction, simulate again after the authorization entries are signed ([Transaction Simulation: Authorization](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation#authorization)). Otherwise, fix contract or footprint: avoid non-deterministic keys , and add all keys that can be accessed in any scenario, (e.g. balance entries for both A and B in the ‘lottery’ contract example). |
 | `INVOKE_HOST_FUNCTION_TRAPPED`, diagnostics: Error(WasmVm, InvalidAction) | Failure in a Wasm contract, typically a `panic!()` or an integer overflow. Diagnostic events might provide more detailed information, but not always, as the `panic!()` messages are not included in the Wasm builds. | Fix contract logic. Consider using `panic_with_error!()` and increase [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) runs and unit testing. |
 | `INVOKE_HOST_FUNCTION_TRAPPED`, diagnostics: Error(Auth, InvalidAction) "Unauthorized function call for address \<'ADDRESS'>" | The transaction didn’t have an authorization payload necessary to satisfy the `require_auth` host function call for a given \<’ADDRESS’>. This is unlikely to occur when [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) is being used, but still possible if the `require_auth` arguments depend on volatile ledger state (e.g. if `require_auth` contains the ledger sequence number) | Attach proper authorization payload to the transaction, usually via [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction). Ensure auth payloads are deterministic and depend only on invocation arguments. |
-| `INVOKE_HOST_FUNCTION_TRAPPED`, diagnostics: Error(Auth, \<'error code'>) | Authentication error, like missing/expired/invalid signature or reused nonce. These errors won’t always appear in the [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) response unless the whole signed auth payload is used in the [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) request. The diagnostic events will also have a more detailed explanation of what the error was. | Fix authentication payload according to error (e.g. use proper signature, new nonce etc.). Consider running [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) with all signatures for faster debugging. |
+| `INVOKE_HOST_FUNCTION_TRAPPED`, diagnostics: Error(Auth, \<'error code'>) | Authentication error, like missing/expired/invalid signature or a reused authorization-entry nonce. These errors won’t always appear in the [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) response unless the whole signed auth payload is used in the [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) request. The diagnostic events will also have a more detailed explanation of what the error was. A signed entry used a second time gives `Error(Auth, ExistingValue)`, `nonce already exists for address`. An entry whose expiration ledger has passed gives `Error(Auth, InvalidInput)`, `signature has expired`. An expiration ledger past the network's maximum gives `Error(Auth, InvalidInput)`, `signature expiration is too late`. | Fix authentication payload according to error (e.g. use proper signature, new nonce etc.). Consider running [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) with all signatures for faster debugging. |
 | `INVOKE_HOST_FUNCTION_TRAPPED`, Error(\<'some other code'>) | An arbitrary execution error, like accessing a value out of container bounds, incorrect invocation argument type etc. The error code should provide a general idea of what is failing, but refer to diagnostic events for more details. | Fix contract logic or invocation arguments. Additional debugging can be done via more [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) runs and unit tests. |
+
+## Problems That Raise No Error
+
+Some problems fail no call: a test passes, or a command prints less than you expect.
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| A read returns `None`, or a default, for data that was written | An expired temporary entry reads as absent. | See [What a missing entry means](/docs/build/guides/storage/storage-strategies#missing-entry). |
+| A test passes whether or not the function calls `require_auth` | `mock_all_auths()` puts the test in recording mode, where a check passes with no signature. | Assert `env.auths()` after the call: it returns the authorizations the last invocation required. |
+| A function that checks one address twice passes under `mock_all_auths()`, and `env.auths()` lists two authorizations for the address | The two checks ran on two `Address` values holding the same address, such as two arguments built separately, or one read from persistent storage. Recording mode refuses a second check only on the same `Address` value, and records a second authorization for a second value (test host, soroban-sdk 30.0.0). | Check each address once per invocation. |
+| `stellar contract invoke --cost` prints no cost | In stellar-cli 30.1.0 it prints the cost only after a transaction is sent; with `--send=no` it prints none. | In a test, read what the last call used with `env.cost_estimate().resources()`, on a contract registered from its Wasm: for one registered from its Rust type, the estimate leaves out the costs of starting and running the VM and of reading the Wasm, and its rent figure is for a stand-in entry, not your contract's code. |
+| `stellar network settings` prints values that do not match Mainnet's | With no network named and no default network set with `stellar network use`, it prints Testnet's settings without saying which network they belong to. | Name the network. In stellar-cli 30.1.0 the built-in `mainnet` network has no RPC address, so pass `--rpc-url` and `--network-passphrase` for Mainnet. |
