@@ -5,7 +5,54 @@ description: "The RPC service can be installed on bare metal or a virtual machin
 
 The RPC service can be installed on bare metal or a virtual machine. It runs on Linux.
 
-### Minimum Hardware Requirements
+Before you install Stellar RPC, decide how much history to keep and where to get it. Use those choices to plan your hardware, storage, and network access.
+
+## Full or partial history
+
+<Tabs>
+<Tab title="Legacy storage engine">
+
+The legacy storage engine keeps a retention window. The default is 120,960 ledgers, about 7 days.
+
+</Tab>
+<Tab title="Tiered storage engine">
+
+How far back do your applications need to query?
+
+- Choose **full history** if clients need to query ledgers, transactions, or events back to the beginning of the network.
+- Choose **partial history** if you only need recent ledgers or history from a specific point.
+
+</Tab>
+</Tabs>
+
+## Backfill source
+
+<Tabs>
+<Tab title="Legacy storage engine">
+
+The legacy storage engine uses live ingestion from the start ledger, with an optional backfill from a data lake. See [Backfilling history on startup](/docs/data/apis/rpc/admin-guide/configuring#backfilling-history-on-startup).
+
+</Tab>
+<Tab title="Tiered storage engine">
+
+Before it can serve JSON-RPC requests, Stellar RPC loads the history you chose into local storage. This process is called _backfill_. Choose a source that covers the history you need.
+
+| Source | When to use it | How the node gets history |
+| :-- | :-- | :-- |
+| Data lake | You need full history or a long backfill. | The node reads ledger metadata directly from files in the lake. |
+| History archives | You only need recent history. | Captive Core catches up to the start of each 10,000-ledger range, then replays the ledgers in that range. |
+
+Both options use a local instance of Stellar Core, called _captive Core_, for new ledgers. If you choose a lake, [check its coverage and access requirements](/docs/data/apis/rpc/admin-guide/data-lake-integration#access-a-data-lake) before you start.
+
+{/* TODO(rpc-admin-guide): Publish measured backfill times for each source, with the network, ledger count, and hardware used. */}
+
+</Tab>
+</Tabs>
+
+## Hardware
+
+<Tabs>
+<Tab title="Legacy storage engine">
 
 | Node Type | CPU | RAM | Disk | AWS SKU | Google Cloud SKU |
 | --- | --- | --- | --- | --- | --- |
@@ -19,28 +66,75 @@ _\* RAM/CPU: Assuming RPC will serve a modest request volume (e.g. 100 requests 
 
 We highly recommend using a local SSD disk for storage. RPC is compatible with network-based filesystems like AWS EBS but it will negatively impact its performance.
 
-### Network Access
+[m5.2xlarge]: https://aws.amazon.com/ec2/instance-types/m5/
+[n4-standard-8]: https://cloud.google.com/compute/docs/general-purpose-machines#n4-standard
 
-Run RPC behind an HTTP reverse proxy or load balancer that can apply the limits below. Let only the proxy reach RPC's port, for example with firewall rules, so that clients can't bypass its limits. Make only RPC's JSON-RPC endpoint reachable through the proxy, and keep RPC's admin endpoint and captive core's ports private.
+</Tab>
+<Tab title="Tiered storage engine">
 
-Configure the proxy to:
+The minimum is **8 vCPUs and 32 GiB of RAM**, including 8 GiB for Stellar Core.
 
-- Terminate TLS, since RPC serves plain HTTP.
-- Allow each client at most 4 requests in progress at once. Treat one IPv4 address, or one IPv6 /64 network, as one client. Count requests rather than connections, since one HTTP/2 connection can carry many requests, and keep counting a request until RPC answers it, even if the client disconnects.
-- Limit each client to 10 requests per second.
-- Identify clients by their network address. Only trust a forwarded address header, such as `X-Forwarded-For`, when a proxy you run sets it.
-- Close connections that don't send a whole request, body included, within 5 seconds.
-- Limit request headers to 64 KiB and request bodies to 512 KiB, the largest body RPC accepts.
-- Close the connection of a client that stops reading a response for 30 seconds.
-- Wait at least 30 seconds for RPC to start responding, since RPC can work on a request for up to 25 seconds (`MAX_REQUEST_EXECUTION_DURATION`).
+{/* TODO(rpc-admin-guide): Measure peak memory and CPU use during backfill and while serving representative workloads. */}
 
-If the proxy can buffer whole responses, as nginx does by default, keep that on.
+### Disk
 
-### Public Node Settings
+Use persistent block storage. On AWS, we recommend Amazon EBS (`gp3`) for all data. Local NVMe storage isn't required.
+
+These are the disks of two Mainnet nodes from December 2026. The totals include space for Stellar Core and for temporary files during backfill.
+
+| History retention | Disk space provisioned per node                         |
+| :---------------- | :------------------------------------------------------ |
+| Full history      | 8 TiB for history plus 622 GiB for the rest of the node |
+| Seven days        | 170 GiB total                                           |
+
+Each additional day of Mainnet history needs roughly **2.5 to 4.5 GB**. This applies to a longer retention window and to the daily growth of full history. Actual growth depends on network activity.
+
+See [Example: four Amazon EBS volumes](/docs/data/apis/rpc/admin-guide/configuration-reference#example-four-amazon-ebs-volumes) for the breakdown.
+
+Give each node its own directories. Two nodes that write to the same directory can delete each other's files. If you use several disks, choose the volume layout and [set the storage paths](/docs/data/apis/rpc/admin-guide/configuration-reference#storage) before the first start.
+
+</Tab>
+</Tabs>
+
+## Network access
+
+Allow outbound connections to Stellar peers and the network's history archives. If you use a data lake, also allow access to its storage endpoint.
+
+### Public nodes
+
+Run Stellar RPC behind an HTTP reverse proxy or load balancer that can enforce the limits below. Use firewall rules to allow only the proxy to reach the JSON-RPC port. Expose only the JSON-RPC endpoint through the proxy. Keep Stellar RPC's admin endpoint and Stellar Core's ports private.
+
+Terminate TLS at the proxy because Stellar RPC serves plain HTTP. Configure the following limits on the proxy:
+
+| Setting                                                | Recommended limit   |
+| :----------------------------------------------------- | :------------------ |
+| Concurrent requests per client                         | 4                   |
+| Requests per second per client                         | 10                  |
+| Time to receive a complete request, including the body | 5 seconds           |
+| Total request header size                              | 64 KiB              |
+| Request body size                                      | 512 KiB             |
+| Timeout when a client stops reading a response         | 30 seconds          |
+| Time to wait for Stellar RPC to start responding       | At least 30 seconds |
+
+When applying per-client limits:
+
+- Treat one IPv4 address or one IPv6 `/64` network as one client.
+- Trust client addresses in headers such as `X-Forwarded-For` only when a proxy you control sets them.
+- Count requests, not connections. One HTTP/2 connection can carry multiple requests. Count each request until Stellar RPC responds, even if the client disconnects.
+
+If you increase Stellar RPC's `MAX_REQUEST_EXECUTION_DURATION` (legacy storage engine) or `max_request_execution_duration` in `[service]` (tiered storage engine) above the default of 25 seconds, make sure the proxy waits longer than that for Stellar RPC to start responding. If the proxy supports buffering entire responses, enable it.
+
+<Tabs>
+<Tab title="Legacy storage engine">
 
 On a node that serves the public, set `MAX_RESPONSE_BYTES` to `67108864` (64 MiB) and `MAX_JSON_CONVERSION_BYTES` to `8388608` (8 MiB). Both settings need RPC v30.0.1 or later. Large pages of results then hold fewer items, and a value too large to convert to JSON fails, so the client has to request it as base64 instead.
 
 These recommendations don't cover serving ledgers from a datastore (`SERVE_LEDGERS_FROM_DATASTORE`).
 
-[m5.2xlarge]: https://aws.amazon.com/ec2/instance-types/m5/
-[n4-standard-8]: https://cloud.google.com/compute/docs/general-purpose-machines#n4-standard
+</Tab>
+<Tab title="Tiered storage engine">
+
+Also [set response limits on the node](/docs/data/apis/rpc/admin-guide/configuring#response-limits-for-public-nodes).
+
+</Tab>
+</Tabs>

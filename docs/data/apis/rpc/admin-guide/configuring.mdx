@@ -3,6 +3,29 @@ title: Configuring
 description: "For production, we recommend running Stellar RPC with a TOML configuration file rather than CLI flags. This is similar to creating a configuration file for Stellar-Core as we did previously. For example, using our docker image:"
 ---
 
+## Select the storage engine
+
+Stellar RPC defaults to the legacy storage engine. Pass `--storage-engine=tiered` each time you run `stellar-rpc`, or set `STELLAR_RPC_STORAGE_ENGINE=tiered`. You can't select the engine in the configuration file.
+
+To check that your binary supports the tiered storage engine, run:
+
+```bash
+stellar-rpc --storage-engine=tiered version
+```
+
+For Docker, run `docker run --rm "$RPC_IMAGE" --storage-engine=tiered version` instead. For [Helm](/docs/data/apis/rpc/admin-guide/configuring#helm), the chart passes the flag for you.
+
+Look for this line in the version output:
+
+```text
+storage engine: tiered (pass --storage-engine=legacy to switch)
+```
+
+## Create a config file
+
+<Tabs>
+<Tab title="Legacy storage engine">
+
 For production, we recommend running Stellar RPC with a [TOML](https://toml.io/en) configuration file rather than CLI flags. This is similar to creating a configuration file for Stellar-Core as we did previously. For example, using [our docker image](https://hub.docker.com/r/stellar/stellar-rpc):
 
 ```bash
@@ -256,7 +279,7 @@ STELLAR_CORE_TIMEOUT = "2s"
 
 <Info>
 
-Example datastore configurations can be found on the [data lake integration page](./data-lake-integration).
+Example datastore configurations can be found on the [data lake integration page](/docs/data/apis/rpc/admin-guide/data-lake-integration).
 
 </Info>
 
@@ -268,7 +291,7 @@ When using docker, you should create and mount a volume [mount a volume](https:/
 
 If you are running locally on a unix-style machine, you could create a folder in your home directory called `~/rpc-config`
 
-```
+```bash
 cd ~
 mkdir rpc-config
 ```
@@ -282,7 +305,87 @@ Then you would mount that volume using by adding the following parameter: `-v /U
 
 Your running container would mount that volume at the path `/opt/stellar`
 
-## Backfilling History on Startup
+</Tab>
+<Tab title="Tiered storage engine">
+
+The example below runs a Testnet node that keeps recent history. Before you start the node, choose the network, how much history to keep, and where to get it.
+
+Save this configuration as `rpc.toml`. If you use Helm, edit the [chart values](/docs/data/apis/rpc/admin-guide/configuring#helm) instead. Use a separate `data_path` for each node and network.
+
+```toml
+[storage]
+data_path = "/var/lib/stellar/rpc"
+
+[captive_core]
+network = "testnet"
+
+[history]
+earliest_ledger = "genesis"
+retention_window = 120960
+
+[service]
+admin_endpoint = "127.0.0.1:8001"
+```
+
+This example loads recent history from the history archives. The nonzero `retention_window` limits the initial backfill. Keeping `earliest_ledger` at `"genesis"` lets you extend the window back to the beginning of the network later.
+
+To inspect the built-in defaults, generate a **separate** file:
+
+```bash
+stellar-rpc --storage-engine=tiered gen-config-file > rpc-defaults.toml
+```
+
+The generated file selects **full history** and leaves `data_path` and `network` empty. It also sets worker counts based on the current machine and lists explicit [per-method limits](/docs/data/apis/rpc/admin-guide/configuration-reference#service-methods). Copy only the settings you want to override into `rpc.toml`.
+
+</Tab>
+</Tabs>
+
+## Set the network
+
+<Badge color="blue">Tiered storage engine</Badge>
+
+In `[captive_core]`, set `network` to `"mainnet"`, `"testnet"`, or `"futurenet"`. The node also accepts `"pubnet"` as another name for `"mainnet"`. Each preset supplies the Stellar Core configuration and history archive URLs. Leave `history_archive_urls` unset. To use your own quorum set, set `config_path` to a Core configuration file for the same network.
+
+For a custom network, omit `network`. Set `config_path` to a Core configuration file with the network passphrase and quorum set. Set `history_archive_urls` to the network's history archives. You need these archives for live ingestion even if you use a data lake.
+
+## Set the history retention
+
+<Badge color="blue">Tiered storage engine</Badge>
+
+Set `earliest_ledger` in `[history]` **before the first start**. It determines how far back the node can go. `retention_window` controls how many recent ledgers to keep as the network advances. You can change the window later, but you can't extend it past the recorded starting point.
+
+| History to keep | `earliest_ledger` | `retention_window` |
+| :-- | :-- | :-- |
+| Full history from ledger 2 (default) | `"genesis"` | `0` |
+| At least the most recent 120,960 ledgers, once available | `"genesis"` | `120960` |
+| All history from a specific ledger | A ledger number, such as `25000` | `0` |
+| All history from the latest range available on first start | `"now"` | `0` |
+
+`retention_window = 0` disables the rolling limit. **`earliest_ledger = 0` is invalid.** If you specify a ledger number, it must be between 2 and the latest ledger available from the backfill source.
+
+The node stores history in ranges of 10,000 ledgers, starting with ledgers 2 through 10,001:
+
+- It rounds `earliest_ledger` **down** to the start of the range. For example, `25000` starts at ledger 20,002. With `"now"`, the node starts at the beginning of the range containing the backfill source's latest ledger, which can lag behind the network.
+- It rounds a nonzero `retention_window` **up** to a multiple of 10,000 and keeps the range in progress. Once enough history is available, the Testnet example keeps 130,000 to 139,999 ledgers.
+
+## Set the backfill source
+
+<Badge color="blue">Tiered storage engine</Badge>
+
+For recent history, leave `[backfill.datastore]` out of the file to use history archives. For **full history or a long backfill**, [configure a data lake](/docs/data/apis/rpc/admin-guide/data-lake-integration) instead.
+
+By default, Stellar RPC runs up to one backfill job per available CPU. To limit concurrent jobs, set `worker_count` in `[backfill]`. For example:
+
+```toml
+[backfill]
+worker_count = 4
+```
+
+With a data lake, each worker can run up to 25 downloads at once, or **100 concurrent downloads** across four workers. With history archives, four workers can run up to four Stellar Core processes for backfill.
+
+## Backfilling history on startup
+
+<Badge color="gray">Legacy storage engine</Badge>
 
 Set `BACKFILL = true` to populate the database with a trailing window of history synchronously on startup, before live ingestion begins. This option was added in RPC v25.1.0 and defaults to `false`.
 
@@ -298,8 +401,159 @@ Without `BACKFILL`, a node with an empty database starts ingesting at the latest
 backfill requires serving ledgers from datastore to be enabled. See the `--serve-ledgers-from-datastore` flag
 ```
 
-To set up the datastore, see [Data Lake Integration](./data-lake-integration). That page also explains which requests the datastore serves directly.
+To set up the datastore, see [Data Lake Integration](/docs/data/apis/rpc/admin-guide/data-lake-integration). That page also explains which requests the datastore serves directly.
 
-## Next Step
+## Set the admin endpoint
 
-After installation is complete, you are now ready to proceed to [Running RPC](./running)!
+<Badge color="blue">Tiered storage engine</Badge>
+
+The admin endpoint is disabled by default. To [follow the backfill](/docs/data/apis/rpc/admin-guide/ingestion#follow-the-backfill), set `admin_endpoint = "127.0.0.1:8001"` in `[service]` as in the example. This exposes metrics at `http://127.0.0.1:8001/metrics` on the same host. Keep the endpoint private: it also serves profiling data over plain HTTP.
+
+## Request limits
+
+<Badge color="blue">Tiered storage engine</Badge>
+
+Use `[service]` for limits across the JSON-RPC endpoint. Use `[service.methods]` to set the default queue limit and execution time for each method. A [method's own settings](/docs/data/apis/rpc/admin-guide/configuration-reference#service-methods) take precedence over those defaults.
+
+For example, to limit `getLedgers` without changing other methods, add this table:
+
+```toml
+[service.methods.getLedgers]
+queue_limit = 50
+max_limit = 10
+```
+
+The node rejects additional `getLedgers` calls while 50 are outstanding. The default page size is 5 ledgers. Requests for more than 10 ledgers per page fail. If you lower `max_limit` below 5, set `default_limit` to the same value or less, or the node won't start.
+
+### Response limits for public nodes
+
+For a public node, we recommend adding these keys to the existing `[service]` table, in addition to the [per-client limits on the proxy](/docs/data/apis/rpc/admin-guide/prerequisites#public-nodes):
+
+```toml
+max_response_bytes = "64MiB"
+max_json_conversion_bytes = "8MiB"
+```
+
+- **`max_response_bytes`** can shorten a page of results. Clients should use the returned cursor to continue. The first item can exceed the limit. For `getLedgerEntries`, which doesn't paginate, clients must request fewer keys if the response is too large.
+- **`max_json_conversion_bytes`** limits the JSON produced from a single XDR value. Some Mainnet ledgers exceed 8 MiB in JSON. A JSON request for one of those ledgers fails with an error that contains `JSON output exceeds`, even for a single-ledger page. Clients must request those ledgers in base64, the default format.
+
+## Settings fixed after the first start
+
+<Badge color="blue">Tiered storage engine</Badge>
+
+When you restart a node with existing data, keep these settings consistent:
+
+- [**Starting ledger**](/docs/data/apis/rpc/admin-guide/configuring#set-the-history-retention)**:** The node saves the starting range in its catalog, a database that tracks completed files. If `earliest_ledger` selects a different range, the node won't start. `"now"` keeps the original range on restart.
+- [**Network**](/docs/data/apis/rpc/admin-guide/configuring#set-the-network)**:** To switch networks, start with a new data directory. The node does not check that existing data is from the same network. It only checks that the data lake and the Captive Core configuration name the same network.
+- [**Storage paths**](/docs/data/apis/rpc/admin-guide/configuration-reference#storage)**:** Give each node its own directories. Two nodes that write to the same directory can delete each other's files. On restart, mount the same volumes at the same paths.
+
+You can [change the history retention](/docs/data/apis/rpc/admin-guide/operations#change-the-history-retention) by updating `retention_window` without changing `earliest_ledger`.
+
+## Give the config to the node
+
+<Badge color="blue">Tiered storage engine</Badge>
+
+The tiered storage engine requires a configuration file even if you set other options with flags. Pass `--config-path=/etc/stellar/rpc.toml` or set `STELLAR_RPC_CONFIG_PATH=/etc/stellar/rpc.toml`. Helm supplies the path for you.
+
+### Binary or Debian package
+
+Copy `rpc.toml` to `/etc/stellar/rpc.toml`. The account that runs Stellar RPC needs read access to the file and write access to `data_path`.
+
+For a new Debian installation, the packaged service runs as `stellar`. With the example paths, run:
+
+```bash
+sudo install -D -o root -g stellar -m 0640 rpc.toml /etc/stellar/rpc.toml
+sudo install -d -o stellar -g stellar -m 0750 /var/lib/stellar/rpc
+```
+
+### Docker
+
+Keep `rpc.toml` on the host. The [Docker startup command](/docs/data/apis/rpc/admin-guide/running#docker) mounts it read-only at `/etc/stellar/rpc.toml` **inside** the container. It mounts the data directory separately so your data persists when you replace the container. The Docker commands set both endpoints to `0.0.0.0` with flags. A port mapping cannot reach an address on `127.0.0.1` inside the container. The flags override the values in `rpc.toml`. The image runs as `root`, so the container can write to a new named volume.
+
+### Helm
+
+Save this Testnet example as `values.yaml`. Set `sorobanRpc.rpcVersion` to `v2` to select the tiered storage engine. The chart converts `sorobanRpc.rpcv2Config` to TOML.
+
+Replace `default` with a storage class in your cluster. [Size the volume](/docs/data/apis/rpc/admin-guide/prerequisites#disk) for your network and history retention. Keep `data_path` under `/var/lib/stellar`, where the chart mounts this volume.
+
+Keep `service.endpoint` in `rpcv2Config`. Its port must be `8000`, the chart's `sorobanRpc.port`. If it is missing or uses another port, Helm does not render the chart.
+
+```yaml
+sorobanRpc:
+  rpcVersion: v2
+  replicaCount: 1
+  persistence:
+    enabled: true
+    type: pvc
+    storageClass: default
+    size: 100Gi
+  rpcv2Config:
+    storage:
+      data_path: /var/lib/stellar/rpc
+    captive_core:
+      network: testnet
+    history:
+      earliest_ledger: genesis
+      retention_window: 120960
+    service:
+      endpoint: "0.0.0.0:8000"
+      admin_endpoint: "127.0.0.1:8001"
+  ingress:
+    enabled: false
+```
+
+This example keeps the admin endpoint inside the pod. The [Kubernetes startup instructions](/docs/data/apis/rpc/admin-guide/running#kubernetes) show how to reach it from your workstation.
+
+## How the node reads its settings
+
+<Badge color="blue">Tiered storage engine</Badge>
+
+For the same setting, a command-line flag overrides the TOML file, and the file overrides the built-in default. Use the full TOML path as the flag name. For example, `--service.endpoint=0.0.0.0:8000` overrides `endpoint` in `[service]`.
+
+The only environment variables for RPC configuration are `STELLAR_RPC_STORAGE_ENGINE` and `STELLAR_RPC_CONFIG_PATH`. Their corresponding flags take precedence. An invalid engine value in the environment prevents startup even if you pass a valid flag.
+
+## Check the resolved config
+
+<Badge color="blue">Tiered storage engine</Badge>
+
+Use `--print-runtime-config` with the same file and flags you plan to use at startup. It prints the settings as TOML and exits without starting the node. For Helm, [check the rendered configuration](/docs/data/apis/rpc/admin-guide/configuring#check-the-helm-values) instead.
+
+For the binary, run the following command. For the Debian package, prefix it with `sudo -u stellar` to check that the service account can read the file.
+
+```bash
+stellar-rpc --storage-engine=tiered --config-path=/etc/stellar/rpc.toml \
+  --print-runtime-config
+```
+
+For Docker, run the command from the directory containing `rpc.toml`:
+
+```bash
+docker run --rm \
+  --mount type=bind,src="$PWD/rpc.toml",dst=/etc/stellar/rpc.toml,readonly \
+  "$RPC_IMAGE" --storage-engine=tiered --config-path=/etc/stellar/rpc.toml \
+  --service.endpoint=0.0.0.0:8000 --service.admin_endpoint=0.0.0.0:8001 \
+  --print-runtime-config
+```
+
+Check `data_path`, `network`, `earliest_ledger`, and `retention_window`. The command rejects unknown keys, but it doesn't run startup checks such as verifying that `default_limit` is no greater than `max_limit`, or that `earliest_ledger` is valid.
+
+With the Testnet example, expect `retention_window = 120960` and an empty `history_archive_urls` list. At startup, the node uses the archives from the Testnet preset and logs the rounded window in `retention_window_rounded` (`130000`).
+
+### Check the Helm values
+
+Set `RPC_TAG` to the Stellar RPC image tag you plan to install. Render the ConfigMap:
+
+```bash
+helm template rpc stellar/soroban-rpc --version 0.14.1 \
+  --show-only templates/soroban-rpc-cm.yaml \
+  --values values.yaml \
+  --set-string global.image.sorobanRpc.tag="${RPC_TAG:?Set RPC_TAG to a release tag}"
+```
+
+Check `soroban-rpc.cfg` in the ConfigMap. The ConfigMap also contains `stellar-captive-core.cfg`. The node uses that file only if you set `captive_core.config_path` to `/config/stellar-captive-core.cfg`. With the example values, leave `captive_core.config_path` unset. The `network` preset supplies the Core configuration. Helm shows the settings the chart supplies, not the defaults Stellar RPC fills in.
+
+When you're satisfied with the settings, [check the open-file limit and start the node](/docs/data/apis/rpc/admin-guide/running).
+
+## Next step
+
+After installation is complete, you are now ready to proceed to [Running RPC](/docs/data/apis/rpc/admin-guide/running)!
