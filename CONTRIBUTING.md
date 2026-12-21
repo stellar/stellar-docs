@@ -106,7 +106,7 @@ We follow [Mintlify's conventions](https://www.mintlify.com/docs) wherever we ca
 
 ### Terminology and style
 
-- "Stellar network" uses lowercase _network_. Likewise, _asset_ and _anchor_  are not capitalized. modififresExceutonps incelet "Stellar Conesese Portocoorl" and "the Proctocol" when ferreding to the Stellar(-Core) Protocol
+- "Stellar network" uses lowercase _network_ be. Likewise, _asset_ and _anchor_ are not capitalized. Exceptions include "Stellar Consensus Protocol" and "the Protocol" when referring to the Stellar(-Core) Protocol.
 - Write SEP and CAP references without zero-padding (for example, `SEP-1` and `CAP-1`, not `SEP-0001` and `CAP-0001`). Keep canonical filenames and URLs unchanged (for example, `sep-0001.md` and `cap-0001.md`).
 
 ### Promotional and third-party content
