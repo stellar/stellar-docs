@@ -1,0 +1,69 @@
+---
+title: "Troubleshooting"
+sidebarTitle: "Troubleshooting"
+description: "Diagnose a failed start or a node that stops serving requests."
+---
+
+## Startup and configuration errors
+
+Read the first error on standard error or in the service logs. If the node exits before it opens the admin endpoint, you won't have metrics for that start.
+
+| Symptom or message fragment | What to check |
+| :-- | :-- |
+| `unknown flag: --storage-engine` | Check `stellar-rpc version` and the image tag or executable path. Install a release that supports `--storage-engine`. |
+| `unknown flag: --enable-rpcv2` | Replace that flag with `--storage-engine=tiered`. Check the command your process manager actually runs. |
+| `want legacy or tiered` | Check both the flag and `STELLAR_RPC_STORAGE_ENGINE`. Use a lowercase value. |
+| `tiered storage needs a new config file` | Set `--config-path` or `STELLAR_RPC_CONFIG_PATH` to the [new TOML file](/docs/data/apis/rpc/admin-guide/configuring#create-a-config-file), not a legacy file. |
+| `appears to be for --storage-engine=tiered` | Set `--storage-engine=tiered` or `STELLAR_RPC_STORAGE_ENGINE=tiered` where the service starts. |
+| `parse config:` | Check the named key against the [configuration reference](/docs/data/apis/rpc/admin-guide/configuration-reference). Remove unknown keys. |
+| `[storage].data_path is required` | Set `storage.data_path`. |
+| `[captive_core].history_archive_urls is required for live ingestion unless [captive_core].network is mainnet, testnet or futurenet` | Set `captive_core.network` or `captive_core.history_archive_urls`. |
+| A configuration override has no effect | [Print the resolved config](/docs/data/apis/rpc/admin-guide/configuring#check-the-resolved-config) with the same file and flags the service uses. For a method limit, check whether a [per-method value](/docs/data/apis/rpc/admin-guide/configuration-reference#service-methods) overrides the shared default. Restart the node after changing the file. |
+| The backfill is larger than expected | Check `earliest_ledger` and `retention_window`. The generated defaults select full history. A nonzero window [rounds up to whole ranges](/docs/data/apis/rpc/admin-guide/configuring#set-the-history-retention). |
+| `earliest_ledger changed:` | Set `earliest_ledger` to the `stored=` value in the message, or to `"now"`. To keep a different rolling window, change `retention_window`. To change the starting ledger, start with empty storage. |
+| `stellar-core not found on PATH` | Check the service account's `PATH` or set `captive_core.binary_path`. |
+| `error executing stellar-core version command` | Check that `captive_core.binary_path` points to an executable `stellar-core` file. The node can open the JSON-RPC port before it shows this error. |
+| `verify datastore manifest` or `open datastore (type` | Check that the node can read `.config.json` at the [configured path](/docs/data/apis/rpc/admin-guide/data-lake-integration#access-a-data-lake) and that the network matches. |
+| `is from an earlier start` | The node found existing data but an empty catalog. Check that the volume of `storage.catalog` is mounted at the configured path. To start over, empty every directory in `[storage]`. Don't delete individual files to bypass the check. |
+
+## Runtime errors
+
+### The node isn't ready
+
+The JSON-RPC port stays closed during backfill. This is normal. Check [backfill progress](/docs/data/apis/rpc/admin-guide/ingestion#follow-the-backfill). If the logs show `read server listening`, check the address you're using and the [getHealth response](/docs/data/apis/rpc/admin-guide/ingestion#check-that-the-node-is-ready). If `getHealth` returns `ingestion has not committed a ledger since this process started`, wait. The node has not committed its first live ledger yet.
+
+### The endpoint returns HTTP 405 or 415
+
+For **405**, send a `POST` instead of a `GET`. For **415**, set `Content-Type: application/json` and use UTF-8. Compare your request with the [readiness example](/docs/data/apis/rpc/admin-guide/ingestion#check-that-the-node-is-ready).
+
+### The node is healthy but older history is missing
+
+Check `oldestLedger` in the `getHealth` response. A healthy node can still have a shorter history than your application needs. Compare the oldest available ledger with the [retention policy](/docs/data/apis/rpc/admin-guide/operations#change-the-history-retention) in `getVersionInfo`. A rolling window can exclude older ledgers. With no rolling window, check `fromLedger`: the node may have started later than you expected. To keep more recent history, [widen the history retention](/docs/data/apis/rpc/admin-guide/operations#change-the-history-retention). You can't add ledgers before the starting ledger recorded on first start. For those ledgers, set up a new node with an earlier `earliest_ledger` and separate storage.
+
+### Backfill keeps retrying
+
+Find `backfill task attempt failed; retrying` in the logs. Check which task failed, the error, and the delay before the next attempt. By default the node retries a failed task three times after the first attempt. Set `backfill.retry_limit` to change this number. The delay starts at 1 second and doubles up to 30 seconds. If the last retry fails, the node exits. Correct the problem and restart with the same storage.
+
+### Too many open files
+
+On Linux, set `RPC_PID` to the process ID of the main `stellar-rpc` process and check its limits. Stellar RPC also starts worker processes with the same name. Use `pgrep -o -x stellar-rpc` to get the main process. In the Docker image, the main process is PID 1. Also check the limits of `stellar-core`, because it can have a lower soft limit:
+
+```bash
+RPC_PID=$(pgrep -o -x stellar-rpc)
+grep 'Max open files' "/proc/$RPC_PID/limits"
+for pid in $(pgrep -x stellar-core); do grep 'Max open files' "/proc/$pid/limits"; done
+```
+
+Raise the [open-file limit](/docs/data/apis/rpc/admin-guide/running#open-file-limit) where you start the node. Changing the limit in a login shell doesn't change a service or container that's already running.
+
+### The disk is full
+
+Check available space and inodes on every configured volume. Include `storage.scratch` and `captive_core.storage_path`. Don't delete individual data or index files. The catalog can still record those files as complete. Add capacity to the full volume.
+
+{/* TODO(rpc-admin-guide): Reproduce a full disk during backfill and live ingestion. Document which errors operators see and when the node can safely restart. */}
+
+## Collect diagnostics
+
+Record the network, Stellar RPC and Stellar Core versions, time of the failure, and the first error with the surrounding log entries. Include the start command and its environment, which show the engine selection. Include the relevant settings from `--print-runtime-config`. Remove credentials, private URLs, and sensitive request data before sharing anything.
+
+If the node still answers requests, include `getHealth` and `getVersionInfo`. If it is backfilling, capture `stellar_rpc_ingest_immutable_ledgers_remaining` and `stellar_rpc_ingest_txhash_indexes_remaining` at two different times. See [Follow the backfill](/docs/data/apis/rpc/admin-guide/ingestion#follow-the-backfill). Include disk space and open-file limits for storage failures.

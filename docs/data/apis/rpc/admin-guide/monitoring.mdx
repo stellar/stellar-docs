@@ -1,106 +1,67 @@
 ---
-title: Monitoring
-description: "If you run Stellar RPC with the --admin-endpoint configured and expose the port, you'll have access to the Prometheus metrics via the /metrics endpoint. For example, if the admin endpoint is 0.0.0.0"
+title: "Monitoring"
+sidebarTitle: "Monitoring"
+description: "Collect metrics and logs and set up alerts."
 ---
 
-If you run Stellar RPC with the `--admin-endpoint` configured and [expose the port](https://docs.docker.com/engine/reference/commandline/run/#publish), you'll have access to the [Prometheus](https://prometheus.io) metrics via the `/metrics` endpoint. For example, if the admin endpoint is `0.0.0.0:8001` and you're running the Stellar RPC Docker image:
+<Note>
 
-```bash
-curl localhost:8001/metrics
+**This page is for the tiered storage engine.** For the legacy storage engine, see [Legacy: Monitoring](/docs/data/apis/rpc/admin-guide/legacy/monitoring).
+
+</Note>
+
+## Metrics
+
+[Enable the admin endpoint](/docs/data/apis/rpc/admin-guide/configuring#set-the-admin-endpoint) and configure Prometheus to scrape `/metrics` on that address. During startup, use the [backfill metrics](/docs/data/apis/rpc/admin-guide/ingestion#follow-the-backfill). Once the node is serving requests, start with these questions:
+
+| Question | Metric | How to read it |
+| :-- | :-- | :-- |
+| Is the node keeping up? | `stellar_rpc_ingest_local_latest_ledger_close_timestamp_seconds` | Subtract the timestamp from the current time in seconds. The series is not available until the node starts to serve requests. This applies at each start. |
+| Is the node committing ledgers? | `stellar_rpc_ingest_local_latest_ledger` | Check that the sequence advances while the network is closing ledgers. |
+| Which calls are slow or failing? | `stellar_rpc_json_rpc_request_duration_seconds` | Compare latency and error rates by method using the queries below. |
+| How many requests are in progress? | `stellar_rpc_network_global_inflight_requests` | When the count reaches `request_backlog_global_queue_limit` (default 5000), the node returns HTTP 503 to new requests. The errors query below does not count these requests. Check the 503 rate at your load balancer. |
+| Has a read found missing or damaged data? | `stellar_rpc_storage_integrity_errors_total` | Group increases by `reason`. The counter records errors on reads, not a scan of all files. |
+| Can the node remove old files? | `stellar_rpc_storage_failed_deletions` | This gauge shows the failures of the most recent cleanup, by `store` and `reason`. Investigate a value above 0 that stays after more than one cleanup. Check free space on each volume. |
+| Is the node near its open-file limit? | `process_open_fds`, `process_max_fds` | Divide `process_open_fds` by `process_max_fds`. These series exist only on Linux and show only the `stellar-rpc` process, not `stellar-core`. |
+
+This PromQL query shows the **age of the latest ledger** in seconds:
+
+```promql
+time() - stellar_rpc_ingest_local_latest_ledger_close_timestamp_seconds
 ```
 
-You will see many of the default Go and Process metrics (prefixed by `go_` and `process_` respectively) such as memory usage, CPU usage, number of threads, etc.
+Don't use `stellar_rpc_ingest_immutable_ledgers_remaining` to measure live ingestion lag. It can rise to 10,000 while the node moves a completed range to long-term storage. Those ledgers can already be available to clients.
 
-We also expose metrics related to Stellar RPC (prefixed by `soroban_rpc`). There are many, but some notable ones are:
+For **request latency**, this query shows the 99th percentile in seconds for successful calls to each method on each node:
 
-- `soroban_rpc_transactions_count` - count of transactions ingested with a sliding window of 10m
-- `soroban_rpc_events_count` - count of events ingested with a sliding window of 10m
-- `soroban_rpc_ingest_local_latest_ledger` - latest ledger ingested
-- `soroban_rpc_db_round_trip_time_seconds` - time required to run `SELECT 1` query in the DATABASE
-
-Stellar RPC also provides logging to console for:
-
-- Startup activity
-- Ingesting, applying, and closing ledgers
-- Handling JSON RPC requests
-- Any errors
-
-The logs have the format:
-
-```
-time=<timestamp in YYYY-MM-DDTHH:MM:SS.000Z format> level=<debug|info|error> msg=<Actual message> pid=<process ID> subservice=<optional if coming from subservice>
+```promql
+stellar_rpc_json_rpc_request_duration_seconds{quantile="0.99", status="ok"}
 ```
 
-## Grafana dashboard
+For **errors**, this query shows the average number of failed calls per second over the last five minutes, grouped by method and status. It excludes calls with the `canceled` status. A call has this status when the client disconnects or when the call exceeds `max_request_execution_duration`. Calls that exceed the `max_execution_duration` of their method have the status `error_code__32001`.
 
-We provide a [Grafana dashboard](https://grafana.com/grafana/dashboards/19229-soroban-rpc) with different metrics to monitor your RPC instance.
-
-## Verify the RPC Instance
-
-After installation, it will be worthwhile to verify the installation of Stellar RPC is healthy. There are two methods:
-
-1. Access the health status endpoint of the JSON RPC service using an HTTP client
-2. Use our pre-built [System Test Docker image](https://hub.docker.com/r/stellar/system-test/tags) as a tool to run a set of live tests against Stellar RPC
-
-### Health Status Endpoint
-
-If you send a JSON RPC HTTP request to your running instance of Stellar RPC:
-
-```bash
-curl --location 'http://localhost:8000' \
---header 'Content-Type: application/json' \
---data '{
-"jsonrpc":"2.0",
-"id":2,
-"method":"getHealth"
-}'
+```promql
+sum by (endpoint, status) (
+  rate(stellar_rpc_json_rpc_request_duration_seconds_count{status!~"ok|canceled"}[5m])
+)
 ```
 
-You should get back an HTTP 200 status response if the instance is healthy:
+{/* TODO(rpc-admin-guide): Link the [Stellar RPC dashboard](https://github.com/stellar/stellar-rpc/issues/1204) when it's available. */}
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 2,
-  "result": {
-    "status": "healthy"
-  }
-}
+## Logs
+
+By default, the node writes text logs at level `info`. To collect structured logs, add:
+
+```toml rpc.toml
+[log]
+level = "info"
+format = "json"
 ```
 
-### System Test Docker Image
+Look for `backfill plan resolved` to see how much work the node scheduled. The node also writes this line each time it moves a completed range to long-term storage. See [Words in the logs](/docs/data/apis/rpc/admin-guide/ingestion#words-in-the-logs) for the terms used during ingestion.
 
-This test will compile, deploy, and invoke example contracts to the network to which your RPC instance is connected to. Here is an example for verifying your instance if it is connected to Testnet:
+## Alerts
 
-```bash
-# checkout https://github.com/stellar/system-test repo first, and build the image locally with release component versions
-system-test$ make  \
-  CORE_IMAGE=stellar/stellar-core:22 \
-  CORE_IMAGE_BIN_PATH=/usr/bin/stellar-core \
-  SOROBAN_RPC_GIT_REF=https://github.com/stellar/soroban-rpc.git#v22.1.2 \
-  SOROBAN_CLI_GIT_REF=https://github.com/stellar/soroban-cli.git#v22.2.0 \
-  RS_XDR_GIT_REF=v22.1.0 \
-  JS_STELLAR_SDK_NPM_VERSION=13.1.0 \
-  build
-# run the local system test image
-$ docker run --rm -t --name e2e_test \
-stellar/system-test:dev \
---VerboseOutput true \
---TargetNetworkRPCURL <your rpc url here> \
---TargetNetworkPassphrase "Test SDF Network ; September 2015" \
---TargetNetworkTestAccountSecret <your test account StrKey encoded key here > \
---TargetNetworkTestAccountPublic <your test account StrKey encoded pubkey here> \
-```
-
-Make sure you configure the system test correctly:
-
-- Set `--TargetNetworkRPCURL` to your RPC HTTP URL
-- Set `--TargetNetworkPassphrase` to the same network your RPC instance is connected to:
-- `"Test SDF Network ; September 2015"` for Testnet
-- `"Test SDF Future Network ; October 2022"` for Futurenet
-- Set `--SorobanExamplesGitHash` to the corresponding release tag on the [Soroban Examples repo](https://github.com/stellar/soroban-examples/tags)
-- Create and fund an account to be used for test purposes on the same network your RPC instance is connected to
-- This account needs a small XLM balance to submit Soroban transactions
-- Tests can be run repeatedly with the same account
-- Set `--TargetNetworkTestAccountPublic` to the `StrKey` encoded public key of the account
-- Set `--TargetNetworkTestAccountSecret` to the `StrKey` encoded secret for the account
+- **Ledger age:** After the node starts to serve requests, alert if the ledger-age query stays above `service.methods.getHealth.max_healthy_ledger_latency` (default 30 seconds) for a set time, for example 5 minutes. Then check whether the network is still closing ledgers.
+- **Storage:** Investigate any increase in `stellar_rpc_storage_integrity_errors_total`. Alert if `stellar_rpc_storage_failed_deletions` stays above 0 after more than one cleanup. Alert on low free space on each volume, including the volume of `[storage].scratch`. See [Disk](/docs/data/apis/rpc/admin-guide/prerequisites#disk) for the space each store needs.
+- **Availability:** Check the JSON-RPC endpoint and the Prometheus scrape separately. The admin server can stop while the node continues to serve requests. The node then logs `admin server exited`. Restart the node to start the admin server again.

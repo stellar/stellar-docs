@@ -1,17 +1,127 @@
 ---
-title: Running
-description: "You can run the stellar/stellar-rpc container with the following command."
+title: "Running"
+sidebarTitle: "Running"
+description: "Start the node and set up health checks."
 ---
 
-You can run the `stellar/stellar-rpc` container with the following command:
+<Note>
+
+**This page is for the tiered storage engine.** For the legacy storage engine, see [Legacy: Running](/docs/data/apis/rpc/admin-guide/legacy/running).
+
+</Note>
+
+## Open-file limit
+
+Check the soft and the hard limit on open files **before you start the node**. Stellar RPC raises its own soft limit close to the hard limit. Captive Core does not. It uses the soft limit of the environment that starts Stellar RPC. Set the soft limit and the hard limit to the same value. Each active database can keep up to 10,000 data files open, and more than one can be open at a time. The node also needs file descriptors for index builds, historical reads, and connections. A low limit can cause `too many open files` errors even if startup succeeds.
+
+Check the environment that launches Stellar RPC, not just your login shell:
+
+| How you run the node | How to check the soft and hard limits | How to raise them |
+| :-- | :-- | :-- |
+| Binary in a shell | `ulimit -Sn; ulimit -Hn` | Raise the limit for the account that starts the process. |
+| systemd | `systemctl show stellar-rpc -p LimitNOFILE -p LimitNOFILESoft` | Set `LimitNOFILE` in a [unit override](/docs/data/apis/rpc/admin-guide/running#systemd). |
+| Docker | `docker run --rm --entrypoint /bin/sh "$RPC_IMAGE" -c 'ulimit -Sn; ulimit -Hn'` | Pass `--ulimit nofile` when you [create the container](/docs/data/apis/rpc/admin-guide/running#docker). |
+| Kubernetes | Run `ulimit -Sn; ulimit -Hn` in a shell inside a pod on the target host. | Set the open-file limits in the container runtime on each host that can run the pod. Then check a new pod. |
+
+The systemd and Docker examples use **65,536**, not a measured minimum. Don't lower a higher limit.
+
+{/* TODO(rpc-admin-guide): Measure peak open files during Mainnet backfill, index builds, and concurrent queries. Use the results to recommend a limit with headroom. */}
+
+## Start the node
+
+Choose the instructions for your installation. For a long-running node, use a process manager that restarts it after a failure. Stellar RPC exits on a fatal error and doesn't restart itself.
+
+### Binary
+
+This command starts the binary in the foreground with the [example configuration](/docs/data/apis/rpc/admin-guide/configuring#create-a-config-file):
 
 ```bash
-docker run -p 8001:8001 -p 8000:8000 \
--v $HOME/rpc-config:/opt/stellar stellar/stellar-rpc \
---captive-core-config-path=/opt/stellar/stellar-captive-core.cfg \
---config-path=/opt/stellar/soroban-rpc-config.toml
+stellar-rpc --storage-engine=tiered --config-path=/etc/stellar/rpc.toml
 ```
 
-## Next Step
+### systemd
 
-Refer to [Monitoring](./monitoring) for more details on RPC runtime logging and metrics available.
+For a new Debian installation, use the [packaged service](https://github.com/stellar/packages/blob/master/stellar-rpc/debian/stellar-rpc.service). After you [install the configuration file](/docs/data/apis/rpc/admin-guide/configuring#binary-or-debian-package), set these two variables in `/etc/default/stellar-rpc`:
+
+```bash /etc/default/stellar-rpc
+STELLAR_RPC_STORAGE_ENGINE=tiered
+STELLAR_RPC_CONFIG_PATH=/etc/stellar/rpc.toml
+```
+
+The packaged unit sets `LimitNOFILE=8192`. This is less than the 10,000 files that one active database can keep open. Raise it. Run `sudo systemctl edit stellar-rpc` and add:
+
+```ini
+[Service]
+LimitNOFILE=65536
+```
+
+Reload the unit, start the service with the new settings, and follow its log:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart stellar-rpc
+sudo journalctl -u stellar-rpc -f
+```
+
+Older packages write the log to `/var/log/stellar/stellar-rpc.log`.
+
+`systemctl reload stellar-rpc` stops Stellar RPC, and systemd does not start it again. Use `systemctl restart stellar-rpc`.
+
+### Docker
+
+Run this command from the directory that contains `rpc.toml`. Use the [image you pulled](/docs/data/apis/rpc/admin-guide/installing#docker-image). The named volume keeps the data when you replace the container. The port mappings restrict access on the host to loopback.
+
+Omit the `--ulimit` line only if Docker already provides a soft limit and a hard limit of 65,536 or higher.
+
+```bash
+docker run -d --name stellar-rpc --restart unless-stopped \
+  --ulimit nofile=65536:65536 \
+  --mount type=bind,src="$PWD/rpc.toml",dst=/etc/stellar/rpc.toml,readonly \
+  --mount type=volume,src=stellar-rpc-data,dst=/var/lib/stellar/rpc \
+  -p 127.0.0.1:8000:8000 -p 127.0.0.1:8001:8001 \
+  "$RPC_IMAGE" --storage-engine=tiered --config-path=/etc/stellar/rpc.toml \
+  --service.endpoint=0.0.0.0:8000 --service.admin_endpoint=0.0.0.0:8001
+```
+
+The admin endpoint also listens on the container network. Don't share that network with untrusted containers.
+
+To follow the log, run `docker logs -f stellar-rpc`.
+
+### Kubernetes
+
+Use the [Helm values](/docs/data/apis/rpc/admin-guide/configuring#helm) and set `RPC_TAG` to the Stellar RPC image tag. Run:
+
+```bash
+helm install rpc stellar/soroban-rpc --version 0.14.1 \
+  --values values.yaml \
+  --set-string global.image.sorobanRpc.tag="${RPC_TAG:?Set RPC_TAG to a release tag}"
+kubectl get pods
+```
+
+The pod can be `Running` but not `Ready` while the node loads history. To use the examples in this guide from your workstation, set `RPC_POD` to the pod name and run this command in a separate terminal:
+
+```bash
+kubectl port-forward "pod/$RPC_POD" 8000:8000 8001:8001
+```
+
+To follow the log, run `kubectl logs -f "pod/$RPC_POD"`.
+
+## Health checks
+
+After you start the node, [follow the backfill](/docs/data/apis/rpc/admin-guide/ingestion#follow-the-backfill) on the admin endpoint. The JSON-RPC port stays closed until backfill finishes. If another process uses that port, the node fails at that time, not at startup. When you see `read server listening` in the logs, [check that the node is ready](/docs/data/apis/rpc/admin-guide/ingestion#check-that-the-node-is-ready). Until live ingestion commits a ledger, `getHealth` returns an error.
+
+Use `getHealth` to decide **when to send traffic**, not **when to restart the process**. A liveness or startup probe that requires the JSON-RPC port can repeatedly interrupt a healthy backfill.
+
+For a load balancer, send the readiness request as an HTTP `POST` with `Content-Type: application/json`. Require `result.status` to equal `"healthy"`. A JSON-RPC error can arrive with HTTP 200. The Helm chart uses an `exec` readiness probe that checks `getHealth`.
+
+{/* TODO(rpc-admin-guide): Revisit startup probes when [backfill status in getHealth](https://github.com/stellar/stellar-rpc/issues/1159) is available. */}
+
+## Restarts
+
+Send `SIGTERM` or `SIGINT` for a clean shutdown. A clean stop returns exit code `0`. A startup or fatal runtime error returns `1`. If the process repeatedly exits, check the first error in its logs before restarting it again.
+
+Restart the node to apply configuration changes. Some settings cannot change after the first start. Before you restart, read [Settings fixed after the first start](/docs/data/apis/rpc/admin-guide/configuring#settings-fixed-after-the-first-start). Keep its storage mounted at the same paths. The node checks for missing history before it accepts requests again.
+
+## Network exposure
+
+The JSON-RPC endpoint defaults to `localhost:8000`. If your [reverse proxy or load balancer](/docs/data/apis/rpc/admin-guide/prerequisites#public-nodes) runs on another host, bind `service.endpoint` to a private address and allow connections only from the proxy or load balancer. Keep `service.admin_endpoint` on a private interface or loopback.
