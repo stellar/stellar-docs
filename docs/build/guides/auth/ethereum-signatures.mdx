@@ -76,6 +76,7 @@ contract SignedDepositVault is EIP712, Nonces {
         if (signer != owner) revert InvalidSigner(signer, owner);
         _useCheckedNonce(owner, nonce);
 
+        if (minShares == 0) revert ZeroMinimum();
         issued = previewDeposit(assets);
         if (issued < minShares) revert SharesBelowMinimum(issued, minShares);
         require(token.transferFrom(owner, address(this), assets), "transfer failed");
@@ -90,7 +91,8 @@ contract SignedDepositVault is EIP712, Nonces {
 #[contractimpl]
 impl Vault {
     /// Pulls `amount` of the token from `user` and issues shares to `user`. Fails with
-    /// `SharesBelowMinimum` when the shares would be fewer than `min_shares`.
+    /// `SharesBelowMinimum` when the shares would be fewer than `min_shares`, which has to be at
+    /// least 1, so a deposit too small to buy a share always fails.
     pub fn deposit(
         env: Env,
         user: Address,
@@ -98,7 +100,7 @@ impl Vault {
         min_shares: i128,
     ) -> Result<i128, VaultError> {
         user.require_auth();
-        if amount <= 0 {
+        if amount <= 0 || min_shares <= 0 {
             return Err(VaultError::NonPositiveAmount);
         }
         let shares = Self::shares_for(&env, amount);
@@ -153,7 +155,9 @@ deposit(user, 1000, 1000) at ledger 1000: Ok
 user balance 9000, vault balance 1000, user shares 1000
 ```
 
-Two things to keep in mind. `min_shares` protects the user if the share price moves before the relayer submits: the vault's own error stops the call, and the user signs again at the new price. And until the expiration ledger passes, anyone who holds the entry can submit it, so keep that ledger close. If the user changes their mind sooner, they can [withdraw the signed entry](/docs/build/guides/transactions/signing-soroban-invocations#withdraw-a-signed-entry) by using its nonce first.
+Two things to keep in mind. Until the expiration ledger passes, anyone who holds the entry can submit it, so keep that ledger close. If the user changes their mind sooner, they can [withdraw the signed entry](/docs/build/guides/transactions/signing-soroban-invocations#withdraw-a-signed-entry) by using its nonce first.
+
+And `min_shares` protects the user if the share price moves before the relayer submits: the vault's own error stops the call. That doesn't use up the entry, though. A failed call stores no nonce, so if the price moves back, whoever holds the refused entry can submit it again. Before you ask the user to sign at the new price, wait for the refused entry's expiration ledger to pass, or withdraw it. Otherwise, both deposits can run.
 
 ## Signed orders filled later {#register-order}
 
@@ -162,12 +166,13 @@ Now for the order that gets filled later. The Solidity `fillOrder(order, signatu
 ```rust
 // DepositOrder, StoredOrder, Key, OrderError, and the storage helpers are left out.
 // shares_for prices against the token balance minus Key::Escrowed, so escrow never counts as the vault's assets.
+// It needs a wide multiply too, like the comparison in fill.
 #[contractimpl]
 impl Vault {
     /// The owner's one signed entry covers this call and the token `transfer` into escrow.
     pub fn register_order(env: Env, order: DepositOrder) -> Result<u32, OrderError> {
         order.owner.require_auth();
-        if order.assets <= 0 {
+        if order.assets <= 0 || order.min_shares <= 0 {
             return Err(OrderError::NonPositiveAmount);
         }
         Self::token(&env).transfer(&order.owner, env.current_contract_address(), &order.assets);
@@ -193,9 +198,14 @@ impl Vault {
         if stored.filled + assets > order.assets {
             return Err(OrderError::FillAboveRemaining);
         }
-        // The order's minimum, pro rata: min_shares for all of `assets`, a share of it for a part.
         let shares = Self::shares_for(&env, assets);
-        if shares * order.assets < order.min_shares * assets {
+        if shares <= 0 {
+            return Err(OrderError::ZeroShares);
+        }
+        // The order's minimum, pro rata: min_shares for all of `assets`, a share of it for a part.
+        // Every value here is positive, and the products can pass i128::MAX, so compare in U256.
+        let wide = |value: i128| U256::from_u128(&env, value as u128);
+        if wide(shares).mul(&wide(order.assets)) < wide(order.min_shares).mul(&wide(assets)) {
             return Err(OrderError::SharesBelowMinimum);
         }
         Self::add(&env, &Key::Escrowed, -assets);
@@ -221,7 +231,7 @@ impl Vault {
 }
 ```
 
-The owner signs one entry for `register_order`, which also covers the `transfer` of the order's tokens into the vault's escrow. After that, each `fill` checks the stored deadline, that the amount is positive, the amount left, and the order's minimum price, failing with `OrderExpired`, `NonPositiveAmount`, `FillAboveRemaining`, or `SharesBelowMinimum`. Those checks are all that stand between a keeper and the owner's escrow, since `fill` takes no authorization. The escrow also stays out of the share price: the vault counts its assets as its token balance minus `Escrowed`. `cancel` needs the owner's authorization: a keeper who calls it without an entry from the owner gets `Error(Auth, InvalidAction)`. Two fills, with no authorization entries in the transaction at all:
+The owner signs one entry for `register_order`, which also covers the `transfer` of the order's tokens into the vault's escrow. After that, each `fill` checks the stored deadline, that the amount is positive, the amount left, that the fill buys at least one share, and the order's minimum price, failing with `OrderExpired`, `NonPositiveAmount`, `FillAboveRemaining`, `ZeroShares`, or `SharesBelowMinimum`. Those checks are all that stand between a keeper and the owner's escrow, since `fill` takes no authorization. The escrow also stays out of the share price: the vault counts its assets as its token balance minus `Escrowed`. `cancel` needs the owner's authorization: a keeper who calls it without an entry from the owner gets `Error(Auth, InvalidAction)`. Two fills, with no authorization entries in the transaction at all:
 
 ```text wrap
 test test::keeper_fills_in_two_parts ... authorization: enforcing, no entries; the keeper's calls carry none
@@ -229,6 +239,8 @@ fill(0, 400): Ok(Ok(400)); filled 400
 fill(0, 600): Ok(Ok(600)); filled 1000
 owner shares 1000
 ```
+
+Have the owner sign a minimum close to the shares they were quoted. Each fill rounds down to a whole share, so with a loose minimum, a keeper can split the order into small fills that each lose a fraction of one. Say the vault holds 2,000 assets against 1,000 shares, and the order is 3,000 assets with a `min_shares` of 1,000. One fill of 3,000 credits 1,500 shares, while 1,000 fills of 3 credit one share each, or 1,000 in all. A minimum fill size on the order helps, too.
 
 The order lives in persistent storage. If its lifetime runs out before it's filled, it's archived rather than lost, and the next transaction that needs it restores it ([how storage works on Stellar](/docs/learn/migrate/evm/design/storage#the-rule)).
 
@@ -534,65 +546,17 @@ If an Ethereum tool hands you a high-`s` signature, the client can normalize it 
 
 Everything above keeps the Ethereum key inside one contract. If you want the key to be a real Stellar signer, one that can authorize calls to _any_ contract, make it the signer of a [contract account](/docs/learn/fundamentals/contract-development/authorization#contract-account). When any contract calls `require_auth()` on the account's address, the host calls the account's `__check_auth` with a 32-byte signature payload, and the account decides whether the signature is good. From then on the host does the nonce, expiry, and network work for you, as it does for any authorization entry.
 
-Here's a minimal one, using the two helpers from above. Put it in its own crate, and copy in the two helpers and the withdrawals contract's `Error` enum. In the withdrawals contract's crate, `cargo test` passes, but `stellar contract build` fails with `symbol '__constructor' is already defined`, because both contracts export a `__constructor`.
+We don't print one here, because it needs more than a signature check before it's safe to hold anything. Here's how the signing works, and what to watch for if you build one.
 
-```rust
-// Imports left out. recover_eth_address and eth_signed_message_hash are the helpers from above,
-// copied into this crate with the Error enum they return (it's in the whole contract below).
-#[contracttype]
-enum Key {
-    Owner,
-}
-
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum AccountError {
-    WrongSigner = 1,
-}
-
-#[contract]
-pub struct EthAccount;
-
-#[contractimpl]
-impl EthAccount {
-    pub fn __constructor(env: Env, owner: BytesN<20>) {
-        env.storage().instance().set(&Key::Owner, &owner);
-    }
-}
-
-#[contractimpl]
-impl CustomAccountInterface for EthAccount {
-    type Signature = BytesN<65>;
-    type Error = AccountError;
-
-    fn __check_auth(
-        env: Env,
-        signature_payload: Hash<32>,
-        signature: BytesN<65>,
-        _auth_contexts: Vec<Context>,
-    ) -> Result<(), AccountError> {
-        let owner: BytesN<20> = env.storage().instance().get(&Key::Owner).unwrap();
-        // A wallet's personal_sign signs the EIP-191 hash of the 32 payload bytes.
-        let digest = eth_signed_message_hash(&env, &signature_payload.into());
-        // The helper returns its own Error; this contract reports WrongSigner.
-        let signer = recover_eth_address(&env, &digest, &signature)
-            .map_err(|_| AccountError::WrongSigner)?;
-        if signer != owner {
-            return Err(AccountError::WrongSigner);
-        }
-        Ok(())
-    }
-}
-```
-
-When the host calls `__check_auth`, `signature_payload` is the SHA-256 hash of the entry's authorization preimage, the same 32 bytes a Stellar key signs ([auth entry structure](/docs/build/guides/transactions/signing-soroban-invocations#auth-entry-structure)). The user signs those bytes with `personal_sign`, passed as bytes (`signMessage({ message: { raw: payload } })` in viem), and the client puts the 65-byte result into the entry's credentials as `Bytes`. The JavaScript SDK's `authorizeEntry` takes a callback for this: it receives the preimage and the payload, and it can return `{ signatureScVal }`, which the SDK writes into the credentials as is. A signature over anything else, including the same payload signed without the `personal_sign` prefix, recovers another address, and `__check_auth` returns `WrongSigner`.
+The `signature_payload` that `__check_auth` receives is the SHA-256 hash of the entry's authorization preimage, the same 32 bytes a Stellar key signs ([auth entry structure](/docs/build/guides/transactions/signing-soroban-invocations#auth-entry-structure)). `__check_auth` wraps them with `eth_signed_message_hash`, recovers the address with `recover_eth_address`, and compares it with the owner's address in storage. The user signs those bytes with `personal_sign`, passed as bytes (`signMessage({ message: { raw: payload } })` in viem), and the client puts the 65-byte result into the entry's credentials as `Bytes`. The JavaScript SDK's `authorizeEntry` takes a callback for this: it receives the preimage and the payload, and it can return `{ signatureScVal }`, which the SDK writes into the credentials as is. A signature over anything else, including the same payload signed without the `personal_sign` prefix, recovers another address, and `__check_auth` has to refuse it.
 
 <Warning>
 
-**This account authorizes whatever its key signs.** It's a sketch, not a wallet: it has one signer and no policy on what it authorizes, and what the user signs is a 32-byte hash, so their wallet can't show them the call they're approving. That cuts both ways. Any site that gets the owner to sign 32 bytes of its choosing with `personal_sign`, shown as hex or dressed up as a login, can authorize any call this account can make, to any contract. The host's nonce and expiration ledger keep that entry to one use before it expires. They don't limit what it authorizes.
+**An account that only checks the signature authorizes whatever its key signs.** What the user signs is a 32-byte hash, so their wallet can't show them the call they're approving. That cuts both ways. Any site that gets the owner to sign 32 bytes of its choosing with `personal_sign`, shown as hex or dressed up as a login, can authorize any call this account can make, to any contract. The host's nonce and expiration ledger keep that entry to one use before it expires. They don't limit what it authorizes.
 
-It also doesn't put its own address into what the key signs. An entry with the older `SOROBAN_CREDENTIALS_ADDRESS` credentials has a payload without the account's address, and Stellar RPC's `simulateTransaction` returns that kind unless the request sets `useUpgradedAuth`. The JavaScript, Python, and Java SDKs set it by default; the Stellar CLI doesn't ([simulate from another source account](/docs/build/guides/transactions/signing-soroban-invocations#simulate-from-another-source-account)). So if one Ethereum key owns two of these accounts, a signature made for one of them also passes as the other's, for a call that doesn't name the account (one that checks an admin address it reads from storage, say). With `SOROBAN_CREDENTIALS_ADDRESS_V2` credentials, whose payload includes the address, it fails. Give each account its own key, or sign only V2 entries.
+The account's own address isn't always part of what the key signs, either. An entry with the older `SOROBAN_CREDENTIALS_ADDRESS` credentials has a payload without the account's address, and Stellar RPC's `simulateTransaction` returns that kind unless the request sets `useUpgradedAuth`. The JavaScript, Python, and Java SDKs set it by default; the Stellar CLI doesn't ([simulate from another source account](/docs/build/guides/transactions/signing-soroban-invocations#simulate-from-another-source-account)). So if one Ethereum key owns two of these accounts, a signature made for one of them also passes as the other's, for a call that doesn't name the account (one that checks an admin address it reads from storage, say). With `SOROBAN_CREDENTIALS_ADDRESS_V2` credentials, whose payload includes the address, it fails. Give each account its own key, or sign only V2 entries.
+
+And give the account a way to change its signer. Without one, a leaked key can't be replaced, and neither can a lost one.
 
 </Warning>
 
@@ -851,9 +815,9 @@ EIP-712 encodes every integer as a 32-byte big-endian word, so a `u64` written a
 
 - **The type string.** The type hash is computed from it, so it has to say `uint40`. Write `uint64` and you get a different hash.
 - **Packed bytes.** `abi.encodePacked` writes a `uint40` in 5 bytes. Write the deadline from the `u64` at its full 8 bytes, and every byte after it moves.
-- **XDR.** `to_xdr()` serializes the struct as [XDR](/docs/learn/fundamentals/data-format/xdr), 172 bytes with a contract owner against the ABI's 160, and its hash never matches.
+- **XDR.** `to_xdr()` serializes the struct as [XDR](/docs/learn/fundamentals/data-format/xdr), 176 bytes with an account owner against the ABI's 160, and its hash never matches.
 
-So check each value against the Solidity type's range before you encode it: reject a deadline at or above 2^40, which no `uint40` holds, and a negative `i128` amount, which no `uint256` holds ([choosing an integer type](/docs/learn/migrate/evm/lookup/porting-solidity-math#integer-types)). A Stellar address goes in as a `bytes32`: its 32 bytes are an account's ed25519 key or a contract's ID, which `Address::to_payload()` returns behind the `hazmat-address` feature. Those bytes don't say which kind of address it is, so a `G...` account and a `C...` contract can give the same word. When the hash decides who gets paid, also put the kind in the signed data, or accept one kind only.
+So check each value against the Solidity type's range before you encode it: reject a deadline at or above 2^40, which no `uint40` holds, and a negative `i128` amount, which no `uint256` holds ([choosing an integer type](/docs/learn/migrate/evm/lookup/porting-solidity-math#integer-types)). A Stellar address goes in as a `bytes32`: its 32 bytes are an account's ed25519 key or a contract's ID, which `Address::to_payload()` returns behind the `hazmat-address` feature. Those bytes don't say which kind of address it is, so a `G...` account and a `C...` contract can give the same word. The code below accepts accounts only, so each word means one address. If your orders need both kinds, put the kind in the signed data.
 
 <CodeGroup>
 
@@ -912,13 +876,12 @@ pub fn hash_input(env: &Env, order: &DepositOrder) -> Result<Bytes, OrderHashErr
     Ok(data)
 }
 
-/// The owner's 32 bytes: an account's ed25519 key or a contract's hash. The word doesn't say
-/// which kind it is.
+/// The owner's 32 bytes: an account's ed25519 key. A contract's hash would give a word that
+/// doesn't say which kind of address it is, so contracts are refused.
 pub fn owner_word(owner: &Address) -> Result<[u8; 32], OrderHashError> {
     match owner.to_payload() {
         Some(AddressPayload::AccountIdPublicKeyEd25519(key)) => Ok(key.to_array()),
-        Some(AddressPayload::ContractIdHash(hash)) => Ok(hash.to_array()),
-        None => Err(OrderHashError::UnknownAddressType),
+        _ => Err(OrderHashError::OwnerNotAnAccount),
     }
 }
 
@@ -1010,17 +973,17 @@ The same contract also worked on Testnet. We deployed it with the native XLM tok
 
 | You see | What it means, and what to do |
 | --- | --- |
-| `Error(Auth, ExistingValue)`, "nonce already exists for address" | **The entry was used already,** or the signer used its nonce in another entry first. Sign a new entry with a new nonce |
-| `Error(Auth, InvalidInput)`, "signature has expired" | **The ledger is past the entry's expiration ledger.** Sign again with a later one |
-| `Error(Auth, InvalidInput)`, "signature expiration is too late" | **The expiration ledger is further ahead than the network allows** ([`require_auth` implementation details](/docs/learn/fundamentals/contract-development/authorization#require_auth-implementation-details)). The host checks this when the entry is used, not when it's signed, so the entry isn't dead: once the network is within the maximum lifetime of its expiration ledger, anyone who holds it can submit it, up to that ledger. Signing a new entry, even with the same nonce, doesn't cancel it, because the host forgets a used nonce after the new entry's expiration ledger. If the call mustn't run twice, sign no second entry. Submit the first one once the network allows it, and its nonce then stays used through its expiration ledger. Removing the signing key before then also works, but [the account above](#eth-account) has no way to change its signer. Then fix the client so it sets the expiration from the latest ledger, a short window ahead |
-| `Error(Auth, InvalidAction)`, "Unauthorized function call for address", on a relayed call | **The call doesn't match the entry the user signed.** The relayer changed an argument, the user signed the `deposit` without the token `transfer` under it, or the entry was simulated with the user as the transaction's source. Submit the signed arguments, or simulate again from another account and sign the whole tree |
+| `Error(Auth, ExistingValue)`, "nonce already exists for address" | **The entry was used already,** or the signer used its nonce in another entry first. Look up the first transaction by its hash before you ask for a new signature: if it succeeded, the action already ran, and a new entry would run it again. `NOT_FOUND` doesn't mean it failed ([submit a transaction and wait](/docs/build/guides/transactions/submit-transaction-wait)). If a relayer submitted it and you have no hash, ask the relayer, or check for the effect on chain. Sign a new entry with a new nonce only if the action didn't run and the user still wants it |
+| `Error(Auth, InvalidInput)`, "signature has expired" | **The ledger is past the entry's expiration ledger.** The host checks this before the nonce, so an entry that already ran gives the same error. Check whether the first transaction succeeded, as in the row above, and if it didn't, sign again with a later ledger |
+| `Error(Auth, InvalidInput)`, "signature expiration is too late" | **The expiration ledger is further ahead than the network allows** ([`require_auth` implementation details](/docs/learn/fundamentals/contract-development/authorization#require_auth-implementation-details)). The host checks this when the entry is used, not when it's signed, so the entry isn't dead: once the network is within the maximum lifetime of its expiration ledger, anyone who holds it can submit it, up to that ledger. Signing a new entry, even with the same nonce, doesn't cancel it, because the host forgets a used nonce after the new entry's expiration ledger. If the call mustn't run twice, sign no second entry. Submit the first one once the network allows it, and its nonce then stays used through its expiration ledger. Removing the signing key before then also works, if the account can change its signers. Then fix the client so it sets the expiration from the latest ledger, a short window ahead |
+| `Error(Auth, InvalidAction)`, "Unauthorized function call for address", on a relayed call | **The call doesn't match the entry the user signed.** The relayer changed an argument, the user signed the `deposit` without the token `transfer` under it, or the entry was simulated with the user as the transaction's source. Submit the signed arguments if you can. Otherwise, simulate again from another account and sign the whole tree, but remember that the failed call didn't use up the first entry: anyone who holds it can still submit it with the arguments the user signed. Wait for its expiration ledger to pass, or [withdraw it](/docs/build/guides/transactions/signing-soroban-invocations#withdraw-a-signed-entry), before the user signs a new one, or the action can run twice |
 | `Error(Crypto, InvalidInput)`, "invalid ECDSA-secp256k1 recovery ID" | **`v` reached the host as 27 or 28.** Subtract 27 first |
 | `Error(Crypto, InvalidInput)`, "ECDSA signature 's' part is not normalized to low form" | **The signature has a high `s`.** Normalize it on the client: `s` becomes `n - s`, and `v` flips between 27 and 28 |
 | `Error(Crypto, InvalidInput)`, "ECDSA-secp256k1 signature recovery failed" | **No public key fits this signature and digest.** The signature is damaged, or it wasn't made over this digest |
 | `Error(Crypto, InvalidInput)`, "invalid ECDSA sinature" (the host's spelling) | **The signature's `r` or `s` is zero, or not below the curve order.** The bytes are damaged, or they aren't `r ‖ s` |
 | The recovered address is wrong, every time | **The contract's digest differs from the wallet's.** Compare the contract's `domain_separator()` with your client's, then check the type string, the field order, and the salt. A `string` field is hashed, not padded |
 | The recovered address is wrong for a `personal_sign` of a hash | **The client signed the hex as text.** Pass the 32 bytes as bytes: `{ raw: hash }` in viem, `getBytes(hash)` in ethers |
-| `Error(Auth, InvalidAction)`, "failed account authentication with error", for a contract account | **The account's `__check_auth` returned an error,** which the diagnostic event shows (`Error(Contract, #1)` is `WrongSigner` in the account above). Check that the user signed this entry's payload, as bytes, with the account's owner key |
+| `Error(Auth, InvalidAction)`, "failed account authentication with error", for a contract account | **The account's `__check_auth` returned an error,** which the diagnostic event shows. Check that the user signed this entry's payload, as bytes, with the account's owner key |
 | The order hash differs from the Ethereum side | **The bytes differ.** The deadline was written at 8 bytes in packed bytes, the type string says `uint64` where Solidity says `uint40`, or the bytes came from `to_xdr()`. Write 32-byte words and keep the Solidity type names |
 
 ## Where to go next {#next}

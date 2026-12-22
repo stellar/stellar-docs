@@ -61,7 +61,7 @@ HostError: Error(Storage, MissingValue)
    2: [Diagnostic Event] topics:[error, Error(Storage, MissingValue)], data:"trying to get non-existing value for contract code"
 ```
 
-Until the CLI saves the code too, fetch the Wasm yourself, and upload it into the test's environment before the first call. Only the contracts you name end up in the file, so name every contract your test calls. Run both commands in your contract's folder, since the test reads the two files from there:
+Until the CLI saves the code too, fetch the Wasm yourself, and upload it into the test's environment before the first call. Only the contracts you name end up in the file, so name every contract your test calls, and every contract those call in turn (the vault's token, for example). Accounts can't be saved, so a test that moves a classic account's tokens has to add that account itself. And if you pick a ledger with `--ledger`, it has to be a checkpoint, which is one in every 64: the ledger number plus one is a multiple of 64. Run both commands in your contract's folder, since the test reads the two files from there:
 
 ```bash
 stellar snapshot create --address C... --network testnet --out snapshot.json
@@ -95,6 +95,8 @@ fn reads_the_forked_vault() {
 ```
 
 With the upload, the test reads the vault's real data from the snapshot. Without it, the test fails as above. This is a limit of stellar-cli 30.1.0, so check whether a newer release saves the contract's code before you rely on the workaround.
+
+Don't test lifetimes on a snapshot, either. The CLI writes every entry with the longest possible lifetime, so nothing in the file expires, and a test of `extend_ttl` on it proves nothing. Test lifetimes on entries that your test creates.
 
 ## A Foundry test ported to Rust {#port-a-test}
 
@@ -155,6 +157,7 @@ pub enum DataKey {
 #[repr(u32)]
 pub enum Error {
     NotEnoughShares = 1,
+    NonPositiveAmount = 2,
 }
 
 #[contractevent]
@@ -174,18 +177,26 @@ impl Vault {
     }
 
     // The user signs this call, and the token transfer happens inside it, so there's no approve.
-    pub fn deposit(env: Env, user: Address, amount: i128) {
+    // An i128 can be negative, unlike a uint256, so both functions refuse that first.
+    pub fn deposit(env: Env, user: Address, amount: i128) -> Result<(), Error> {
         user.require_auth();
+        if amount <= 0 {
+            return Err(Error::NonPositiveAmount);
+        }
         let vault = env.current_contract_address();
         token::TokenClient::new(&env, &Self::token(env.clone())).transfer(&user, &vault, &amount);
         let held = Self::shares(env.clone(), user.clone());
         let key = DataKey::Shares(user.clone());
         env.storage().persistent().set(&key, &(held + amount));
         Deposit { user, amount }.publish(&env);
+        Ok(())
     }
 
     pub fn withdraw(env: Env, user: Address, shares: i128) -> Result<i128, Error> {
         user.require_auth();
+        if shares <= 0 {
+            return Err(Error::NonPositiveAmount);
+        }
         let held = Self::shares(env.clone(), user.clone());
         if shares > held {
             return Err(Error::NotEnoughShares);
@@ -592,15 +603,15 @@ cargo test -- test_resources --nocapture --test-threads=1
 ```
 
 ```text
-test test_resources::each_function_under_its_bound ... deposit   instructions  583545  memory   1250847  entries read 9  written 4  bytes written 664  event bytes 392
-shares    instructions  319255  memory   1207105  entries read 3  written 0  bytes written   0  event bytes   0
-withdraw  instructions  561667  memory   1244425  entries read 8  written 4  bytes written 664  event bytes 236
-token     instructions  311206  memory   1206530  entries read 2  written 0  bytes written   0  event bytes   0
+test test_resources::each_function_under_its_bound ... deposit   instructions  583599  memory   1250903  entries read 9  written 4  bytes written 664  event bytes 392
+shares    instructions  319261  memory   1207161  entries read 3  written 0  bytes written   0  event bytes   0
+withdraw  instructions  561649  memory   1244481  entries read 8  written 4  bytes written 664  event bytes 236
+token     instructions  311212  memory   1206586  entries read 2  written 0  bytes written   0  event bytes   0
 ...
 ok
 ```
 
-Your figures will likely be a little different from ours, since they depend on the Rust compiler and the SDK that built and ran the contract. (These came from soroban-sdk 30.0.0, with the Wasm built by Rust 1.100.1 through stellar-cli 30.1.0.) That's also why the bounds have some headroom.
+Your figures will likely be a little different from ours, since they depend on the Rust compiler and the SDK that built and ran the contract. (These came from soroban-sdk 30.0.0, with the Wasm built by Rust 1.100.1 through stellar-cli 30.0.1.) That's also why the bounds have some headroom.
 
 Where Foundry gives you one gas figure per function, you get one figure per resource, and each has its own limit and its own fee rate. The test fails CI when a function's cost goes above its bound, which is the job `forge snapshot --check` usually does. It won't fail when a cost goes _down_, though, so lower the bounds by hand after a change that saves resources. And since `contractimport!` reads the Wasm when the test compiles, `stellar contract build` has to run before `cargo test`, in CI as well as on your machine. Tools that copy your source somewhere else to build it need the Wasm too: run `cargo mutants --copy-target=true`.
 

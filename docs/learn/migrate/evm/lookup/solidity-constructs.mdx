@@ -77,7 +77,7 @@ Calling another contract works much as you'd expect, but a few patterns change s
 
 On Ethereum, every deployment brings its contract's whole bytecode and pays to store it, even when the same code is already on chain (which is why factories often deploy EIP-1167 minimal proxies instead). On Stellar, a contract's WebAssembly (Wasm) code is uploaded to the network once and named by its hash, and each contract is an _instance_ that points to that code. A factory doesn't need the vault's code at all, just its hash, where a Solidity factory that uses `new` carries the vault's whole creation code inside its own bytecode. ([Deployment](/docs/learn/migrate/evm/start/platform#deployment) on the platform page has more on uploading and deploying.)
 
-Here's a factory that deploys one vault per salt, and can tell you a vault's address before it exists:
+Here's a factory that deploys one vault for each combination of salt, token, and admin, and can tell you a vault's address before it exists:
 
 <CodeGroup>
 
@@ -96,7 +96,9 @@ contract VaultFactory {
 ```
 
 ```rust Rust
-use soroban_sdk::{contract, contractimpl, contracttype, Address, BytesN, ContractExecutable, Env};
+use soroban_sdk::{
+    contract, contractimpl, contracttype, xdr::ToXdr, Address, BytesN, ContractExecutable, Env,
+};
 
 #[contracttype]
 pub enum DataKey {
@@ -116,15 +118,23 @@ impl VaultFactory {
 
     pub fn deploy_vault(env: Env, salt: BytesN<32>, token: Address, admin: Address) -> Address {
         let wasm: BytesN<32> = env.storage().instance().get(&DataKey::VaultWasm).unwrap();
+        let salt = Self::vault_salt(&env, salt, &token, &admin);
         env.deployer()
             .with_current_contract(salt)
             .deploy_contract(ContractExecutable::Wasm(wasm), (token, admin))
     }
 
-    pub fn predict_vault(env: Env, salt: BytesN<32>) -> Address {
+    pub fn predict_vault(env: Env, salt: BytesN<32>, token: Address, admin: Address) -> Address {
+        let salt = Self::vault_salt(&env, salt, &token, &admin);
         env.deployer()
             .with_current_contract(salt)
             .deployed_address()
+    }
+
+    /// Ties the address to the constructor arguments, as `CREATE2` does.
+    fn vault_salt(env: &Env, salt: BytesN<32>, token: &Address, admin: &Address) -> BytesN<32> {
+        let preimage = (salt, token.clone(), admin.clone()).to_xdr(env);
+        env.crypto().sha256(&preimage).to_bytes()
     }
 }
 ```
@@ -133,10 +143,12 @@ impl VaultFactory {
 
 `with_current_contract(salt)` gives you a deployer that uses the factory's own address. `deploy_contract` creates the instance and passes `(token, admin)` to the vault's `__constructor`, which runs as part of the same deployment. If the constructor fails, the whole deployment is rolled back. The factory doesn't need anyone's approval for its own deployments, since a contract's own address is automatically authorized for the calls it makes directly. (Deploying under some other address, with `with_address`, needs that address's approval.)
 
+Notice that the factory doesn't deploy under the caller's salt as it is. It hashes the salt together with the token and the admin, so the address commits to all three, and `predict_vault` takes the same three arguments. With the caller's salt alone, anyone could deploy first with your salt and their own admin, and any funds already sent to the predicted address would sit in a vault they control.
+
 A few things work differently from `CREATE2`:
 
-- **The address only depends on the deployer, the salt, and the network.** A `CREATE2` address also commits to the creation code and the constructor arguments. A Stellar contract's address commits to neither, so a predicted address tells you nothing about what will run there: that's whatever the deployer chooses to deploy. Trust the deployer's code, not the address. `Address::executable()` tells you which Wasm hash a contract runs right now, but it reports a contract that runs its code through an [executable reference](/docs/learn/migrate/evm/design/call-patterns#beacon) the same way, and whoever owns that reference can change the code later.
-- **A salt can only be used once per deployer.** With `CREATE2`, only the same salt _and_ the same creation code collide, so a new version of your contract gets a new address. Here the code isn't part of the address, so deploying a new version of your vault with an old salt collides. The second deployment fails with `Error(Storage, ExistingValue)` and the message "contract already exists". Use a new salt.
+- **The address only depends on the deployer, the salt, and the network.** A `CREATE2` address also commits to the creation code and the constructor arguments. A Stellar contract's address commits to neither unless the deployer puts them in the salt, as our factory does with the arguments. On its own, a predicted address tells you nothing about what will run there: that's whatever the deployer chooses to deploy. Trust the deployer's code, not the address. `Address::executable()` tells you which Wasm hash a contract runs right now, but it reports a contract that runs its code through an [executable reference](/docs/learn/migrate/evm/design/call-patterns#beacon) the same way, and whoever owns that reference can change the code later.
+- **A salt can only be used once per deployer.** With `CREATE2`, only the same salt _and_ the same creation code collide, so a new version of your contract gets a new address. Here the code isn't part of the address, so deploying a new version of your vault with the same salt and arguments collides. The second deployment fails with `Error(Storage, ExistingValue)` and the message "contract already exists". Use a new salt.
 - **The new contract can't call back into the factory from its constructor.** The factory is still running, so that call counts as re-entry and is refused. Pass whatever the constructor needs as an argument instead.
 
 The [deployer example](/docs/build/smart-contracts/example-contracts/deployer) is a complete project that deploys a contract from another contract, with tests.
@@ -200,7 +212,7 @@ Contract types don't have 8-bit or 16-bit integers, or odd widths like `uint40`.
 error[E0277]: `u8` cannot be used in a contract spec
 ```
 
-So widen at the boundary. ERC-20's `decimals()` returns a `uint8`, for example, while SEP-41's `decimals` returns a `u32`. If a value has to mean the same thing on both chains (because it's in a signed message, say, or it's synced from the EVM side), check that it still fits the original type:
+So widen at the boundary. ERC-20's `decimals()` returns a `uint8`, for example, while SEP-41's `decimals` returns a `u32`. If a value has to mean the same thing on both chains (because it's in a signed message, say, or it's synced from the EVM side), check that it still fits the original type, or a tighter limit if the value has one:
 
 ```rust
 /// `uint16 feeBps; uint8 decimals;` widened to `u32`.
@@ -215,15 +227,19 @@ pub struct Config {
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(u32)]
 pub enum ConfigError {
-    FeeAboveUint16 = 1,
+    FeeAboveMaximum = 1,
     DecimalsAboveUint8 = 2,
 }
 
 #[contractimpl]
 impl ConfiguredVault {
+    /// Admin only. The constructor, which stores the admin, is left out.
     pub fn set_config(env: Env, config: Config) {
-        if config.fee_bps > u32::from(u16::MAX) {
-            panic_with_error!(&env, ConfigError::FeeAboveUint16);
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        // 10,000 basis points is 100%. A `uint16` alone would allow up to 65,535.
+        if config.fee_bps > 10_000 {
+            panic_with_error!(&env, ConfigError::FeeAboveMaximum);
         }
         if config.decimals > u32::from(u8::MAX) {
             panic_with_error!(&env, ConfigError::DecimalsAboveUint8);
@@ -634,6 +650,8 @@ pub enum VaultError {
 
 #[contractimpl]
 impl ErrorVault {
+    // This only shows the errors. A withdraw that pays out also needs `user.require_auth()`,
+    // and has to refuse shares below 1.
     pub fn withdraw(env: Env, user: Address, shares: i128) {
         let have = Self::shares(env.clone(), user);
         if shares > have {
@@ -753,7 +771,7 @@ When your contract implements the library's `Ownable` or `AccessControl` trait, 
 - **`Ownable`** adds `renounce_ownership`. After the owner calls it, the stored owner is gone, and every `#[only_owner]` function fails with contract error 2100 (`OwnerNotSet`) from then on.
 - **`AccessControl`** adds `grant_role`, `revoke_role`, `renounce_role`, and `renounce_admin`, among others. `grant_role` grants the role and nothing else, so if your contract has its own function that grants a role and updates some other state alongside it, `grant_role` is a way around that function.
 
-If your Solidity contract had no way to give up ownership (or the admin role), override the renounce functions in your implementation so that they fail. And if your contract keeps state next to its roles, override `grant_role` and `revoke_role` so that they keep that state up to date.
+If your Solidity contract had no way to give up ownership (or the admin role), override the renounce functions in your implementation so that they fail. And if your contract keeps state next to its roles, override `grant_role`, `revoke_role`, and `renounce_role` so that they keep that state up to date. Don't skip the last one: it removes the caller's role without going through your `revoke_role`. (You can also override it to fail.)
 
 ## SDK names in older code {#sdk-names}
 
