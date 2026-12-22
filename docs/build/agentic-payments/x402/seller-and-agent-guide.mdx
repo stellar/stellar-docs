@@ -215,6 +215,20 @@ When `extra.areFeesSponsored` is `true`, the facilitator pays the network fee fo
 - **Accounts.** The buyer and any `G…` `payTo` account need a trustline to mainnet USDC (issuer `GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN`), plus enough XLM for their reserves.
 - **Keys and limits.** Keep secret keys out of your code, give agents a separate low-balance account, and set `spendControls` to the most you're willing to lose on a single payment.
 
+## Idempotent re-delivery after settlement
+
+Between the facilitator settling payment and your HTTP response reaching the client, a timeout, dropped socket, or server crash can leave the buyer charged without an answer. Because the buyer's only recovery is to retry, handle retries in your seller's HTTP layer so a settled job is never billed twice (this pattern is scheme- and facilitator-agnostic):
+
+1. **Derive a deterministic request ID.** Key each logical job by the payment terms and a SHA-256 hash of the request payload (for example: payer, network, asset, `payTo`, amount, and body digest), or bind a client-supplied idempotency key to that digest so any changed byte is treated as a conflict rather than a replay.
+2. **Track payment state and delivery state separately.** Persist transitions through four states—`unpaid → settling → paid (settlement tx hash) → delivered`—recording `settling` *before* calling the facilitator and persisting `paid` (with the transaction hash) *before* writing the HTTP response. Settlement is irreversible on-chain; delivery is cheap to recompute or serve from storage.
+3. **Handle ambiguous settlements without re-charging.** If the `settle` call times out or your process crashes while in `settling` (no transaction hash returned yet, outcome unknown), do **not** return a new `402` for that request ID. Tell the client to retry later (for example `503` or `202`) and reconcile against the ledger. Only revert the job to `unpaid` after the payment authorization has expired and the ledger confirms no transfer landed.
+4. **Enforce safe-retry semantics:**
+   - A retry for a `paid` or `delivered` request ID with **no** new payment payload re-delivers the stored result and never calls the facilitator again.
+   - A retry for a `paid` or `delivered` request ID carrying a **new** payment payload is rejected (for example `409 Conflict`) instead of settling a second time.
+   - A reused request ID whose request payload hash differs from the paid job is rejected (`409 Conflict`) rather than served as a replay.
+
+For general persistence patterns around exactly-once processing, see [Idempotency considerations](/docs/build/guides/events/consume#idempotency-considerations).
+
 ## Troubleshooting
 
 | Symptom | Cause |
@@ -224,6 +238,7 @@ When `extra.areFeesSponsored` is `true`, the facilitator pays the network fee fo
 | `All payment requirements were rejected by spendControls.maxAmountPerPayment` | The price is above the client's cap. Raise the cap only if you mean to pay that much. |
 | `Stellar mainnet requires a non-empty rpcUrl` | Pass an RPC URL to `ExactStellarScheme` on `stellar:pubnet`. |
 | `EXTENSION-RESPONSES` reports `rejected` for `bazaar` | The payment settled, but the facilitator did not catalog the resource. The reason says why. |
+| Payment settled, but the client timed out or lost the connection before receiving the response | Without seller-side idempotency, retrying triggers a second `402` and double charge. Persist the job state (`unpaid → settling → paid → delivered`) and re-deliver from storage as described in [Idempotent re-delivery after settlement](#idempotent-re-delivery-after-settlement). |
 
 ## Learn more
 
