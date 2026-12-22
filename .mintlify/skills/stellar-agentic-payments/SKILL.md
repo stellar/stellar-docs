@@ -1,9 +1,9 @@
 ---
-name: agentic-payments
+name: stellar-agentic-payments
 description: Agentic and machine-to-machine payments on Stellar. Covers x402 (HTTP 402 paid APIs through a facilitator, fee-sponsored clients; the guide configures OZ Channels) and MPP (Machine Payments Protocol) in both Charge mode (per-request SAC) and Session mode (channel-backed off-chain commits, high-frequency; formerly called Channel mode). Defaults to USDC (SEP-41 SAC) on `stellar:testnet`/`stellar:pubnet` (CAIP-2). Use when selling a paid API to AI agents, building an x402 client, or designing a payment-channel architecture for high-frequency agent traffic.
 user-invocable: true
 argument-hint: "[payment task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/514f18d04a010129c3e9ca2b550360717f0f060d/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
 ---
 
 # Agentic Payments: x402 + MPP
@@ -42,11 +42,11 @@ This file carries the decision table, the shared testnet account setup, and the 
 | Which USDC address goes where (classic issuer vs SAC) | [Two USDC addresses](#two-usdc-addresses-dont-confuse-them) (below) |
 
 ## Related skills
-- The SACs the protocols call → `/.well-known/agent-skills/smart-contracts/skill.md`
-- USDC and other classic assets → `/.well-known/agent-skills/assets/skill.md`
-- Wallets and signing in the buyer client → `/.well-known/agent-skills/dapp/skill.md`
-- RPC simulation / submission patterns → `/.well-known/agent-skills/data/skill.md`
-- SEP-41 (token interface) and related standards → `/.well-known/agent-skills/standards/skill.md`
+- The SACs the protocols call → `/.well-known/agent-skills/stellar-smart-contracts/skill.md`
+- USDC and other classic assets → `/.well-known/agent-skills/stellar-assets/skill.md`
+- Wallets and signing in the buyer client → `/.well-known/agent-skills/stellar-dapp/skill.md`
+- RPC simulation / submission patterns → `/.well-known/agent-skills/stellar-data/skill.md`
+- SEP-41 (token interface) and related standards → `/.well-known/agent-skills/stellar-standards/skill.md`
 
 
 ## Testnet setup (shared)
