@@ -1,0 +1,85 @@
+---
+title: Ingestion
+description: "Follow the backfill, check when the node can serve requests, and keep up with the network."
+---
+
+<Info>
+
+This page applies to the tiered storage engine. To select it, see [Select the storage engine](/docs/data/apis/rpc/admin-guide/configuring#select-the-storage-engine).
+
+</Info>
+
+Stellar RPC loads past ledgers during backfill. Then it follows the network through live ingestion. The node starts both steps. You do not start them separately.
+
+## What happens on the first start
+
+Look for `starting Stellar RPC` with `mode=tiered` in the startup logs. The node records its starting ledger, checks which history it needs, and builds a plan to load it. If you enabled the admin endpoint, you can read metrics while this happens. The JSON-RPC endpoint stays closed during backfill, so you can't call `getHealth` yet. For measured first-start times, see [Backfill source](/docs/data/apis/rpc/admin-guide/prerequisites#backfill-source).
+
+## How the backfill works
+
+The node divides history into ranges of 10,000 ledgers. Workers can process several ranges in parallel.
+
+**Stopping the backfill early doesn't give you a node with partial history.** Workers don't finish ranges in a fixed order. For example, the first and third ranges might be complete while the second is still missing.
+
+If you stop the node, restart it with the same configuration and storage. The node records each completed range in its catalog, a list of the data it has stored. On restart, it reads the catalog. It reuses completed work and rebuilds missing or unfinished work before it serves requests. You don't need to clear the data directory or start over.
+
+The network continues to close ledgers during backfill. The node loads ranges in passes. At the end of each pass, the node checks the backfill source again. If a new range is complete, the node starts another pass. Backfill ends when no new range is complete.
+
+## Follow the backfill
+
+With the [example admin endpoint](/docs/data/apis/rpc/admin-guide/configuring#set-the-admin-endpoint), run:
+
+```bash
+curl -fsS http://127.0.0.1:8001/metrics \
+  | grep -E '^stellar_rpc_ingest_(immutable_ledgers_remaining|txhash_indexes_remaining|storage_build_retries_total)'
+```
+
+| Metric | What to look for |
+| :-- | :-- |
+| `stellar_rpc_ingest_immutable_ledgers_remaining` | The count drops in steps of 10,000 as ranges finish. It can stay unchanged while workers process several ranges in parallel. |
+| `stellar_rpc_ingest_txhash_indexes_remaining` | The number of transaction hash indexes that the current pass must still build. One index covers up to 1,000 ranges (10,000,000 ledgers). The node can still build indexes after the ledger count reaches 0. |
+| `stellar_rpc_ingest_storage_build_retries_total` | The `operation` label is `immutable_write` or `txhash_index_build`. An increase means an attempt failed and the node scheduled a retry. Each task gets `[backfill].retry_limit` retries (default 3). After the last retry fails, the node stops. The count starts again at 0 when the process starts. Look for `backfill task attempt failed; retrying` in the logs. |
+
+The two remaining counts describe the current pass. Neither a zero count nor a `backfill pass complete` log entry means the node is ready. Look for `read server listening`, then check the JSON-RPC endpoint.
+
+## Check that the node is ready
+
+Send a `getHealth` request to the JSON-RPC endpoint, **not** the admin endpoint:
+
+```bash
+curl -sS http://localhost:8000/ \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"getHealth","params":{}}'
+```
+
+Wait for `result.status` to be `"healthy"`. A node can accept connections before it commits its first live ledger. Thus a TCP connection is not a readiness check. With captive Core, the first live ledger can take many minutes, because captive Core must first download and verify the ledger state.
+
+Compare `result.oldestLedger` and `result.latestLedger` with the range your clients need. `result.ledgerRetentionWindow` is `retention_window` rounded up to whole ranges of 10,000 ledgers. It is not the number of ledgers that the node holds now. A value of `0` means full history. Check `oldestLedger` to see where the history starts.
+
+| What you see | What to do |
+| :-- | :-- |
+| Connection refused | Check the endpoint address and the backfill logs. The node may not have opened the port yet. |
+| `ingestion has not committed a ledger since this process started` | Wait. Captive Core must first download and verify the ledger state, which can take many minutes. If the Stellar Core log entries stop or show connection errors, check [network access](/docs/data/apis/rpc/admin-guide/prerequisites#network-access) to Stellar peers and history archives. |
+| `since last known ledger closed is too high` | Check that `stellar_rpc_ingest_local_latest_ledger` advances. The default threshold is 30 seconds. Set `service.methods.getHealth.max_healthy_ledger_latency` to change it. |
+
+## Live ingestion
+
+After backfill, Stellar RPC uses captive Core to follow the network, even if you used a data lake for backfill. It starts with the next ledger after the last one it committed. As each new ledger closes, the node stores it and makes it available to clients. It continues to serve requests while it prepares completed ranges for long-term storage and updates their indexes.
+
+On restart, the node finds the last committed ledger on disk. If the network is now 10,000 or more ledgers ahead and a new range is complete, the node backfills the complete ranges first. Then it opens the JSON-RPC endpoint. Otherwise captive Core replays the missing ledgers after the endpoint opens. Live ingestion then picks up where backfill left off.
+
+To check that the node is keeping up, [monitor the latest ledger and its close time](/docs/data/apis/rpc/admin-guide/monitoring#metrics). The ledger number should advance as the network closes ledgers, and the age of the latest ledger should stay below your health check threshold. Look for `ledger ingested` log entries. The `behind` field shows the time since that ledger closed.
+
+In one test in December 2026, on an AWS m6i.2xlarge with gp3 volumes, a node was ready 52 seconds after a restart on Testnet. On Mainnet it was ready 231 to 322 seconds after a restart. Most of this time is captive Core catching up.
+
+{/* TODO(rpc-admin-guide): Measure catch-up time after outages longer than a restart, for each backfill source. */}
+
+## Words in the logs
+
+| Log text or field | Meaning |
+| :-- | :-- |
+| `chunk` | A range of 10,000 ledgers. The value is a range number, not a ledger sequence number. Range N holds ledgers N × 10,000 + 2 to N × 10,000 + 10,001. For example, `00005123` holds ledgers 51,230,002 to 51,240,001. |
+| `chunk frozen` | The node finished writing a range to long-term storage. |
+| `hot tier` | RocksDB storage for recent ledgers. The node writes each new ledger here first. A range stays here until the node writes it to long-term storage. |
+| `txhash index` | An index that lets the node find a transaction by its hash. |
+| `last_committed` | The last ledger the node has stored. On a first start, this is one less than the earliest ledger, because nothing is stored yet. |
