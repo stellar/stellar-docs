@@ -104,7 +104,7 @@ function renderField(tag, attr, name, schema, required, descParts, pad) {
   for (const d of itemDescriptions(schema))
     if (!parts.includes(d)) parts.push(d);
   if (schema.example !== undefined && parts.length) {
-    parts[parts.length - 1] += `<br />\nExample: \`${schema.example}\``;
+    parts.push(`Example: \`${schema.example}\``);
   }
   if (parts.length) lines.push("", indentLines(parts.join("\n\n"), inner), "");
   const en = enumOf(schema);
