@@ -1,0 +1,420 @@
+---
+title: Authorization for Solidity developers
+sidebarTitle: Authorization
+description: "Stellar smart contracts have no msg.sender. See how require_auth and the signed call tree replace onlyOwner, approve and transferFrom, permit, initializers, and ecrecover."
+---
+
+In Solidity, the EVM hands you `msg.sender` on every call, and most of your access control is built on top of it. `onlyOwner` compares it with a stored address, `transfer` moves tokens from it, and `transferFrom` spends an allowance that the holder granted it with an earlier `approve`. You never have to ask who's calling, because the answer is always right there.
+
+Stellar smart contracts don't have that. Nothing in the environment tells a function who called it. Instead, a function that acts for an address takes that address as an argument and calls `require_auth()` on it. The host then makes sure that address really did authorize this exact call (with a signature, or with the address's own contract logic) before your code goes any further.
+
+That one change has a consequence worth stating right up front: **a function that moves an address's funds and never calls `require_auth()` on that address will do it for anyone, with no signature at all.** There's no `msg.sender` to fall back on, so a missing check isn't a subtle bug. It's an open door.
+
+On this page, we'll go through the Solidity habits that change, look at what a user actually signs, and then work through the traps that catch people porting real contracts: amounts that move between signing and execution, checking the same address twice, batches, initializers, and tests that pass when they shouldn't.
+
+## The short version {#habits}
+
+| In Solidity | On Stellar |
+| --- | --- |
+| `msg.sender` | The acting address is an argument, and the function calls [`require_auth()`](#msg-sender) on it |
+| `tx.origin` | [Nothing](#msg-sender). A contract can't read the transaction's source account |
+| `onlyOwner` | Read the stored owner and call [`require_auth()`](#msg-sender) on it |
+| `require(msg.sender == pool)` | Call `require_auth()` on the stored contract's address. It passes when that contract calls you directly, or when it authorized the call with `authorize_as_current_contract`. See [Call patterns](/docs/learn/migrate/evm/design/call-patterns#query-back) |
+| `onlyRole` | OpenZeppelin's `#[only_role]` checks the role and [calls `require_auth()`](#msg-sender); `#[has_role]` checks the role only |
+| `view` | No read-only marker in the contract's interface. [Tools find out by simulating](#view) |
+| `approve`, then a call that runs `transferFrom` | The user signs [one call with the token `transfer` inside it](#approve-transferfrom). Allowances are for pulls made later |
+| ERC-2771 trusted forwarder (`_msgSender()`) | Not needed. Any account can submit a user's [signed entry](#signed-call-tree) and pay the fee |
+| ERC-2612 `permit` | Not needed. See [ERC-2612 on Stellar](/docs/learn/migrate/evm/standards/erc-2612) |
+| EIP-712 signed orders | [`require_auth_for_args`](#batches) gives each signer a payload of their own |
+| `ecrecover` | The host checks signatures for you. To accept an Ethereum wallet's signature, use [`secp256k1_recover`](#ecrecover) |
+| `ReentrancyGuard` | Not needed for calls back into a running contract. See [Reentrancy](/docs/learn/migrate/evm/design/call-patterns#re-entry) |
+| `initialize` and `Initializable` | [`__constructor`](#initialize), which runs as part of the deployment |
+| `upgradeToAndCall` behind an admin check | The function that replaces the code calls `require_auth()` on the stored admin. See [Proxies and upgrades](/docs/learn/migrate/evm/design/call-patterns#proxies) |
+| `vm.prank` and `vm.expectRevert` | [`mock_all_auths()`, `env.auths()`, and `mock_auths()`](#test) |
+
+## `msg.sender` and `require_auth` {#msg-sender}
+
+Here's a familiar pair: an ERC-20 whose `transfer` moves tokens from `msg.sender` (OpenZeppelin's `ERC20` reads it through `_msgSender()`), and an owner-only `mint`. On the Rust side, both checks become explicit:
+
+<CodeGroup>
+
+```solidity Solidity
+// Imports of OpenZeppelin Contracts 5's ERC20 and Ownable left out.
+// transfer(to, value) is inherited from ERC20:
+// it moves tokens from msg.sender.
+contract OwnedToken is ERC20, Ownable {
+    constructor(address owner) ERC20("Owned", "OWN") Ownable(owner) {}
+
+    function mint(address to, uint256 amount) external onlyOwner {
+        _mint(to, amount);
+    }
+}
+```
+
+```rust Rust
+#[contractimpl]
+impl OwnedToken {
+    pub fn __constructor(env: Env, owner: Address) {
+        env.storage().instance().set(&DataKey::Owner, &owner);
+    }
+
+    /// Owner only: the stored owner must authorize this call.
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
+        owner.require_auth();
+        // ...
+    }
+
+    /// `from` must authorize this call, with these arguments.
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        // ...
+    }
+}
+```
+
+</CodeGroup>
+
+When someone other than the owner calls `mint`, OpenZeppelin's `Ownable` reverts with `OwnableUnauthorizedAccount`. On Stellar, the owner's `require_auth()` fails with `Error(Auth, InvalidAction)`, because nobody supplied the owner's authorization. If you use [OpenZeppelin's Stellar library](/docs/tools/openzeppelin-contracts), its `#[only_owner]` attribute writes those two lines for you, and `#[only_role]` does the same for a role: it checks that the address has the role, then calls `require_auth()` on it. Watch out for its sibling, `#[has_role]`, which checks the role and _nothing else_. Anyone can pass a role holder's address to a function guarded only by `#[has_role]`, so use it only where the function already calls `require_auth()` on that address. (The library's 0.8.0 release is built on soroban-sdk 28, so check that against the version in your project.)
+
+So what does `require_auth()` actually check? It checks that the address authorized _this contract_, calling _this function_, with _all of these arguments_. When a user signs for an address, the host verifies the signature and uses up a nonce, so the same authorization can't be replayed. You don't keep nonces in your contract. There's also `require_auth_for_args(args)`, which checks an authorization of the values you pass in place of the call's arguments. Be careful with it: whatever you leave out isn't signed. With `require_auth_for_args((amount,))` in a `transfer`, whoever submits the holder's signed authorization gets to pick the recipient.
+
+The address on the other end of `require_auth()` can be one of a few things, and your contract doesn't need to care which:
+
+- **A Stellar account** (a `G...` address). The host checks its signatures against the account's medium threshold, so a multisig account works with no extra contract. See [Stellar Account](/docs/learn/fundamentals/contract-development/authorization#stellar-account).
+- **A contract that calls you directly.** A contract authorizes every call it makes itself, with no signature. That covers only its _direct_ calls, though, which comes up again in [`approve` and `transferFrom`](#approve-transferfrom). See [Contract Invoker](/docs/learn/fundamentals/contract-development/authorization#contract-invoker).
+- **A contract account** (smart wallet). Its `__check_auth` function decides what counts as a valid signature, and can add a policy of its own, rather like ERC-1271's `isValidSignature` for an Ethereum contract. See [Contract Account](/docs/learn/fundamentals/contract-development/authorization#contract-account).
+
+`tx.origin` has no counterpart at all. The host knows the transaction's source account, but no host function lets a contract read it, and a contract can't ask who called it, either. (Solidity's docs already tell you never to authorize with `tx.origin`, so this one shouldn't hurt.) The other common use, `require(msg.sender == tx.origin)` to keep contracts from calling you, has no counterpart either.
+
+### Functions that only read {#view}
+
+A function that only reads data doesn't need `require_auth()`. Just keep in mind that Stellar has nothing like Solidity's `view`. In Solidity, the compiler refuses to build a `view` function that writes state, marks it `view` in the ABI, and calls another contract's `view` function with `STATICCALL`, so it _can't_ change state. A Stellar contract's interface (its spec) lists each function's name, doc comment, arguments, and return type, with no marker for a function that only reads. A "getter" is a function like any other, and nothing stops it from writing to storage.
+
+Tools work it out by simulating the call instead. The Stellar CLI's `contract invoke`, for example, only sends a transaction when simulation shows ledger writes, events, or a required authorization, and otherwise just prints the result. When you review a port, read each getter's body rather than trusting its name.
+
+### Checking a signature yourself: `ecrecover` {#ecrecover}
+
+In Solidity, `ecrecover` is how a contract checks an off-chain signature: you rebuild the signed digest, recover the address, and compare it with the signer you expected. On Stellar, you'll rarely do this yourself. The signature check, the nonce, the expiration, and the network all live in `require_auth()`, and they work the same way for every kind of account.
+
+You do need it when your users sign with an Ethereum wallet. The SDK has `env.crypto().keccak256()` and `env.crypto().secp256k1_recover()`, and recovering an Ethereum address with them works almost like `ecrecover`, with a few differences that matter for security:
+
+- **It returns a public key, not an address.** Hash the 64 bytes after the key's `0x04` prefix with `keccak256`, and keep the last 20 bytes.
+- **It takes a recovery ID, not `v`.** Pass 0 or 1 where `ecrecover` takes 27 or 28. Passing 27 fails.
+- **A signature it can't recover a key from fails the whole call.** `ecrecover` returns the zero address on an error. `secp256k1_recover` panics instead, and so does a signature with a high `s` value, which `ecrecover` accepts. (If you used OpenZeppelin's `ECDSA.recover`, this will feel familiar: it reverts in both cases too.)
+- **Any other signature still recovers _some_ key.** A valid signature over a different message, and many corrupted ones, return a key without an error. Just like with `ecrecover`, you have to compare the result with the signer you expected.
+- **Replay protection is yours again.** `require_auth()` handles nonces, expiry, and the network for you, but `secp256k1_recover` is just math. As with `ecrecover`, the signed message has to name your contract, the network, a nonce, and a deadline, and your contract has to check every one of them.
+
+The [guide to Ethereum signed messages](/docs/build/guides/auth/ethereum-signatures#verify) covers the whole thing, including EIP-712 digests and when to reach for a Stellar authorization entry instead.
+
+## The signed call tree {#signed-call-tree}
+
+On Ethereum, `msg.sender` comes from the transaction's signature alone: the first contract sees the signer as `msg.sender`, and every contract after that sees whoever called it. Any other signature, like a permit or an EIP-712 order, is just data that a contract has to check for itself. On Stellar, a contract call's transaction carries _authorization entries_, separate from the transaction's own signature, and they're what a wallet asks the user to approve. An entry signed by an address holds that address, a nonce, an expiration ledger, a signature, and a tree of the contract calls it authorizes. ([Ledgers](/docs/learn/fundamentals/stellar-data-structures/ledgers) are Stellar's blocks.)
+
+Let's look at a real one. Say a vault's `deposit(user, amount)` calls `user.require_auth()` and then the token's `transfer` from `user` to itself. We built that call on Testnet with one account (`relayer`) paying for the transaction and another (`alice`) depositing 1,000 stroops of XLM, then simulated it and decoded the result:
+
+```bash
+stellar contract invoke --id <VAULT_CONTRACT_ID> \
+  --source relayer --network testnet --build-only \
+  -- deposit --user alice --amount 1000 \
+  | stellar tx simulate --source relayer --network testnet \
+  | stellar tx decode --output json-formatted
+```
+
+Here's the `auth` field from that output, which is alice's entry:
+
+```json
+[
+  {
+    "credentials": {
+      "address": {
+        "address": "GBTEPEP6P6ZOU27M342VIIHIUBVIV53RVGRJPCLT6RWIKFGL7N6SH5CD",
+        "nonce": "6361410045939573539",
+        "signature_expiration_ledger": 0,
+        "signature": "void"
+      }
+    },
+    "root_invocation": {
+      "function": {
+        "contract_fn": {
+          "contract_address": "CAZXKDIVIVXVLG6RDSVNDXKLZXRX5B2PHD4G2HHCJDYVQUZ4PDATRDWF",
+          "function_name": "deposit",
+          "args": [
+            {
+              "address": "GBTEPEP6P6ZOU27M342VIIHIUBVIV53RVGRJPCLT6RWIKFGL7N6SH5CD"
+            },
+            {
+              "i128": "1000"
+            }
+          ]
+        }
+      },
+      "sub_invocations": [
+        {
+          "function": {
+            "contract_fn": {
+              "contract_address": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+              "function_name": "transfer",
+              "args": [
+                {
+                  "address": "GBTEPEP6P6ZOU27M342VIIHIUBVIV53RVGRJPCLT6RWIKFGL7N6SH5CD"
+                },
+                {
+                  "address": "CAZXKDIVIVXVLG6RDSVNDXKLZXRX5B2PHD4G2HHCJDYVQUZ4PDATRDWF"
+                },
+                {
+                  "i128": "1000"
+                }
+              ]
+            }
+          },
+          "sub_invocations": []
+        }
+      ]
+    }
+  }
+]
+```
+
+The root of the tree is `deposit(alice, 1000)` on the vault, and under it is `transfer(alice, vault, 1000)` on the XLM token contract. Simulation filled in a nonce and left the expiration ledger and signature empty. When we sent the call for real, the CLI simulated it again (with a fresh nonce) and signed alice's entry with her key, which filled in `signature_expiration_ledger` and `signature` and left the tree alone. (Those addresses come from a Testnet run, and Testnet is reset from time to time, so don't expect to find them there later.)
+
+A few things are worth noticing about that tree:
+
+- **It holds only the calls that checked alice.** An address's tree is the transaction's call tree, trimmed down to the calls in which `require_auth` ran for that address.
+- **Every argument is part of it.** A `transfer` of 1,001 isn't covered by a signed `transfer` of 1,000.
+- **The path matters.** If a user signs `A.foo` calling `B.bar` calling `C.baz`, then `A.foo` calling `C.baz` directly fails the check. [Matching Authorized Invocation Trees](/docs/learn/fundamentals/contract-development/authorization#matching-authorized-invocation-trees) has the formal rules.
+- **Simulation builds it for you.** It runs the call in _recording mode_, where each `require_auth` is recorded rather than checked, and returns the entries to sign. See [Transaction Simulation](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation#recording-mode).
+
+Here's how the rest of the entry compares with what you know from ERC-2612's `permit`:
+
+| Part of the entry | What the host does | Closest thing in `permit` |
+| --- | --- | --- |
+| Nonce | Any 64-bit number, used once. A second use before it expires fails with `Error(Auth, ExistingValue)`, "nonce already exists for address" | `nonces(owner)`, a counter that must match exactly |
+| Expiration ledger | After it, the entry fails with `Error(Auth, InvalidInput)`, "signature has expired" | `deadline`, in block time |
+| Network ID | Part of the signed payload, so a Testnet entry is refused on Mainnet | The chain ID in `DOMAIN_SEPARATOR` |
+
+Just like a permit, **an entry isn't tied to the transaction that carries it.** Anyone who holds a signed entry can submit it in a transaction of their own, and pay the fee for it. That's how relayers and fee sponsors work, and it's also why the contract design below matters.
+
+When the address being authorized is also the transaction's source account, its entry holds just the tree, with no nonce or signature of its own, because the transaction signature covers it. A front end usually asks the wallet to sign the transaction in that case, and to sign separate entries when someone else submits. [Signing an authorization entry in a wallet](/docs/tools/developer-tools/wallets#sign-auth-entry) shows the second case from a front end.
+
+## `approve` and `transferFrom` {#approve-transferfrom}
+
+On Ethereum, a contract pulls a user's ERC-20 tokens with `transferFrom`, and only after the user has approved it, either with an `approve` call or with a signed `permit` on tokens that support ERC-2612. From an ordinary account, that `approve` is a transaction of its own. (EIP-7702 and smart contract accounts can batch the two, but the allowance is still there underneath.)
+
+On Stellar, the user signs the protocol's call and the token `transfer` inside it, in one transaction, and the amount is part of what they sign. That's the tree we just looked at.
+
+<CodeGroup>
+
+```solidity Solidity
+// The depositor must first approve the vault on the token.
+function deposit(uint256 amount) external {
+    token.safeTransferFrom(msg.sender, address(this), amount);
+    shares[msg.sender] += amount;
+}
+```
+
+```rust Rust
+/// The user's tokens move with `transfer`: the amount is part of the user's signed tree.
+pub fn deposit(env: Env, user: Address, amount: i128) {
+    user.require_auth();
+    if amount <= 0 {
+        panic!("amount must be positive");
+    }
+    let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+    token::TokenClient::new(&env, &token).transfer(&user, &env.current_contract_address(), &amount);
+    // ... credit the user's shares
+}
+```
+
+</CodeGroup>
+
+| Ethereum: two transactions | Stellar: one transaction |
+| --- | --- |
+| 1. The user sends `approve(vault, 1000)` to the token | 1. The user signs one entry for `deposit(user, 1000)` with `transfer(user, vault, 1000)` under it |
+| 2. The user sends `deposit(1000)` to the vault | 2. The vault calls `transfer(user, vault, 1000)` on the token |
+| 3. The vault calls `transferFrom(user, vault, 1000)` on the token | 3. The token's `require_auth` for the user matches the signed node, amount and all |
+
+No approval transaction, and no allowance to forget about, unlike the unlimited approvals many Ethereum apps ask for. Allowances haven't gone away, though. They're still the right tool when the user won't be around at the time of the pull, like a subscription, since nobody's there to sign. On Stellar, every allowance has an expiration ledger. [The ERC-20 page's `approve` section](/docs/learn/migrate/evm/standards/erc-20#approve) covers how they work.
+
+<Warning>
+
+**Keep the `require_auth()` in `deposit`.** Without it, the token's check is the only one, and it runs below the top-level call. Simulation refuses that by default, and so does `mock_all_auths()` in a test, but a client that builds the entries another way (simulating with `record_allow_nonroot`, for example) still gets the call through. Then the user signs an entry for the bare `transfer`, and anyone holding that entry can submit the `transfer` by itself: the tokens land in the vault, and no deposit is recorded. With the check in `deposit`, the `transfer` sits under the signed `deposit` node, and the host refuses it anywhere else.
+
+</Warning>
+
+One more case trips people up. When a _contract_ deposits its own tokens (say, a treasury depositing into the vault), the token sees the vault as its direct caller, not the treasury. The treasury's automatic authorization only covers calls it makes itself, so the pull fails with `Error(Auth, InvalidAction)`. The treasury either authorizes that inner `transfer` with `env.authorize_as_current_contract` right before it calls the vault, or approves an allowance for a vault that pulls with `transfer_from`. Either way, the treasury's function has to check its own admin first, or anyone can call it and move the treasury's tokens. [A contract whose callee acts for it](/docs/build/guides/auth/contract-authorization#callee-acts) has the code for both.
+
+## Checking the same address twice {#duplicate-authorization}
+
+In Solidity, checking `msg.sender` twice costs a little gas and nothing else. You might have `onlyOwner` on a function that also calls an internal helper with its own check, and nobody would ever notice.
+
+On Stellar, a second `require_auth()` on the same `Address` value inside one contract call fails in recording mode, with `Error(Auth, ExistingValue)` and the diagnostic message "frame is already authorized". Recording mode is what simulation uses by default, and what `mock_all_auths()` uses in tests, so the call fails before it ever gets near the network, and simulation returns no entries to sign. A plain Rust function of the same contract counts as the same call, because the host can't see calls inside one Wasm module.
+
+The usual way to hit this is an entry point that checks an address, then calls a library helper (a burn, say) that checks it again:
+
+```rust
+/// Broken: two checks for `from` in one invocation.
+pub fn redeem_double_check(env: Env, from: Address, amount: i128) {
+    from.require_auth();
+    Self::burn(&env, &from, amount);
+}
+
+/// Fixed: one check, then the internal function that does not check.
+pub fn redeem(env: Env, from: Address, amount: i128) {
+    from.require_auth();
+    Self::update(&env, &from, amount);
+    Burn { from, amount }.publish(&env);
+}
+```
+
+The broken version fails in a test under `mock_all_auths()`:
+
+```text
+redeem_double_check: HostError: Error(Auth, ExistingValue)
+```
+
+The fix keeps the entry point's check, calls the internal function that doesn't check, and then does whatever else the helper did, like emitting its event. In OpenZeppelin's Stellar library, for example, `Base::burn` checks `from`, while `Base::update` changes balances with no check, no event, and no change to the total supply.
+
+<Warning>
+
+**Don't fix it by deleting the entry point's check.** That only stays safe while the helper still checks the same address. Swap in a helper that doesn't, and anyone can redeem anybody's shares, with no authorization at all.
+
+</Warning>
+
+Two different `Address` values that hold the same address behave differently: when they arrive as two arguments of a top-level call, recording mode records two entries for that address, and both checks pass. [Duplicate Addresses](/docs/learn/fundamentals/contract-development/authorization#duplicate-addresses) has a table of every case, and [The same address checked twice](/docs/build/guides/testing/test-contract-auth#same-address-twice) shows how to test them.
+
+## Amounts computed from state {#amount-from-state}
+
+On Ethereum, a vault that computes how many tokens to pull from the share price just pulls them, up to whatever the allowance allows. Slippage protection is something you add, with a `maxAssets` or `minShares` argument.
+
+On Stellar, the user signs the exact amount that simulation computed. If a vault's `deposit_for_shares(user, shares)` pulls `shares * price`, and the price moves even slightly between simulation and the moment the transaction applies, the contract asks for an amount the signed tree doesn't hold, and the host refuses it:
+
+```text
+share price moved by 1%: HostError: Error(Auth, InvalidAction)
+```
+
+A move of one unit in a million fails the same way. Your transaction doesn't get to choose where in a ledger it applies, so state can always change in between. [Finality, ordering, and front-running](/docs/learn/migrate/evm/start/platform#ordering) explains why.
+
+The good news is that the fixes are familiar. If you can, take the token amount as the argument and let the user set a minimum number of shares, so the signed amount can't change. If the user has to name the shares, have them sign a maximum: the vault transfers the maximum and refunds the rest, or approves the maximum, pulls what it needs, and sets the allowance back to zero. [Amounts the contract computes](/docs/build/guides/auth/contract-authorization#computed-amounts) compares every option, with tested results for each.
+
+## Batches of signed orders {#batches}
+
+With EIP-712, each trader signs their own order, and a settlement contract checks each signature with `ecrecover`. Nobody signs anybody else's order.
+
+Port that loop naively, with a `require_auth()` per signer, and you'll get something different: `require_auth()` binds _all_ of the call's arguments, so every signer ends up authorizing the whole batch. To give each signer a payload of just their own order, use `require_auth_for_args`:
+
+```rust
+/// Every signer authorizes the whole batch.
+pub fn settle_whole_batch(env: Env, orders: Vec<Order>) {
+    for order in orders.iter() {
+        order.signer.require_auth();
+    }
+    Self::record(&env, &orders);
+}
+
+/// Each signer authorizes its own order.
+pub fn settle_each_order(env: Env, orders: Vec<Order>) {
+    for order in orders.iter() {
+        order
+            .signer
+            .require_auth_for_args((order.clone(),).into_val(&env));
+    }
+    Self::record(&env, &orders);
+}
+```
+
+The contract and the function name are still part of what each signer authorizes, so an order signed for `settle_each_order` can't be used anywhere else. If one trader has two orders in the same batch, they need two entries, one per order. That works in a real transaction, because the host decodes each address in the call's arguments into a separate `Address` value. A unit test that builds both orders from one `Address` with `.clone()` hits the [duplicate check](#duplicate-authorization) instead, so give that test two entries for the trader.
+
+If your users sign orders with an Ethereum wallet, [Choosing a design](/docs/build/guides/auth/ethereum-signatures#paths) walks through the options.
+
+## Initialization and constructors {#initialize}
+
+An upgradeable Solidity contract runs behind a proxy, and a constructor would only set up the implementation's storage, not the proxy's, so OpenZeppelin's upgrades guide tells you not to use one. Instead, you write an `initialize` function guarded by OpenZeppelin's `initializer` modifier. That modifier stops a _second_ call, but it doesn't check who makes the first one. If the deployment and the `initialize` call aren't atomic, whoever calls first chooses the admin. (OpenZeppelin's `ERC1967Proxy` and `TransparentUpgradeableProxy` have refused to deploy without the `initialize` call since Contracts 5.6, but an implementation contract nobody locked with `_disableInitializers()` is still open to whoever gets there first.)
+
+A Stellar contract can have a real constructor, `__constructor`, which runs as part of the deployment itself. Nobody can call it afterward, and nobody can get in before it:
+
+<CodeGroup>
+
+```solidity Solidity
+// Import of OpenZeppelin's Initializable left out.
+// `initializer` stops a second call, and does not
+// check who makes the first one.
+contract OpenVault is Initializable {
+    address public admin;
+
+    function initialize(address admin_) external initializer {
+        admin = admin_;
+    }
+}
+```
+
+```rust Rust
+#[contractimpl]
+impl Vault {
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage().instance().set(&DataKey::Admin, &admin);
+    }
+
+    pub fn admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Admin)
+    }
+}
+```
+
+</CodeGroup>
+
+A separate `initialize` with no authorization check has exactly the same race on Stellar as it does on Ethereum. If you really do need to keep one, close the gap one of two ways: have `initialize` call `require_auth()` on a deployer address that's fixed in the contract's code, or deploy and initialize in one call from a deployer contract that requires its owner's authorization. Either way, a third party who tries to go first gets `Error(Auth, InvalidAction)`. Have `initialize` refuse a second call, too, as OpenZeppelin's `initializer` modifier does. Otherwise, the deployer's key can run it again and replace the admin. If you went with the deployer contract, anybody can, because `initialize` itself checks nothing. The [Deployer example](/docs/build/smart-contracts/example-contracts/deployer) and the [deploy a contract guide](/docs/build/guides/conventions/deploy-contract) show a contract that deploys another and passes its constructor arguments in the same call.
+
+## Testing authorization {#test}
+
+In Foundry, `vm.prank` sets `msg.sender` for the next call, and `vm.expectRevert` checks that it fails. A Stellar test does something different: it decides how the test host answers each `require_auth()`, and then asserts which authorizations the call needed.
+
+The easy mode is `mock_all_auths()`, which lets every check that starts at the top-level call pass with no signature. It's handy, and it's also the reason a whole class of bugs slips through: **a test under `mock_all_auths()` passes whether or not the function checks anything.** Here's the same test body run against `transfer`, which calls `require_auth()`, and `transfer_unchecked`, which doesn't:
+
+```rust
+/// The test body a developer might write: mock every authorization, call,
+/// check balances.
+fn balances_after_mocked_transfer(unchecked: bool) -> (i128, i128) {
+    let (env, client, holder, to) = setup();
+    env.mock_all_auths();
+    if unchecked {
+        client.transfer_unchecked(&holder, &to, &30);
+    } else {
+        client.transfer(&holder, &to, &30);
+    }
+    (client.balance(&holder), client.balance(&to))
+}
+```
+
+```text
+under mock_all_auths, (holder, to) after transfer: (70, 30)
+under mock_all_auths, (holder, to) after transfer_unchecked: (70, 30)
+```
+
+Identical balances, and one of those functions lets anyone move anyone's tokens. So after the call, assert `env.auths()`, which lists the authorizations the call required. Compared with the node each function _should_ require (here, the function's own name with `(holder, to, 30)`), it tells all three versions apart, including one that only signs the amount:
+
+```text
+transfer: env.auths() equals transfer(holder, to, 30): true
+transfer_unchecked: env.auths() = []
+transfer_unchecked: env.auths() equals transfer_unchecked(holder, to, 30): false
+...
+transfer_amount_only: env.auths() equals transfer_amount_only(holder, to, 30): false
+```
+
+A few more things to know as you write these tests:
+
+- **To prove that a call fails without the right authorization,** supply the expected entries with `mock_auths()`. The host enforces them (without checking signatures), so a call with no matching entry fails, much like `vm.expectRevert` after a `vm.prank` from the wrong address.
+- **The `try_` methods hide the cause.** A failed authorization comes back as `Err(Ok(Error(Context, InvalidAction)))` or `Err(Err(Abort))`, neither of which says what went wrong. Call the plain method and read its panic message to see the real error.
+- **`mock_all_auths()` catches the duplicate check early.** It refuses a second check on the same `Address` value just as simulation does, so a function like `redeem_double_check` fails in your tests before it fails for your users.
+- **Constructors need a real deployment.** `env.register` runs the constructor of a contract registered by type in recording mode, so its checks pass with no authorization at all. To test who may deploy, deploy the Wasm through `env.deployer()`. Under `mock_all_auths()`, that deployment fails when the constructor checks an address other than the deployer, so use `mock_auths()` or `mock_all_auths_allowing_non_root_auth()` for that case.
+
+[Test Authorization](/docs/build/guides/testing/test-contract-auth) covers every one of these modes, with full examples.
+
+## Where to go next {#next}
+
+- [Storage for Solidity developers](/docs/learn/migrate/evm/design/storage): where your state variables go, and how long they last.
+- [Tokens and value for Solidity developers](/docs/learn/migrate/evm/design/tokens-and-value): `msg.value`, decimals, and payouts.
+- [Call patterns for Solidity developers](/docs/learn/migrate/evm/design/call-patterns): reentrancy, proxies, callbacks, and multicall.
+- [EVM bug classes on Stellar smart contracts](/docs/learn/migrate/evm/lookup/bug-classes#access-control): access control, signature replay, and the other bug classes you know, and which of them still apply.
+- [Authorization](/docs/learn/fundamentals/contract-development/authorization): the full model, including account abstraction and how trees are matched.
+- [Smart contract authorization starter guide](/docs/build/guides/auth/contract-authorization): `require_auth`, cross-contract calls, and contract accounts, with code.

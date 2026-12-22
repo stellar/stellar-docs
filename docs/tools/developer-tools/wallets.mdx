@@ -99,3 +99,209 @@ Follow this [guide](https://docs.privy.io/wallets/wallets/create/create-a-wallet
 A non-custodial Stellar wallet for the web, desktop, and Android, with a browser extension for Chrome, Edge, and Firefox. Keys are generated and encrypted on the device and derived with SEP-5 (`m/44'/148'/0'`). Websites connect through the injected `window.cosmosWallet` provider (`getAddress`, `getNetwork`, `signTransaction`, `signMessage`, `requestPayment`), and the extension opens SEP-7 `web+stellar:pay` links. Accounts can be recovered through SEP-30 with two recovery servers run by Cosmos Pay, and recovery needs both of them. The same wallet also holds addresses on other networks.
 
 See the [source code](https://github.com/CosmosPay/CosmosPay-Wallet).
+
+## Connecting from an EVM front end {#evm-front-end}
+
+If you've built a dapp with ethers, viem, or wagmi, the wallet's EIP-1193 provider (usually `window.ethereum`) does more than sign. Your app hands it a transaction with `eth_sendTransaction`, and the wallet fills in what's missing, signs it, and broadcasts it through its own node. (With ethers' `BrowserProvider`, your reads go through the wallet too, while viem's public client and wagmi usually send them to an RPC URL through the transport you configure.) A Stellar front end splits the job differently. Your app talks to [Stellar RPC](/docs/data/apis/rpc) itself, through the JavaScript SDK, to read, simulate, and send. The wallet only gets asked for signatures.
+
+Two more differences shape the code you'll write:
+
+- **Every contract call is simulated before it's signed.** The transaction has to carry the resources and the fee that simulation works out, so this step isn't optional the way `eth_estimateGas` is. The SDK takes care of it for you.
+- **There's no ABI file to ship.** A contract's interface is stored in its Wasm, and the SDK generates a typed TypeScript client from it.
+
+| On the EVM | On Stellar |
+| --- | --- |
+| The ABI JSON | A TypeScript client, generated from the contract with `npx @stellar/stellar-sdk generate` |
+| The wallet, which signs and broadcasts through `eth_sendTransaction` (and serves reads too, with ethers' `BrowserProvider`) | Stellar RPC, through the SDK, for reads, simulation, and sending. The wallet only signs |
+| The chain ID | The network passphrase, such as `Networks.TESTNET`. Every signature covers its hash |
+| `eth_call`, `eth_estimateGas`, viem's `simulateContract` | Simulation, which the generated client runs as soon as you call a method |
+| `tx.wait()`, `waitForTransactionReceipt` | `signAndSend()`, which polls `getTransaction` for the result. It can [throw while the transaction is still live](#send-errors) |
+| wagmi's connectors, and EIP-6963 discovery of injected wallets | Stellar Wallets Kit's modules, one for each wallet |
+| A RainbowKit or ConnectKit modal | Stellar Wallets Kit's `authModal()` |
+| The `accountsChanged` and `chainChanged` events | [No single event](#wallet-events) that covers every wallet |
+
+If you're working with raw RPC calls instead, [Ethereum JSON-RPC methods](/docs/learn/migrate/evm/lookup/tools#json-rpc) maps each `eth_` method to its Stellar RPC counterpart.
+
+The Stellar code below has been tried in a browser with Varial on Testnet. Each wallet handles these requests its own way, so test it with the wallets you support.
+
+### Connect a wallet {#setup}
+
+Install the SDK and Stellar Wallets Kit, then generate a client for your contract. The examples here use the vault from [Port a Solidity vault](/docs/learn/migrate/evm/start/port-a-vault), deployed on Testnet as [its last step](/docs/learn/migrate/evm/start/port-a-vault#deploy) shows:
+
+```bash
+npm install @stellar/stellar-sdk @creit.tech/stellar-wallets-kit
+npx @stellar/stellar-sdk generate --contract-id C... --network testnet --output-dir vault --contract-name vault
+```
+
+The generator writes an npm package. Because it read a deployed contract, the package also exports `networks.testnet`, with the contract's ID and the network passphrase. (Generate from a local file with `--wasm` instead, and you pass those two yourself.) [Hello World frontend](/docs/build/smart-contracts/getting-started/hello-world-frontend) shows how to build a package like this and import it into your app. The Stellar CLI's `stellar contract bindings typescript` does the same job, but it's deprecated in favor of the SDK's generator.
+
+Once that's in place, connecting a wallet and setting up the client looks like this:
+
+```ts
+import { Networks, StellarWalletsKit } from "@creit.tech/stellar-wallets-kit";
+import { defaultModules } from "@creit.tech/stellar-wallets-kit/modules/utils";
+import { Client, networks } from "vault";
+
+// The kit starts on Mainnet unless you tell it otherwise
+StellarWalletsKit.init({
+  modules: defaultModules(),
+  network: Networks.TESTNET,
+});
+
+// Opens the wallet picker, and resolves with the address the user connects
+export const { address } = await StellarWalletsKit.authModal();
+
+export const vault = new Client({
+  ...networks.testnet, // the contract ID and network passphrase
+  rpcUrl: "https://soroban-testnet.stellar.org",
+  publicKey: address,
+  signTransaction: StellarWalletsKit.signTransaction,
+  signAuthEntry: StellarWalletsKit.signAuthEntry,
+});
+```
+
+Pass the same network to `init` and to the client. `defaultModules()` gives you the wallets that need no extra configuration (WalletConnect isn't one of them, as [More ways to connect](#wallet-connectors) explains), and the kit's `signTransaction` and `signAuthEntry` have the shapes the generated client expects, so you can hand them straight over.
+
+If your app only needs to support [Varial](/docs/build/guides/freighter) (the wallet formerly known as Freighter), you can skip the kit and call `@stellar/varial-sdk` directly. That package is the new name of `@stellar/freighter-api`.
+
+### Call a contract {#contract-call}
+
+Here's the same vault deposit with ethers and on Stellar. On the EVM, the usual flow is an approval and then the deposit (unless the token supports `permit`, or the wallet can batch both calls with EIP-5792). The Stellar vault's `deposit` pulls the tokens as part of the user's own call, so there's one transaction to sign. ([`approve` and `transferFrom`](/docs/learn/migrate/evm/design/authorization#approve-transferfrom) explains why.)
+
+<CodeGroup>
+
+```ts ethers
+import { BrowserProvider, Contract, type Eip1193Provider } from "ethers";
+import { ownedVaultAbi } from "./abi.js";
+import { TOKEN, VAULT } from "./config.js";
+
+declare global {
+  interface Window {
+    ethereum?: Eip1193Provider; // the wallet's provider
+  }
+}
+
+const provider = new BrowserProvider(window.ethereum!);
+const signer = await provider.getSigner();
+const token = new Contract(
+  TOKEN,
+  ["function approve(address spender, uint256 amount) returns (bool)"],
+  signer,
+);
+const vault = new Contract(VAULT, ownedVaultAbi, signer);
+
+// First the approval, then the deposit
+await (await token.approve(VAULT, 1_000n)).wait();
+await vault.deposit.staticCall(1_000n); // optional preflight
+const tx = await vault.deposit(1_000n);
+const receipt = await tx.wait();
+console.log(receipt?.status);
+
+const held: bigint = await vault.shares(await signer.getAddress());
+console.log(held);
+```
+
+```ts Stellar
+import { address, vault } from "./setup.js";
+
+// Builds the transaction and simulates it, right here
+const tx = await vault.deposit({ user: address, amount: 1_000n });
+
+// Asks the wallet to sign, sends it, and waits for the result
+const sent = await tx.signAndSend();
+console.log(sent.getTransactionResponse?.status);
+
+// A read is a simulation that never gets signed or sent
+const { result: held } = await vault.shares({ user: address });
+console.log(held);
+```
+
+</CodeGroup>
+
+The Stellar version looks short because two calls do all the work. Here's which one does what:
+
+| ethers | On Stellar |
+| --- | --- |
+| `approve` the vault, then wait | **Nothing.** The deposit pulls the tokens itself |
+| `vault.deposit.staticCall()` (optional) | **Simulate.** `await vault.deposit(...)` simulates as soon as you call it |
+| Filling in the gas limit, fees, and nonce (ethers or the wallet does it for you) | **Assemble.** The same call adds the storage footprint, resource limits, and resource fee from simulation to the transaction |
+| `vault.deposit()` | **Sign.** `signAndSend()` passes the transaction to the wallet |
+| The same call | **Send.** `signAndSend()` sends it with `sendTransaction`, which comes back with a status like `PENDING` |
+| `tx.wait()` | **Poll.** `signAndSend()` calls `getTransaction` until it has a result, or until it [throws](#send-errors) |
+
+The user's account is the transaction's source here, so the wallet signs the whole transaction, and that one signature also authorizes the user's `deposit`. Reads such as `vault.shares(...)` are simulations that never get signed or sent, so they cost nothing.
+
+If simulation fails because the contract returned an error, the method's `result` is an `Err` that you can check with `result.isErr()`, and `signAndSend()` throws instead of sending a transaction that would fail. For example, withdrawing more shares than you hold makes `signAndSend()` throw a `SimulationFailedError` that mentions `Error(Contract, #2)`, the vault's `NotEnoughShares`.
+
+#### When `signAndSend()` throws {#send-errors}
+
+An error from `signAndSend()` doesn't always mean the transaction failed. It also throws when a network error interrupts the sending or the polling, when the polling times out, and when `sendTransaction` answers with anything but `PENDING` (`DUPLICATE` or `TRY_AGAIN_LATER`, for example). The transaction may have gone through anyway, or may still. Look it up by its hash (`xdr.encodeBytes(tx.signed.hash(), "hex")`, with `xdr` from `@stellar/stellar-sdk`) before you build a new one, or the user can pay twice. [Submit a transaction and wait](/docs/build/guides/transactions/submit-transaction-wait) shows how.
+
+### Sign an authorization entry {#sign-auth-entry}
+
+Sometimes the user shouldn't be the one who sends the transaction. Maybe a relayer is paying the fee, or several people have to approve one call, or the user has a [contract account](/docs/build/guides/contract-accounts), which can't send transactions at all. In each case, the wallet signs an _authorization entry_ instead: an approval for one specific call (and the calls under it), which somebody else then submits. If you've had users sign an EIP-712 message for someone else to submit, like an ERC-2612 `permit`, this is the Stellar version of that. [EIP-712 and Stellar authorization entries](/docs/build/guides/auth/ethereum-signatures#eip-712) goes into the comparison.
+
+The code below signs for a Stellar account. The SDK's default signer can't sign for a contract account, so a contract account needs its own `authorizeEntry` callback.
+
+```ts
+import { rpc } from "@stellar/stellar-sdk";
+import { StellarWalletsKit } from "@creit.tech/stellar-wallets-kit";
+import { Client, networks } from "vault";
+import { address } from "./setup.js";
+
+// No publicKey: simulation runs from a placeholder source account, so it
+// returns an authorization entry for the user's address
+const relayed = new Client({
+  ...networks.testnet,
+  rpcUrl: "https://soroban-testnet.stellar.org",
+});
+const tx = await relayed.deposit({ user: address, amount: 1_000n });
+
+if (tx.needsNonInvokerSigningBy().includes(address)) {
+  await tx.signAuthEntries({
+    address,
+    signAuthEntry: StellarWalletsKit.signAuthEntry,
+  });
+}
+
+// Simulate again: with signed entries attached, simulation checks the signatures
+await tx.simulate();
+if (tx.simulation && rpc.Api.isSimulationError(tx.simulation)) {
+  throw new Error(`Simulation failed: ${tx.simulation.error}`);
+}
+
+// Hand this to whoever pays the fee and submits the transaction
+export const forRelayer = tx.toXdr();
+```
+
+Here's what happens along the way:
+
+1. Without a `publicKey`, the client simulates from a placeholder account, so the user isn't the transaction's source. Simulation then returns an authorization entry for the user's address, with a fresh nonce.
+2. `signAuthEntries` sends the entry's signature payload to the wallet, and stores the signature it gets back. The entry expires 100 ledgers after the latest one, unless you pass a different `expiration`.
+3. The second simulation runs in enforcing mode, which checks the signature before anything leaves your app. `simulate()` doesn't throw when that check fails, so the code stops on a simulation error before it exports the transaction.
+4. Whoever pays the fee rebuilds the transaction with their own account as the source, checks what they're about to sign, simulates once more, and submits it. [Signing Soroban contract invocations](/docs/build/guides/transactions/signing-soroban-invocations#method-2-auth-entry-signing) has the code for that side, including the checks a fee payer needs.
+
+`signAuthEntries` doesn't tell the wallet which network the entry is for, so the kit passes along its own network, while the entry itself is signed for the client's. Start the kit on the same network as the client, so the two agree. The wallet also has to be set to the client's network. Varial, for one, compares the entry's network with its own and refuses to sign when they differ, as [Sign authorization entries](/docs/build/guides/freighter/sign-auth-entries#use-the-clients-network) explains.
+
+Keep in mind that anyone who holds a signed entry can submit it, once, any time until it expires. [The signed call tree](/docs/learn/migrate/evm/design/authorization#signed-call-tree) covers what that means for your design.
+
+Not every wallet will sign an entry. In Stellar Wallets Kit 2.8.0, the modules for Albedo, Bitget, Fordefi, Ledger, LOBSTR, Rabet, Trezor, and xBull refuse before they even ask the wallet, by throwing `{ code: -3, message }`. The other modules pass the entry along, and the wallet decides. So ask for an entry only when `needsNonInvokerSigningBy()` lists the user's address, as the code above does, and when the wallet refuses, fall back to making the user's account the transaction's source (if it's a Stellar account, not a contract account), like the deposit in the previous section.
+
+### Follow account and network changes {#wallet-events}
+
+An EIP-1193 provider emits `accountsChanged` and `chainChanged` when the user switches accounts or chains in their wallet. There's no single event like that across Stellar wallets, so here's what you can work with:
+
+- **The kit's `STATE_UPDATED` event** fires when the kit's own address or network changes: when the user connects or disconnects, when `fetchAddress()` returns a different address, or when you call `setNetwork()` with a new network. It doesn't watch the wallet.
+- **A module's `onChange` callback** reports changes made in the wallet itself, for the modules that have one. In version 2.8.0, those are Scopuly and MetaMask. The kit doesn't forward it, so you'd subscribe on the selected module.
+- **Varial's `WatchWalletChanges`**, from `@stellar/varial-sdk`, polls the extension (every three seconds, by default) and calls you back when the address or network changes.
+
+The habit that works with every wallet is to ask again before it matters: call the kit's `fetchAddress()` and `getNetwork()` right before you build a transaction, rather than trusting what you saw when the user connected.
+
+### More ways to connect {#wallet-connectors}
+
+A few more tools you might be looking for. They're listed here to describe what exists, not as recommendations:
+
+- **WalletConnect.** The kit's `WalletConnectModule` isn't part of `defaultModules()`. You add it yourself, with your WalletConnect project ID and your app's metadata. The Stellar chain IDs are `stellar:pubnet` and `stellar:testnet`, and the module only asks for `stellar:pubnet` unless you pass `allowedChains: [WalletConnectTargetChain.TESTNET]`. It asks for entry signing as an optional method, so whether entries get signed depends on the connected wallet.
+- **Reown AppKit.** Reown publishes a Stellar adapter for AppKit, `@reown/appkit-adapter-stellar`. It connects wallets over WalletConnect and asks them to sign, and you still build, simulate, and send with the SDK.
+- **MetaMask.** Its module is in `defaultModules()`, but its connector (`@metamask/connect-stellar` 0.3.0) only signs for Mainnet, so you'll need another wallet on Testnet.
+- **wagmi-style hooks.** [Blux](#blux) has React hooks for reading and calling contracts.

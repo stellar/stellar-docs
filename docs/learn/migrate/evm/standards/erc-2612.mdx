@@ -1,0 +1,161 @@
+---
+title: "ERC-2612 on Stellar: signed authorization in place of permit"
+sidebarTitle: ERC-2612
+description: "What replaces ERC-2612 permit on Stellar smart contracts: the token pull is signed inside the user's call, a relayer can pay the fee, and a signed approve sets an allowance."
+---
+
+[ERC-2612](https://eips.ethereum.org/EIPS/eip-2612) adds `permit` to an ERC-20 token, so a holder can set an allowance by signing an EIP-712 message instead of sending an `approve` transaction from `msg.sender`. Someone else (often a relayer) submits the signed permit and pays the gas, and a contract can spend the allowance in the same transaction.
+
+A Stellar token doesn't need any of that, and the reason is a nice one: on Stellar, _every_ authorization entry that an address signs already works the way a permit does. When a user authorizes a contract call, they sign an [authorization entry](/docs/learn/migrate/evm/design/authorization#signed-call-tree), and any account can put that entry in a transaction, submit it, and pay the fee. So there's no extension to implement, no nonce to track in your token, and no domain separator to get right.
+
+There are really three things people use `permit` for, and each has its own counterpart:
+
+- **Approving and pulling in one transaction.** The user signs the protocol's call with the token's `transfer` inside it, so no allowance is set at all.
+- **Letting someone else pay the gas.** A relayer submits the user's signed entry in a transaction of its own and pays the fee.
+- **Granting an allowance by signature, for a pull later on.** The holder signs an entry for the token's own `approve`, and anyone submits it.
+
+This page is meant for looking things up, so feel free to jump to the function you're porting.
+
+## Functions and events {#functions}
+
+| ERC-2612 | On Stellar | What's different |
+| --- | --- | --- |
+| [`permit(owner, spender, value, deadline, v, r, s)`](#permit) | `approve(from, spender, amount, live_until_ledger)`, signed as an authorization entry | Any SEP-41 token's `approve` already works this way. Often you don't need an allowance at all |
+| [`nonces(owner)`](#nonces) | None | Each entry carries its own nonce, and the host keeps track |
+| [`DOMAIN_SEPARATOR()`](#domain-separator) | None | The signed payload holds the network ID, and the entry names the contract |
+| [`Approval` event](#permit) | SEP-41's `approve` event | Includes the allowance's expiration ledger |
+
+## Where the code comes from {#library}
+
+There's nothing to add to your token. A signed `approve` is just the token's ordinary `approve`, authorized through an entry rather than by the transaction's source account. That holds for any token that implements [SEP-41](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md), Stellar's counterpart to ERC-20, including the built-in [Stellar Asset Contract](/docs/tokens/stellar-asset-contract), which anyone can deploy for any Stellar asset. (The [ERC-20 page](/docs/learn/migrate/evm/standards/erc-20) maps the rest of SEP-41.)
+
+On Ethereum, OpenZeppelin's `ERC20Permit` implements ERC-2612. [OpenZeppelin's Stellar library](/docs/tools/openzeppelin-contracts) has no `permit` in its fungible token module, and it doesn't need one.
+
+<Info>
+
+SEP-41 is officially still a draft, but it's the interface the Stellar Asset Contract implements for every asset on the network, so it's safe to build on.
+
+</Info>
+
+## `permit` {#permit}
+
+```solidity Solidity
+function permit(
+    address owner,
+    address spender,
+    uint256 value,
+    uint256 deadline,
+    uint8 v,
+    bytes32 r,
+    bytes32 s
+) external;
+```
+
+```rust Rust
+fn approve(env: Env, from: Address, spender: Address, amount: i128, live_until_ledger: u32);
+```
+
+`permit` checks the deadline, the owner's nonce, and a secp256k1 signature over an EIP-712 message. Then it sets the allowance, bumps the nonce, and emits `Approval`.
+
+On Stellar, the holder signs an authorization entry for the token's `approve`, and any account submits it. The host does the checking: it verifies the signature when the holder is a Stellar account, or calls the holder's `__check_auth` when the holder is a contract account (a smart wallet), and it uses up the entry's nonce. The token emits SEP-41's `approve` event, just as it would for any other `approve`.
+
+Here's what that looks like in a test on the Stellar Asset Contract of a test asset, with a Stellar account as the holder, a relayer as the transaction's source account, and a collector contract pulling from the allowance later on:
+
+```text
+token: the Stellar Asset Contract of a test asset; holder: a Stellar account with a trustline
+transaction source account: the relayer's account; the relayer supplies no entry
+holder's entry for approve(holder, collector, 3000000000, 2000): nonce 1, expiration ledger 1050, signed with the holder's ed25519 key
+ledger 1000: approve(holder, collector, 3000000000, 2000): Ok
+events: ["topics [\"approve\", holder, collector, \"aaa:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEGWF\"] data [3000000000, 2000]"]
+allowance(holder, collector) 3000000000
+ledger 1500, no entries: collector.collect(holder, 1000000000): Ok
+holder 9000000000, collector 1000000000, allowance(holder, collector) 2000000000
+```
+
+The Stellar Asset Contract's `approve` event carries a fourth topic, the asset's name (here, the test asset `aaa` and its issuer); a plain SEP-41 token has just the three. The entry covers that exact call, too: an entry signed for an `approve` of 3,000,000,000 fails with `Error(Auth, InvalidAction)` when it's used for 3,010,000,000.
+
+Before you reach for a signed `approve`, though, ask whether you need an allowance at all. If the pull happens in the user's own call (a deposit, a swap, a purchase), the user can sign that call with the token's `transfer` inside it, and nothing is left approved afterward. [`approve` and `transferFrom`](/docs/learn/migrate/evm/design/authorization#approve-transferfrom) shows how, and [Pull tokens inside the user's call](/docs/build/guides/tokens/stellar-asset-contract#pull) has the token side. A signed `approve` is for pulls that happen later, when the user won't be there to sign.
+
+<Warning>
+
+**The approval race still applies.** ERC-2612 points out that the ERC-20 `approve` race applies to `permit`, and the same goes for a signed `approve`: it replaces the old allowance rather than adding to it, so a spender that pulls in between can spend both. [The ERC-20 page's `approve` section](/docs/learn/migrate/evm/standards/erc-20#approve) covers how to avoid it.
+
+</Warning>
+
+## `nonces` {#nonces}
+
+```solidity Solidity
+function nonces(address owner) external view returns (uint256);
+```
+
+In ERC-2612, each owner has a counter, and every permit has to use the next value, in order.
+
+A Stellar authorization entry carries its own nonce instead: any 64-bit number, which the host refuses to accept twice for the same address until the entry expires. The host stores used nonces itself, so your token keeps none, and a client doesn't need to read one before signing. Simulation picks a nonce for you. [`require_auth` implementation details](/docs/learn/fundamentals/contract-development/authorization#require_auth-implementation-details) explains how the host stores them, and for how long.
+
+## `DOMAIN_SEPARATOR` {#domain-separator}
+
+```solidity Solidity
+function DOMAIN_SEPARATOR() external view returns (bytes32);
+```
+
+ERC-2612 says the domain separator should be unique to the contract and the chain, so a permit can't be replayed somewhere else. An authorization entry gets the same protection without anything in your token: the signed payload includes the network ID, so a Testnet entry is refused on Mainnet, and every node in the entry's tree names the contract and function it calls.
+
+If your users sign with an Ethereum wallet, and you want your contract to accept that signature directly, the domain separator comes back into play. [EIP-712 and Stellar authorization entries](/docs/build/guides/auth/ethereum-signatures#eip-712) explains how the two fit together.
+
+## `permit` with a relayer, step by step {#flow}
+
+A common Ethereum pattern is a vault function like `depositWithPermit`, which takes the user's permit signature so the approval and the deposit happen in one transaction. OpenZeppelin's recommended version takes the owner from `msg.sender`, so the user still sends that transaction. A version that takes the owner as an argument lets a relayer submit it, so the user never needs gas. On Stellar, the vault's ordinary `deposit` covers both cases, because the user's signed entry covers the token pull inside it:
+
+| Ethereum: `permit` with a relayer | Stellar: a signed entry, and a relayer pays |
+| --- | --- |
+| 1. The owner signs an EIP-712 `Permit` message: owner, spender (the vault), value, nonce, and deadline | 1. The client simulates the deposit, and the user signs one entry holding `deposit` with the token's `transfer` under it |
+| 2. The relayer calls the vault's `depositWithPermit` and pays the gas | 2. The relayer submits the transaction with its own account as the source, and pays the fee |
+| 3. The vault calls the token's `permit`, which checks the signature, bumps the owner's nonce, and sets the vault's allowance | 3. The vault calls `require_auth` on the user, and the user's entry satisfies it |
+| 4. The vault calls `transferFrom`, which spends the allowance | 4. The vault calls the token's `transfer` from the user, covered by the same entry |
+
+The client side of this, where the user signs and a fee payer rebuilds and submits, is [Auth-entry signing](/docs/build/guides/transactions/signing-soroban-invocations#method-2-auth-entry-signing). If you're still choosing how fees get paid, [Choose a fee sponsorship approach](/docs/build/guides/transactions/fee-sponsorship) compares relayers with the other options.
+
+## `deadline` and allowance expiry {#expiry}
+
+A permit's `deadline` limits when it can be submitted, measured in block time, and the allowance it sets never expires. On Stellar, two ledger numbers split those jobs:
+
+- **The entry's expiration ledger** limits when the signed `approve` can be submitted. The host refuses an entry after it, and also refuses one that's set further ahead than the network's [maximum TTL](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl) allows. (Watch out for that in tests: the test host's maximum is 6,312,000 ledgers, so an expiration ledger that passes in a test can be refused on a real network with "signature expiration is too late".)
+- **SEP-41's `live_until_ledger`** limits how long the allowance lasts. After it, `allowance` reads 0 and a pull fails.
+
+Continuing the test from earlier, one ledger past `live_until_ledger`:
+
+```text
+ledger 2001, past live_until_ledger 2000: allowance(holder, collector) 0
+ledger 2001, no entries: collector.collect(holder, 1000000000): HostError: Error(Contract, #9)
+```
+
+(`#9` is the Stellar Asset Contract's error for an insufficient allowance. SEP-41 doesn't define error codes, so other tokens use their own.) Since no allowance on the Stellar Asset Contract can outlast the maximum TTL, a recurring pull like a subscription needs the holder to approve again before `live_until_ledger` comes around. [Allowances](/docs/tokens/token-interface#allowances) has the details.
+
+## A permit someone else submits {#submission}
+
+ERC-2612's security considerations warn that anyone can front-run a permit, and that a relayer can sit on one until its deadline. Both are true of an authorization entry, too. An entry isn't tied to the transaction that carries it, so anyone who holds it can submit it, up to its expiration ledger.
+
+What the entry covers decides how much that matters. An entry for a bare token `transfer` can be used outside the call you meant it for. An entry for a `deposit` with the `transfer` under it can only be used for that deposit. That's one more reason to have your contract call `require_auth()` on the user, so the user signs your function and not just the token call inside it.
+
+A few more things that are good to know:
+
+- **On Ethereum, a front-run permit breaks the call it was meant for.** A `depositWithPermit` that calls `permit` reverts when someone has already submitted the permit, which is why OpenZeppelin suggests wrapping that call in `try`/`catch`. An entry for your `deposit` doesn't fail that way: whoever submits it first makes the deposit the user signed.
+- **An entry is as good as the call it covers.** Permit phishing works on Ethereum because a free off-chain signature can hand over an allowance. An entry for a token's `approve` or `transfer` does the same here, so treat a request to sign one with the same care as a transaction.
+- **A failed call doesn't use up the entry.** The nonce is only consumed when the transaction succeeds, so the entry can be submitted again until it expires.
+- **Losing the race still costs the relayer.** If someone else submits the entry first, the relayer's transaction fails, and it still pays the inclusion fee and the non-refundable part of the resource fee. See [Refundable and non-refundable resource fees](/docs/learn/fundamentals/fees-resource-limits-metering#refundable-and-non-refundable-resource-fees).
+- **You can't cancel an entry, but you can use up its nonce.** There's no host function for cancelling, so the signer signs another entry with the same nonce, for a harmless call, and gets it on-chain first. [Withdraw a signed entry](/docs/build/guides/transactions/signing-soroban-invocations#withdraw-a-signed-entry) lists what that takes. Short expiration windows are still the best protection.
+
+## What doesn't carry over {#no-counterpart}
+
+A few relatives of `permit` don't need a counterpart:
+
+- **`DOMAIN_SEPARATOR`.** The signed payload already holds the network ID.
+- **The older DAI-style `permit`,** which takes a bool `allowed` and an `expiry`, and which ERC-2612 mentions as a predecessor. A signed `approve` can set any amount, and `live_until_ledger` ends it.
+- **ERC-3009's `transferWithAuthorization`** (still a draft). An entry for the token's own `transfer` already moves tokens by signature, and anyone can submit it. ERC-3009's `receiveWithAuthorization`, which only the payee can call, corresponds to an entry for the receiving contract's function with the `transfer` under it. Its optional `cancelAuthorization` has no direct counterpart: withdrawing an entry works as described in the [previous section](#submission).
+
+## Related pages {#related}
+
+- [Authorization for Solidity developers](/docs/learn/migrate/evm/design/authorization): what a user signs, and how it replaces `msg.sender`, `approve`, and `transferFrom`.
+- [ERC-20 on Stellar](/docs/learn/migrate/evm/standards/erc-20): the rest of the SEP-41 token interface.
+- [Ethereum signed messages](/docs/build/guides/auth/ethereum-signatures): accepting an Ethereum wallet's EIP-712 signature in a Stellar contract.
+- [Signing Soroban contract invocations](/docs/build/guides/transactions/signing-soroban-invocations): the client code for signing an entry that someone else submits.

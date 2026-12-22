@@ -1,0 +1,319 @@
+---
+title: Tokens and value for Solidity developers
+sidebarTitle: Tokens and value
+description: "Stellar smart contracts have no msg.value, no payable, and no WETH. See how XLM and ERC-20-style tokens move, what happens to 1e18, and why a payout can fail."
+---
+
+If you've written much Solidity, you carry two mental models for money: ether, which travels along with a call in `msg.value`, and ERC-20 tokens, which move when you call a token contract. Stellar smart contracts only need the second one. Everything a contract holds or sends is a token, including XLM, the network's native asset. No `payable`, no `receive`, and no "is this ETH or a token?" branch in your deposit function.
+
+That makes a lot of code simpler, but three things tend to catch people out when they port a contract. Amounts usually have 7 decimals instead of 18, a payout can fail because the recipient isn't set up to receive the token, and your choice of token type decides which admin controls you get for free. We'll walk through each of those on this page.
+
+## The short version {#terms}
+
+Here's where the pieces you already know ended up. Each one gets a fuller explanation below.
+
+| In Solidity | On Stellar |
+| --- | --- |
+| `msg.value`, `payable` | [An `amount` argument, plus a token transfer](#msg-value) |
+| `receive`, `fallback` | [Nothing runs in a contract when tokens arrive](#msg-value) |
+| WETH | [Not needed, since contracts already use XLM as a token](#msg-value) |
+| wei | [The stroop, which is 0.0000001 XLM (or 0.0000001 of any Stellar asset)](#decimals) |
+| ERC-20 | [SEP-41, implemented by every Stellar asset and by contract tokens](#asset-or-token) |
+| `decimals()` returning 18 | [7 for every Stellar asset, or your choice in a contract token](#decimals) |
+| `balanceOf(address(this))` | [Same risk as before: anybody can change it, so keep your own record](#balance-accounting) |
+| A loop that pays everyone | [One recipient who can't receive fails the whole loop](#payouts) |
+| `totalSupply()`, `SafeERC20` | [The interface has no total supply, and no `bool` to check](#sep41-gaps) |
+| `Pausable`, blocklists, admin burn | [Partly built in for Stellar assets, and your own code in a contract token](#issuer-controls) |
+
+## `msg.value`, `payable`, and `receive` {#msg-value}
+
+In Solidity, a `payable` function finds the ether already in the contract's balance when it starts running, and reads the amount from `msg.value`. A Stellar contract call doesn't carry any value with it. Instead, the function takes the amount as an ordinary argument, then pulls it from the user with a token transfer.
+
+<CodeGroup>
+
+```solidity Solidity
+mapping(address => uint256) public balanceOf;
+
+function deposit() external payable {
+    balanceOf[msg.sender] += msg.value;
+}
+```
+
+```rust Rust
+pub fn deposit(env: Env, user: Address, amount: i128) {
+    user.require_auth();
+    if amount <= 0 {
+        panic_with_error!(&env, VaultError::InvalidAmount);
+    }
+
+    // The constructor saved this address. For a vault that holds XLM,
+    // it's the address of XLM's Stellar Asset Contract.
+    let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+    let vault = env.current_contract_address();
+    TokenClient::new(&env, &token).transfer(&user, &vault, &amount);
+
+    let key = DataKey::Balance(user);
+    let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    env.storage().persistent().set(&key, &(balance + amount));
+}
+```
+
+</CodeGroup>
+
+There are a few differences worth noticing in the Rust version:
+
+- **The user is an argument, too.** There's no `msg.sender`, so `user.require_auth()` is what proves that `user` agreed to this call. See [Authorization for Solidity developers](/docs/learn/migrate/evm/design/authorization#msg-sender) for how that works.
+- **There's no `approve` step first.** The user's one authorization covers both `deposit` and the `transfer` nested inside it, so you can skip the [approve-then-deposit dance](/docs/learn/migrate/evm/design/authorization#approve-transferfrom). [Pull tokens inside the user's call](/docs/build/guides/tokens/stellar-asset-contract#pull) has more on this, including when you'd still want an allowance.
+- **You have to check the sign.** Amounts are `i128`, a _signed_ integer, so a negative amount is something a caller can actually pass. `uint256` was quietly handling that for you.
+
+The contract we're calling here is a [Stellar Asset Contract](/docs/tokens/stellar-asset-contract) (you'll often see it shortened to SAC). It's built into the network, and it gives an asset the same kind of interface an ERC-20 has. Every asset on Stellar has an address reserved for its SAC, and so does XLM. That's why there's nothing to wrap: as far as your contract is concerned, XLM was a token all along. WETH can take the day off.
+
+Nothing in your contract runs when tokens show up, either. The SAC doesn't call the recipient, and neither does anything in the standard token interface, so there's no equivalent to `receive` (or to the hooks in ERC-777 and ERC-1363). If your contract needs to react to a deposit, make the deposit a function that users call, as we did above. [Callbacks and hooks](/docs/learn/migrate/evm/design/call-patterns#callbacks-hooks) covers what to do with designs that depend on them.
+
+<Note>
+
+Stellar also has [payments that don't involve contracts](/docs/learn/migrate/evm/start/platform#classic-and-contracts) at all. A [payment operation](/docs/learn/fundamentals/transactions/list-of-operations#payment) moves an asset directly between two accounts, and it can't send to a contract address. A transaction that calls a contract can't hold any [other operations](/docs/learn/fundamentals/transactions/operations-and-transactions), so you can't bundle a payment with a contract call the way you'd attach ether to one. To fund a contract, call `transfer` on the asset's SAC.
+
+</Note>
+
+## Choosing between a Stellar asset and a contract token {#asset-or-token}
+
+On Ethereum, launching a token means deploying a contract. On Stellar you have two options, and the one that looks less familiar is usually the better place to start.
+
+**A Stellar asset** (also called a classic asset) is issued by an account, with no contract code to write or audit. Accounts hold it in a [trustline](/docs/learn/fundamentals/stellar-data-structures/accounts#trustlines), which is a ledger entry that an account creates to opt in to holding that particular asset. Contracts use it through its SAC, and don't need a trustline. Anyone can deploy the SAC for an asset, but somebody has to do it before a contract can touch the asset.
+
+**A contract token** is much closer to what you're used to: a contract that you write, deploy, and maintain, which stores its own balances. It implements [SEP-41](/docs/tokens/token-interface), the token interface that plays the role of ERC-20 here. The SAC implements SEP-41 as well, so a contract that only relies on that interface can work with both kinds.
+
+If you can, issue a Stellar asset. Wallets, exchanges, and anchors already know how to handle them, and you get tools for freezing and clawing back balances without writing any code. A contract token makes sense when you need something that an asset can't do:
+
+| If your token needs | Choose |
+| --- | --- |
+| To work with the wallets, exchanges, and anchors that already support Stellar assets | A Stellar asset |
+| To trade on Stellar's built-in exchange | A Stellar asset |
+| To freeze a holder, or burn from a holder's balance | A Stellar asset, where both are built in |
+| Custom logic on every transfer, like a fee | A contract token |
+| Something other than 7 decimals | A contract token |
+| Account balances bigger than an `int64` can hold | A contract token |
+| A switch that pauses every transfer at once | A contract token |
+| A total supply that other contracts can read | A contract token that keeps count |
+
+For more on the trade-offs, see [Stellar Assets and Contract Tokens](/docs/tokens). If you're porting a token and want to go function by function, head over to [ERC-20 on Stellar](/docs/learn/migrate/evm/standards/erc-20).
+
+## Decimals and `1e18` {#decimals}
+
+Every Stellar asset has exactly 7 decimals, XLM included. The smallest unit is called a stroop, so one whole token is `10_000_000` stroops where one ether is `1e18` wei. A contract token can return whatever it likes from `decimals()`, so if your contract accepts tokens it doesn't know in advance, read the value rather than assuming 7.
+
+It's tempting to run a find-and-replace on `1e18` and move on, but please don't! In a lot of Solidity code, `1e18` does more than one job, and only one of those jobs changes:
+
+- **An amount of tokens.** "At least one token" needs rescaling to the new decimals. Leave it at `1e18` with a 7-decimal asset, and your minimum deposit becomes a hundred billion tokens.
+- **A ratio.** A fee of `3e15` out of `1e18` is 0.3% no matter how many decimals the token has, so it stays as it is.
+- **A precision.** A share price scaled up by `1e18` (to hold on to digits during division) is also fine as it is.
+
+Here are all three in a vault, before and after:
+
+<CodeGroup>
+
+```solidity Solidity
+uint256 public constant MIN_DEPOSIT = 1e18;
+uint256 public constant FEE = 3e15;
+uint256 public constant PRICE_SCALE = 1e18;
+```
+
+```rust Rust
+/// One token. This is an amount, so it's rescaled to 7 decimals.
+pub const MIN_DEPOSIT: i128 = 10_000_000;
+
+/// 0.3%, read over 1e18. This is a ratio, so it's unchanged.
+pub const FEE: i128 = 3_000_000_000_000_000;
+
+/// The precision of a share price. Also unchanged.
+pub const PRICE_SCALE: i128 = 1_000_000_000_000_000_000;
+```
+
+</CodeGroup>
+
+With these constants, the fee on one token comes out to 0.003 tokens in both versions.
+
+You might be wondering whether there's still room to multiply by `1e18` now that you're working in an `i128` instead of a `uint256`. For a balance held by an account, there is: those are capped at `i64::MAX`, whether they sit in a trustline or in the account itself, and that multiplied by `1e18` still fits. Balances held by contracts can grow larger than that, though, as can intermediate results. [Fixed-point math](/docs/learn/migrate/evm/lookup/porting-solidity-math#fixed-point) and [multiply, then divide](/docs/learn/migrate/evm/lookup/porting-solidity-math#muldiv) go into the details.
+
+## Where amounts show up, and in what units {#amount-units}
+
+Once you start building a frontend or an indexer, you'll run into the same balance written a few different ways. Suppose an account holds 2.5 `astroDollar`, a Stellar asset:
+
+| Where you're looking | What you'll see |
+| --- | --- |
+| The asset's SAC (`balance`, `transfer`, and events) | `25000000`, an `i128` in stroops |
+| The trustline's ledger entry, from Stellar RPC | `25000000`, an `int64` in stroops |
+| A [Horizon](/docs/data/apis/horizon) response | `"2.5000000"`, a string in whole tokens |
+
+The JavaScript SDK follows the Horizon style when you build a payment operation, so it wants `"2.5"` there, but a contract call wants the integer. It's an easy one to mix up, and you'd be off by a factor of ten million. [Amount precision](/docs/learn/fundamentals/stellar-data-structures/assets#amount-precision) has the full story.
+
+## Payouts can fail because of the recipient {#payouts}
+
+Solidity's documentation recommends the [withdrawal pattern](https://docs.soliditylang.org/en/latest/common-patterns.html#withdrawal-from-contracts) because sending ether can fail: a recipient contract might revert, and take your function down with it. ERC-20 transfers mostly let you forget about that, since the standard doesn't ask a recipient to opt in to anything. (The exception is a token with a blocklist, like USDC, where a transfer to a blocked address reverts.)
+
+On Stellar, you'll want that old habit back, even for ordinary tokens. No recipient code runs, but the recipient's _state_ matters. These are the cases you're most likely to meet when you're sending a Stellar asset:
+
+| What you're sending, and to whom | What happens |
+| --- | --- |
+| An asset, to an account with no trustline for it (or an account that doesn't exist) | Fails with `Error(Contract, #13)` |
+| An asset, to a holder that the issuer has frozen or hasn't approved yet | Fails with `Error(Contract, #11)` |
+| An asset, to an account whose trustline limit is too low | Fails with `Error(Contract, #10)` |
+| XLM, to an account that doesn't exist, for a positive amount below twice the [base reserve](/docs/learn/fundamentals/lumens#base-reserves) | Fails with `Error(Contract, #14)` |
+| XLM, to an account that doesn't exist, for at least twice the base reserve | Works, and creates the account |
+| An asset, to a contract address | Works with no trustline, unless the issuer has to approve holders first |
+
+Twice the base reserve is currently 1 XLM. [Pay out from a contract](/docs/build/guides/tokens/pay-out-from-a-contract#recipient-states) has the longer list with the host's messages, and the [error table](/docs/tokens/stellar-asset-contract#contract-errors) explains every code the SAC can return.
+
+### One failure stops every payout {#whole-call}
+
+If a token transfer fails, the contract that called it fails too, and everything in that call is rolled back. Picture a `pay_rewards` function that loops over your depositors. If the second depositor never added a trustline, the first one doesn't get paid either, and neither does anybody after them. Trustlines can also be removed, so a list that worked last week might not work today.
+
+### The withdrawal pattern still works {#redesigns}
+
+The fix will look familiar. Record what each person is owed, and let them come and claim it:
+
+<CodeGroup>
+
+```solidity Solidity
+mapping(address => uint256) public owed;
+
+function claim() external {
+    uint256 amount = owed[msg.sender];
+    owed[msg.sender] = 0;
+    (bool ok,) = msg.sender.call{value: amount}("");
+    require(ok, "payout failed");
+}
+```
+
+```rust Rust
+pub fn claim(env: Env, user: Address) {
+    user.require_auth();
+    let key = DataKey::Owed(user.clone());
+    let amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    if amount == 0 {
+        panic_with_error!(&env, VaultError::NothingToClaim);
+    }
+    env.storage().persistent().remove(&key);
+
+    let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+    let vault = env.current_contract_address();
+    TokenClient::new(&env, &token).transfer(&vault, &user, &amount);
+}
+```
+
+</CodeGroup>
+
+Now a recipient who can't receive only blocks themselves. Their claim fails, the record rolls back along with it, and they can try again once they've added a trustline. The record is a persistent storage entry, which means it has a lifetime that somebody needs to extend while the money sits unclaimed. [Storage for Solidity developers](/docs/learn/migrate/evm/design/storage) covers how to plan for that.
+
+There are two variations you might consider:
+
+- **Try each transfer, and record the failures.** The generated client has a `try_transfer` method that hands you the error instead of failing your whole call. You can pay most people immediately, and leave a claim for the rest. This design has a few sharp edges (not every failure can be caught, for one), so read through [the complete example](/docs/build/guides/tokens/pay-out-from-a-contract#try-and-record) before you use it.
+- **Add the trustline as part of the claim.** The SAC has a `trust` function that creates a trustline from inside a contract call, as long as the account holder authorizes it and has enough XLM for the extra reserve. See [Add the trustline in the claim](/docs/build/guides/tokens/pay-out-from-a-contract#claim-with-trustline).
+
+<Warning>
+
+Catching errors doesn't make a long loop safe. Each transfer writes a balance and emits an event, and both of those count against [per-transaction limits](/docs/networks/resource-limits-fees#transaction-limits). If anybody can join the list of recipients, somebody can make it too long to pay. Process a bounded batch in each call.
+
+</Warning>
+
+## `balanceOf(address(this))` {#balance-accounting}
+
+You've probably been warned not to use a contract's own token balance for accounting, because anybody can send it tokens and [shift your share price](/docs/learn/migrate/evm/standards/erc-4626#inflation-attack). The same advice applies here, and it covers XLM as well. A Solidity contract can at least turn down a plain ether transfer by leaving out `receive` and `fallback` (even if a `selfdestruct` can still force some in). A Stellar contract has no such option, since XLM arrives like any other token, without running your code.
+
+So, keep your own record of what came in through your functions, and do your math with that. The vault at the top of this page does this with its `Balance` entries. A vault that prices shares needs more than that, because burning shares moves the price too ([the inflation attack](/docs/learn/migrate/evm/standards/erc-4626#inflation-attack)).
+
+Your record can also end up _higher_ than the real balance. If an asset's issuer has turned on clawback, the asset's admin can take tokens back from your contract's balance, and your contract won't hear about it. If you accept assets like that, compare your record with the actual balance before you pay out. [Receive tokens](/docs/build/guides/tokens/stellar-asset-contract#receive) shows both cases.
+
+## `totalSupply` and the `bool` from `transfer` {#sep41-gaps}
+
+There are two parts of ERC-20 that you won't find in SEP-41.
+
+The first is `totalSupply`. Neither the interface nor the SAC has a function for it, so a contract token that wants to report its supply keeps its own count. There's a cost to consider here: every mint and every burn then writes to the same storage entry, so those transactions [can't run in parallel](/docs/learn/fundamentals/contract-development/storage/persisting-data#footprints-and-parallel-contention) with each other. If nobody needs the number on-chain, you can work it out from `mint`, `burn`, and `clawback` events instead.
+
+The second is the return value. An ERC-20 `transfer` returns a `bool` that callers are supposed to check (and that some tokens famously don't return at all), which is why `SafeERC20` exists. SEP-41's `transfer` returns nothing. It either works, or it fails and takes the calling contract with it, so there's nothing to check and nothing to forget. When you'd rather handle the failure yourself, use `try_transfer`. [When a call fails](/docs/learn/migrate/evm/design/call-patterns#failing-calls) explains what you can and can't catch.
+
+## Pausing, freezing, and admin burns {#issuer-controls}
+
+In Solidity, you'd probably reach for `ERC20Pausable`, then add a blocklist (OpenZeppelin has one in its community contracts) and an admin burn of your own. With a Stellar asset, most of this already exists. The issuer turns on features with [flags](/docs/tokens/control-asset-access#controlling-access-to-an-asset-with-flags) on their account, and an admin uses them through the SAC. The admin is the issuer by default, but it can be [handed to a contract](/docs/build/guides/tokens/custom-sac-admin), so you can put a multisig or your own rules in front of it. The issuer account keeps its own powers, though: until you lock it, it can still mint, claw back, and change trustline flags with ordinary operations, outside those rules. If you're porting a permissioned token like ERC-3643, [a Stellar asset with issuer controls](/docs/learn/migrate/evm/standards/erc-3643#classic-asset) lines these up with what a T-REX agent does.
+
+| What you want to do | With a Stellar asset | With a contract token |
+| --- | --- | --- |
+| Pause every transfer | Not available | Check a flag in every function that moves tokens |
+| Freeze one holder | `set_authorized(holder, false)`, if the issuer set the revocable flag. An account's open offers [can still trade](/docs/learn/migrate/evm/standards/erc-3643#classic-asset) | Write it yourself |
+| Approve holders before they can receive | The authorization required flag, then `set_authorized(holder, true)` | Write it yourself |
+| Burn from a holder | `clawback(from, amount)`, if the issuer set the clawback flag | Write it yourself |
+
+<Warning>
+
+Decide on clawback before you launch. The flag only affects trustlines and contract balances created _after_ the issuer sets it, so you can't turn it on later and reach the people who already hold your asset.
+
+</Warning>
+
+Making a contract the admin doesn't give you a hook into `transfer`. The SAC never asks the admin about ordinary transfers, so an admin contract can freeze holders one at a time, but it can't inspect or block a particular payment. If you need that, or you need a real pause button, you need a contract token.
+
+In a contract token, a pause looks a lot like the `whenNotPaused` modifier. It's just a function that you call first:
+
+```rust
+fn transfer(env: Env, from: Address, to: MuxedAddress, amount: i128) {
+    when_not_paused(&env);
+    from.require_auth();
+    // Refuse a negative amount, or transfer(a, b, -600) moves 600 from b to a
+    check_amount(&env, amount);
+    move_balance(&env, &from, &to.address(), amount);
+}
+
+fn when_not_paused(env: &Env) {
+    if AstroToken::paused(env.clone()) {
+        panic_with_error!(env, TokenError::Paused);
+    }
+}
+
+fn check_amount(env: &Env, amount: i128) {
+    if amount < 0 {
+        panic_with_error!(env, TokenError::NegativeAmount);
+    }
+}
+```
+
+`transfer_from`, `burn`, and `burn_from` all need the same check. OpenZeppelin's Solidity `ERC20` sends every transfer, mint, and burn through one `_update` function, so there's a single place to put it. Here, it's easy to miss one.
+
+An admin burn needs its own name, because SEP-41 already uses `burn(from, amount)` for the holder's own burn, and a contract can't export two functions with the same name. `clawback` is a good choice, since SEP-41 defines an event for it:
+
+```rust
+pub fn clawback(env: Env, from: Address, amount: i128) {
+    admin(&env).require_auth();
+    check_amount(&env, amount);
+    subtract(&env, &from, amount);
+    Clawback { from, amount }.publish(&env);
+}
+```
+
+We left the pause check out of this one on purpose, so that an admin can still act while the token is paused. You might decide differently for yours.
+
+If you'd rather not write these from scratch, [OpenZeppelin's Stellar contracts](/docs/tools/openzeppelin-contracts) have a `#[when_not_paused]` macro, along with allowlist, blocklist, and total supply extensions. Their 0.8.0 release builds with soroban-sdk 28, so check the version before you add it to a project.
+
+## Testing your payouts {#test}
+
+This is a spot where a passing test can fool you. Two defaults in the SDK's test environment will hide most of the failures in the [payouts table](#payouts):
+
+- **`Address::generate` gives you a contract address.** Contracts don't need trustlines, so your "user" will happily accept any asset you send. To test a missing trustline, you need an actual account as the recipient.
+- **The base reserve is 0.** That means sending a single stroop of XLM to an account that doesn't exist will work, and create the account. Call `env.ledger().set_base_reserve(5_000_000)` to match the current value of 0.5 XLM.
+
+Setting up an account takes a little more ceremony than `vm.deal`. You write its ledger entry into the test environment, and then another one for its trustline. [Accounts and trustlines](/docs/build/guides/tokens/stellar-asset-contract#accounts-and-trustlines) has helper functions that you can copy.
+
+Once you have a realistic recipient, the generated client's `try_` methods do the job of `vm.expectRevert`:
+
+```rust
+let result = token.try_transfer(&vault, &recipient, &amount);
+assert_eq!(result, Err(Ok(Error::from_contract_error(13))));
+```
+
+For the rest of Foundry's cheatcodes, see [Testing for Foundry users](/docs/build/guides/testing/coming-from-foundry#mapping).
+
+## Related pages {#related}
+
+- [ERC-20 on Stellar](/docs/learn/migrate/evm/standards/erc-20): every function and event, matched to SEP-41.
+- [ERC-721 on Stellar](/docs/learn/migrate/evm/standards/erc-721): the same thing for NFTs and SEP-50.
+- [Use a token from a contract](/docs/build/guides/tokens/stellar-asset-contract): receiving, pulling, and testing with tokens.
+- [Pay out from a contract](/docs/build/guides/tokens/pay-out-from-a-contract): complete code for the payout designs.

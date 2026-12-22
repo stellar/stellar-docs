@@ -1,0 +1,676 @@
+---
+title: Testing for Foundry users
+sidebarTitle: Coming from Foundry
+description: "Port your Foundry tests to Stellar smart contracts: what forge test, vm.prank, vm.warp, vm.expectRevert, deal, fuzzing, fork tests, and the gas report become in Rust, with one test file ported side by side."
+---
+
+If you've been writing Solidity for a while, you've probably got some well-worn Foundry habits: a `setUp()` function, a `vm.prank` before every call that matters, an `expectRevert` or two, and a gas snapshot keeping everyone honest in CI. The good news is that most of those habits carry over. Tests for Stellar smart contracts are plain Rust tests that live right next to your contract, and you run them with `cargo test`. Each test creates its own environment, an `Env`, with `Env::default()`. That environment runs the same host code that validators use to run contracts on the network, with test utilities turned on and an in-memory ledger standing in for the real one.
+
+A few things do work differently, and they're worth knowing before you port anything. There's no `msg.sender` to impersonate, so instead of pranking a caller, a test says which addresses have authorized which calls. Each contract call your test makes is checked against Mainnet's per-transaction resource limits, without any setting from you. And nothing prints a gas report, though we'll put together a pretty decent stand-in.
+
+On this page, we'll map Foundry's features to their Stellar counterparts, port a Foundry test file to Rust one line at a time, and then dig into gas, limits, and the things that tend to trip people up.
+
+## Before you start {#before-you-start}
+
+- Rust, the `wasm32v1-none` target, and the Stellar CLI, installed as the [setup guide](/docs/build/smart-contracts/getting-started/setup) describes.
+- A contract workspace. `stellar contract init` creates one for you, with a sample contract and a test file that `cargo test` already runs.
+- `soroban-sdk` as a dev-dependency with its `testutils` feature turned on. The workspace from `stellar contract init` sets that up, too.
+
+## Foundry features and their Stellar counterparts {#mapping}
+
+Here's the map. The last column starts with how close the match is: **Exists** when something on Stellar does the same job, **Partial** when it does part of the job (and the row says which part is missing), and **None** when you'll need a workaround.
+
+| Foundry | On Stellar | How close, and what's different |
+| --- | --- | --- |
+| `forge test`, `setUp()` | [`cargo test`](/docs/build/guides/testing/unit-tests) | **Exists.** There's no setup hook. Each test creates its own `Env` and registers its contracts, usually by calling a setup function you write. The Rust test harness runs tests in parallel, each in its own isolated environment. |
+| `vm.prank`, `vm.startPrank` | [`mock_auths`, `mock_all_auths`](/docs/build/guides/testing/test-contract-auth#modes) | **Partial.** There's no caller to set. `mock_auths` supplies the exact authorization entries a call needs, and enforces them. `mock_all_auths` lets authorization checks pass with no signature at all. [Testing authorization](/docs/learn/migrate/evm/design/authorization#test) covers what each one can and can't prove. |
+| `vm.warp`, `vm.roll` | `env.ledger()`: `set_timestamp`, `set_sequence_number`, or `with_mut` | **Exists.** One thing to watch: Ethereum storage never expires, but Stellar storage does. Moving the sequence number (Stellar's block number) past an entry's lifetime expires that entry. Moving only the timestamp expires nothing, because lifetimes are counted in ledgers. [Simulate an expired entry](/docs/build/guides/archival/test-ttl-extension#expired-entry) shows how. |
+| `vm.deal`, forge-std's `deal` for an ERC-20 | `env.register_stellar_asset_contract_v2`, then `StellarAssetClient::mint` | **Exists.** There's no ETH-style balance that comes with a call: XLM moves through its own Stellar Asset Contract (the built-in token contract for a Stellar asset), like every other Stellar asset. In a test, register a Stellar Asset Contract as your token, and mint to anyone who needs a balance. [Testing with the Stellar Asset Contract](/docs/build/guides/tokens/stellar-asset-contract#testing) has more. |
+| `vm.expectRevert` | The client's `try_` methods | **Exists.** `try_withdraw(...)` returns `Err(Ok(error))` with your contract's own error. A failure inside the host, like a failed authorization or a re-entry, comes back without its cause, and a call over the instruction limit panics even through `try_`. For the instruction limit, use `#[should_panic(expected = "...")]`. Unlike `vm.expectRevert`, it passes on a matching panic _anywhere_ in the test, so make the failing call the last one. [The port below](#port-a-test) shows both. |
+| `vm.expectEmit` | [`env.events().all()`](/docs/build/guides/testing/test-contract-events) | **Exists.** It returns the events of the last contract call, so you compare them _after_ the call, the way you would with `vm.recordLogs()` and `vm.getRecordedLogs()`, instead of declaring them before it with `vm.expectEmit`. |
+| `vm.store`, `vm.load` | `env.as_contract(&id, \|\| ...)` | **Exists.** Code inside the closure runs as the contract, so it reads and writes storage through the contract's own keys. There are no slot numbers to work out or to look up with `stdstore`. [Testing lifetimes](/docs/learn/migrate/evm/design/storage#test) uses it to read an entry's lifetime. |
+| `vm.mockCall` | [A mock contract](/docs/build/guides/testing/mocking) | **Partial.** Register a small contract that implements the dependency's interface, and pass its address in place of the real one. Unlike `vm.mockCall`, it replaces the whole dependency, not one function of it, so implement every function your contract calls. |
+| `forge test --fork-url`, `--fork-block-number`, `vm.createSelectFork` | [`stellar snapshot create`](/docs/build/guides/testing/fork-testing), then `Env::from_ledger_snapshot_file` | **Partial.** `stellar snapshot create --address ... --ledger ...` copies the contracts you name, with their data, from a history archive into a file that a test loads. With stellar-cli 30.1.0, the file is missing the contract's Wasm, so you have to add it yourself: see [fork tests with today's CLI](#fork-tests). Nothing fetches the rest of the state on demand. If you really need that, you can implement the SDK's `SnapshotSource` trait and pass it to `Env::from_ledger_snapshot` in a `SnapshotSourceInput`. |
+| Testing against a deployed contract's code | [`stellar contract fetch`, then `contractimport!`](/docs/build/guides/testing/integration-tests) | **Exists.** Download the deployed contract's Wasm, and import it into your test. |
+| Fuzz tests | [`cargo-fuzz` or `cargo-afl`](/docs/build/guides/testing/fuzzing), or [property tests](/docs/build/smart-contracts/example-contracts/fuzzing#converting-a-fuzz-test-to-a-property-test) | **Exists**, though it's less automatic. Foundry fuzzes any test function that takes parameters. Here, coverage-guided fuzzing is a separate target with its own command (`cargo-fuzz` needs nightly Rust, and `cargo-afl` runs on stable). Property tests, written with `proptest` and the SDK's `SorobanArbitrary` trait, run inside `cargo test`. |
+| Invariant tests (`invariant_` functions, `targetContract`) | [A fuzz target that runs a list of steps](/docs/build/smart-contracts/example-contracts/fuzzing#a-more-complex-fuzz-test) | **Partial.** Nothing generates random sequences of calls for you. You describe the steps a fuzzer can choose from, run them in a loop, and check your invariants after each one. |
+| `forge coverage` | [`cargo llvm-cov test`](/docs/build/guides/testing/code-coverage) | **Exists.** It reports on your Rust source, so it counts the contracts your tests register natively (as Rust), not the ones registered from Wasm. |
+| `forge test --mutate` | [`cargo mutants`](/docs/build/guides/testing/mutation-testing) | **Exists.** |
+| `forge test --gas-report`, `forge snapshot` | `env.cost_estimate().resources()` | **None.** You can read what the last call used, one resource at a time. A test that checks each function against a bound stands in for both commands, and we'll write one in [the gas report and gas snapshots](#gas-report). |
+| The test's gas limit | Mainnet's per-transaction limits | **Exists**, and it's on by default. See [gas limits in tests](#limits). |
+
+The Rust tools in this table (`cargo-fuzz`, `cargo-afl`, `proptest`, `cargo-llvm-cov`, and `cargo-mutants`) are the ones the Stellar testing guides use. They're open-source projects outside Stellar, not recommendations.
+
+Some parts of testing a Stellar contract have no Foundry feature to compare with. Each one has its own page:
+
+- **Authorization**, and what `mock_all_auths` lets through without a word: [Testing authorization](/docs/learn/migrate/evm/design/authorization#test).
+- **A redesigned re-entry, callback, or flash loan**: [Testing your new design](/docs/learn/migrate/evm/design/call-patterns#test).
+- **Lifetimes and expiry**, where a test moves the ledger past an entry's lifetime: [Testing lifetimes](/docs/learn/migrate/evm/design/storage#test).
+- **Payouts**, which can pass a test and still fail on the network: [Testing your payouts](/docs/learn/migrate/evm/design/tokens-and-value#test).
+- **Test snapshots**: after a test runs, the SDK writes a JSON file with the ledger state and events it ended with, under `test_snapshots/`. [Differential tests with test snapshots](/docs/build/guides/testing/differential-tests-with-test-snapshots) shows how to use them.
+
+Looking for Anvil, `forge test -vvvv` traces, or a debugger? Those are on [the EVM tools page](/docs/learn/migrate/evm/lookup/tools#test).
+
+## Fork tests with today's CLI {#fork-tests}
+
+`stellar snapshot create` is the closest thing to `--fork-url`, but with stellar-cli 30.1.0 it saves less than you'd expect. A snapshot of a contract holds only the contract's storage entries (its instance and its data), without the contract's Wasm, and a snapshot of an account address comes out empty. A test that loads that file and calls the contract fails:
+
+```text wrap
+HostError: Error(Storage, MissingValue)
+...
+   2: [Diagnostic Event] topics:[error, Error(Storage, MissingValue)], data:"trying to get non-existing value for contract code"
+```
+
+Until the CLI saves the code too, fetch the Wasm yourself, and upload it into the test's environment before the first call. Only the contracts you name end up in the file, so name every contract your test calls, and every contract those call in turn (the vault's token, for example). Accounts can't be saved, so a test that moves a classic account's tokens has to add that account itself. And if you pick a ledger with `--ledger`, it has to be a checkpoint, which is one in every 64: the ledger number plus one is a multiple of 64. Run both commands in your contract's folder, since the test reads the two files from there:
+
+```bash
+stellar snapshot create --address C... --network testnet --out snapshot.json
+stellar contract fetch --id C... --network testnet -o vault.wasm
+```
+
+```rust title="src/test.rs"
+extern crate std;
+
+use soroban_sdk::{Address, Bytes, Env};
+
+// The Wasm you fetched, read when the test compiles.
+mod vault {
+    soroban_sdk::contractimport!(file = "vault.wasm");
+}
+
+const VAULT: &str = "C..."; // the contract you took the snapshot of
+const USER: &str = "G..."; // an address that holds shares in it
+
+#[test]
+fn reads_the_forked_vault() {
+    let env = Env::from_ledger_snapshot_file("snapshot.json");
+    // The snapshot has the contract's data, but not its code, so add the code first.
+    let wasm = std::fs::read("vault.wasm").unwrap();
+    env.deployer()
+        .upload_contract_wasm(Bytes::from_slice(&env, &wasm));
+
+    let vault = vault::Client::new(&env, &Address::from_str(&env, VAULT));
+    assert!(vault.shares(&Address::from_str(&env, USER)) > 0);
+}
+```
+
+With the upload, the test reads the vault's real data from the snapshot. Without it, the test fails as above. This is a limit of stellar-cli 30.1.0, so check whether a newer release saves the contract's code before you rely on the workaround.
+
+Don't test lifetimes on a snapshot, either. The CLI writes every entry with the longest possible lifetime, so nothing in the file expires, and a test of `extend_ttl` on it proves nothing. Test lifetimes on entries that your test creates.
+
+## A Foundry test ported to Rust {#port-a-test}
+
+Let's port a real test file. Our example is a small vault that takes deposits of one token and credits one share per token. Here it is in both languages. The Rust version is written the way a Stellar contract would be: `deposit` and `withdraw` take the user's address as an argument and check that user's authorization, instead of reading `msg.sender`.
+
+<CodeGroup>
+
+```solidity Solidity
+// src/ShareVault.sol
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.38;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+
+contract ShareVault {
+    IERC20 public immutable token;
+    mapping(address => uint256) public shares;
+
+    event Deposit(address indexed user, uint256 amount);
+
+    error NotEnoughShares();
+
+    constructor(IERC20 token_) {
+        token = token_;
+    }
+
+    // The caller has to approve the vault first.
+    function deposit(uint256 amount) external {
+        require(token.transferFrom(msg.sender, address(this), amount), "transfer failed");
+        shares[msg.sender] += amount;
+        emit Deposit(msg.sender, amount);
+    }
+
+    function withdraw(uint256 amount) external returns (uint256) {
+        if (amount > shares[msg.sender]) revert NotEnoughShares();
+        shares[msg.sender] -= amount;
+        require(token.transfer(msg.sender, amount), "transfer failed");
+        return amount;
+    }
+}
+```
+
+```rust Rust
+// contracts/vault/src/lib.rs
+#![no_std]
+use soroban_sdk::{
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env,
+};
+
+#[contracttype]
+pub enum DataKey {
+    Token,
+    Shares(Address),
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    NotEnoughShares = 1,
+    NonPositiveAmount = 2,
+}
+
+#[contractevent]
+pub struct Deposit {
+    #[topic]
+    pub user: Address,
+    pub amount: i128,
+}
+
+#[contract]
+pub struct Vault;
+
+#[contractimpl]
+impl Vault {
+    pub fn __constructor(env: Env, token: Address) {
+        env.storage().instance().set(&DataKey::Token, &token);
+    }
+
+    // The user signs this call, and the token transfer happens inside it, so there's no approve.
+    // An i128 can be negative, unlike a uint256, so both functions refuse that first.
+    pub fn deposit(env: Env, user: Address, amount: i128) -> Result<(), Error> {
+        user.require_auth();
+        if amount <= 0 {
+            return Err(Error::NonPositiveAmount);
+        }
+        let vault = env.current_contract_address();
+        token::TokenClient::new(&env, &Self::token(env.clone())).transfer(&user, &vault, &amount);
+        let held = Self::shares(env.clone(), user.clone());
+        let key = DataKey::Shares(user.clone());
+        env.storage().persistent().set(&key, &(held + amount));
+        Deposit { user, amount }.publish(&env);
+        Ok(())
+    }
+
+    pub fn withdraw(env: Env, user: Address, shares: i128) -> Result<i128, Error> {
+        user.require_auth();
+        if shares <= 0 {
+            return Err(Error::NonPositiveAmount);
+        }
+        let held = Self::shares(env.clone(), user.clone());
+        if shares > held {
+            return Err(Error::NotEnoughShares);
+        }
+        let key = DataKey::Shares(user.clone());
+        env.storage().persistent().set(&key, &(held - shares));
+        let vault = env.current_contract_address();
+        token::TokenClient::new(&env, &Self::token(env.clone())).transfer(&vault, &user, &shares);
+        Ok(shares)
+    }
+
+    pub fn shares(env: Env, user: Address) -> i128 {
+        let key = DataKey::Shares(user);
+        env.storage().persistent().get(&key).unwrap_or(0)
+    }
+
+    pub fn token(env: Env) -> Address {
+        env.storage().instance().get(&DataKey::Token).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod test;
+```
+
+</CodeGroup>
+
+And here are the tests. The Foundry file has three: a deposit that credits shares, a withdrawal by the wrong address, and a withdrawal of more shares than the user holds. The Rust file runs the same three tests against the Rust vault. It registers the vault natively, which means the test compiles the contract as ordinary Rust and calls it without the Wasm virtual machine. That's quick, and it's what you'll want for most tests (we'll get to the exceptions in a bit).
+
+<CodeGroup>
+
+```solidity Solidity
+// test/ShareVault.t.sol
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.38;
+
+import {Test} from "forge-std/Test.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {ShareVault} from "../src/ShareVault.sol";
+
+contract TestToken is ERC20 {
+    constructor() ERC20("Test", "TST") {}
+}
+
+contract ShareVaultTest is Test {
+    TestToken token;
+    ShareVault vault;
+    address user = address(0xB0B);
+    address attacker = address(0xBAD);
+
+    event Deposit(address indexed user, uint256 amount);
+
+    function setUp() public {
+        token = new TestToken();
+        vault = new ShareVault(token);
+        deal(address(token), user, 1000);
+    }
+
+    function test_DepositCreditsShares() public {
+        vm.prank(user);
+        token.approve(address(vault), 1000);
+
+        vm.expectEmit(address(vault));
+        emit Deposit(user, 1000);
+        vm.prank(user);
+        vault.deposit(1000);
+
+        assertEq(vault.shares(user), 1000);
+        assertEq(token.balanceOf(user), 0);
+        assertEq(token.balanceOf(address(vault)), 1000);
+    }
+
+    function test_WithdrawByOtherAddressReverts() public {
+        vm.prank(user);
+        token.approve(address(vault), 1000);
+        vm.prank(user);
+        vault.deposit(1000);
+
+        vm.prank(attacker);
+        vm.expectRevert(ShareVault.NotEnoughShares.selector);
+        vault.withdraw(1000);
+    }
+
+    function test_WithdrawMoreThanHeldReverts() public {
+        vm.prank(user);
+        token.approve(address(vault), 1000);
+        vm.prank(user);
+        vault.deposit(1000);
+
+        vm.prank(user);
+        vm.expectRevert(ShareVault.NotEnoughShares.selector);
+        vault.withdraw(1001);
+    }
+}
+```
+
+```rust Rust
+// contracts/vault/src/test.rs
+use super::*;
+use soroban_sdk::testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke};
+use soroban_sdk::token::{StellarAssetClient, TokenClient};
+use soroban_sdk::{Event, IntoVal, InvokeError};
+
+struct Setup<'a> {
+    env: Env,
+    token: TokenClient<'a>,
+    vault: VaultClient<'a>,
+    user: Address,
+}
+
+/// Our `setUp()`: a Stellar Asset Contract as the token, the vault, and 1,000 tokens minted to
+/// the user (in place of forge-std's `deal`).
+fn setup<'a>() -> Setup<'a> {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let token = env.register_stellar_asset_contract_v2(admin).address();
+    let vault = VaultClient::new(&env, &env.register(Vault, (&token,)));
+    let user = Address::generate(&env);
+    StellarAssetClient::new(&env, &token)
+        .mock_all_auths()
+        .mint(&user, &1000);
+    let token = TokenClient::new(&env, &token);
+    Setup {
+        env,
+        token,
+        vault,
+        user,
+    }
+}
+
+/// The user's deposit of 1,000. One authorization entry covers the deposit and the token
+/// transfer the vault makes inside it.
+fn deposit(s: &Setup) {
+    let auth = [MockAuth {
+        address: &s.user,
+        invoke: &MockAuthInvoke {
+            contract: &s.vault.address,
+            fn_name: "deposit",
+            args: (&s.user, 1000_i128).into_val(&s.env),
+            sub_invokes: &[MockAuthInvoke {
+                contract: &s.token.address,
+                fn_name: "transfer",
+                args: (&s.user, &s.vault.address, 1000_i128).into_val(&s.env),
+                sub_invokes: &[],
+            }],
+        },
+    }];
+    s.vault.mock_auths(&auth).deposit(&s.user, &1000);
+}
+
+#[test]
+fn deposit_credits_shares() {
+    let s = setup();
+    deposit(&s);
+
+    let expected = Deposit {
+        user: s.user.clone(),
+        amount: 1000,
+    };
+    assert_eq!(
+        s.env.events().all().filter_by_contract(&s.vault.address),
+        [expected.to_xdr(&s.env, &s.vault.address)]
+    );
+    assert_eq!(s.vault.shares(&s.user), 1000);
+    assert_eq!(s.token.balance(&s.user), 0);
+    assert_eq!(s.token.balance(&s.vault.address), 1000);
+}
+
+/// Calls `withdraw(user, shares)` with one authorization entry, from `signer`.
+fn try_withdraw_as(
+    s: &Setup,
+    signer: &Address,
+    shares: i128,
+) -> Result<Result<i128, soroban_sdk::Error>, Result<Error, InvokeError>> {
+    let auth = [MockAuth {
+        address: signer,
+        invoke: &MockAuthInvoke {
+            contract: &s.vault.address,
+            fn_name: "withdraw",
+            args: (&s.user, shares).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }];
+    s.vault.mock_auths(&auth).try_withdraw(&s.user, &shares)
+}
+
+#[test]
+fn withdraw_for_another_user_fails_auth() {
+    let s = setup();
+    deposit(&s);
+
+    // The attacker signs a withdrawal of the user's shares: the user's require_auth fails.
+    let attacker = Address::generate(&s.env);
+    let result = try_withdraw_as(&s, &attacker, 1000);
+    assert_eq!(result, Err(Err(InvokeError::Abort)));
+    assert_eq!(s.vault.shares(&s.user), 1000);
+
+    // The same call, signed by the user, goes through. So the signer was the only problem.
+    assert_eq!(try_withdraw_as(&s, &s.user, 1000), Ok(Ok(1000)));
+}
+
+#[test]
+fn withdraw_over_balance_returns_error() {
+    let s = setup();
+    deposit(&s);
+
+    let result = try_withdraw_as(&s, &s.user, 1001);
+    assert_eq!(result, Err(Ok(Error::NotEnoughShares)));
+    assert_eq!(s.vault.shares(&s.user), 1000);
+}
+```
+
+</CodeGroup>
+
+Here's where each Foundry line went:
+
+| Foundry | Rust, and what changed |
+| --- | --- |
+| `function setUp() public` | `fn setup<'a>() -> Setup<'a>`, called at the start of each test, since the harness has no setup hook |
+| `address user = address(0xB0B)` or `makeAddr("user")` | `Address::generate(&env)`, from the `testutils::Address` trait |
+| `deal(address(token), user, 1000)` | `.mint(&user, &1000)` on a `StellarAssetClient`, under `mock_all_auths()` so the token's admin can mint |
+| `vm.prank(user)`, `token.approve(...)`, `vm.prank(user)`, `vault.deposit(1000)` | `vault.mock_auths(&auth).deposit(&user, &1000)`. One entry from the user covers the deposit and the token transfer inside it, so there's no `approve` |
+| `vm.expectEmit(address(vault))`, `emit Deposit(user, 1000)` | After the call, `env.events().all().filter_by_contract(&vault.address)`, compared with `assert_eq!` to the expected event's `to_xdr` |
+| `vm.prank(attacker)`, `vm.expectRevert(...)`, `withdraw(1000)` | `try_withdraw_as(&s, &attacker, 1000)` returns `Err(Err(InvokeError::Abort))`, because the user's `require_auth` fails before the vault looks at any balance. The same call signed by the user then succeeds |
+| `vm.prank(user)`, `vm.expectRevert(...)`, `withdraw(1001)` | `try_withdraw_as(&s, &s.user, 1001)` returns `Err(Ok(Error::NotEnoughShares))`, checked with `assert_eq!` |
+| `assertEq(vault.shares(user), 1000)` | `assert_eq!(vault.shares(&user), 1000)` |
+
+The biggest change is in the deposit. In Solidity, the user makes two calls: `approve`, then `deposit`. In Rust, the user signs one authorization entry for `deposit(user, 1000)`, and that entry also covers the token's `transfer(user, vault, 1000)` underneath it, which is exactly what the `MockAuth` in our `deposit()` helper spells out. The vault pulls the tokens inside the call the user signed, so there's nothing to approve. [`approve` and `transferFrom`](/docs/learn/migrate/evm/design/authorization#approve-transferfrom) explains the pattern.
+
+The second test is sneakier: it passes in both languages, but for different reasons. Solidity's `withdraw` acts on `msg.sender`, so the attacker's call reverts with `NotEnoughShares()` simply because the attacker doesn't hold any shares. Rust's `withdraw(user, shares)` names the user whose shares it burns, and an authorization entry from the attacker fails the user's `require_auth` ([`msg.sender` and `require_auth`](/docs/learn/migrate/evm/design/authorization#msg-sender) has the details). A failure inside the host comes back from `try_withdraw` as `Err(Err(InvokeError::Abort))`, with no cause attached ([Test a call that fails authorization](/docs/build/guides/testing/test-contract-auth#failed-authorization)). So the test pins the cause down another way: it makes the same call with the user's own entry, and that one goes through. The only thing that changed was the signer.
+
+You might be tempted to reach for `#[should_panic(expected = "Error(Auth, InvalidAction)")]` instead, which passes when the test panics with a message containing that text. Be careful with it: `vm.expectRevert` covers only the next call, but `#[should_panic]` covers the _whole_ test. If the deposit before the withdrawal had a broken authorization entry, it would fail with that same error, and a `#[should_panic]` test would still pass without ever testing the withdrawal. With `try_` and exact matches, a broken deposit fails all three tests, which is what you want.
+
+## Running the tests {#check}
+
+Run `cargo test` in the vault's folder. The `--test-threads=1` flag isn't required, but it keeps the output in the same order every time:
+
+```bash
+cargo test -- --test-threads=1
+```
+
+```text
+running 3 tests
+test test::deposit_credits_shares ... ok
+test test::withdraw_for_another_user_fails_auth ... ok
+test test::withdraw_over_balance_returns_error ... ok
+```
+
+Like `forge test`, `cargo test` hides what a passing test prints. Add `--nocapture` after the `--` when you want to see it.
+
+On the Solidity side, `forge test` runs the three Foundry tests (with forge-std and OpenZeppelin Contracts installed), and they pass on Foundry 1.7.1 and 1.11.0.
+
+## The gas report and gas snapshots {#gas-report}
+
+In Foundry, `forge test --gas-report` prints a table for each contract: its deployment cost and size, and then the minimum, average, median, and maximum gas of each function, with the number of calls. `forge snapshot` writes one gas figure per test to `.gas-snapshot`, and `forge snapshot --check` fails when a test's gas differs from the file in either direction, unless the difference is within the percentage you pass to `--tolerance`.
+
+Neither the Stellar CLI nor the SDK has a report or a snapshot like those (sorry). The closest the CLI comes is `stellar contract invoke --cost`, which prints the fee of one transaction it sends to a network. Inside a test, what you get is `env.cost_estimate().resources()`, which returns what the last top-level call used, one figure per resource. Each call through a generated client is a [top-level call](/docs/build/guides/fees/resource-limits#tests), metered on its own, and the next call replaces the figures. That includes registering a contract and `env.as_contract`, so read the figures right after the call you care about. (Recent Foundry releases do something similar: from Foundry 1.8.0, each top-level call in a test runs as its own transaction by default.)
+
+When you measure, register the contract from its compiled Wasm. A contract registered natively runs without the Wasm virtual machine, so its figures leave out the whole cost of the VM, and they come out well below what the network will charge. [Reading what a call used](/docs/build/guides/fees/resource-limits#cost-estimate) has an example, and explains each field.
+
+Here's a second test module for the vault, which stands in for both Foundry commands. It calls each function on the vault registered from Wasm, prints one line per function, and fails if any resource goes over a bound. The bounds are our own: what we measured, rounded up. If you've used Foundry's named gas snapshots (`vm.snapshotGasLastCall`, which Foundry 1.11.0 renames `vm.snapshotGasLastFrame`, with `forge test --gas-snapshot-check true`), it's the same idea: one figure per call, checked in CI. Add `#[cfg(test)] mod test_resources;` to `lib.rs` to include it.
+
+```rust title="contracts/vault/src/test_resources.rs"
+extern crate std;
+
+use soroban_sdk::testutils::{Address as _, MockAuth, MockAuthInvoke};
+use soroban_sdk::token::StellarAssetClient;
+use soroban_sdk::{Address, Env, IntoVal};
+use std::println;
+
+// The vault's compiled Wasm, read when the test compiles. Run `stellar contract build` first.
+mod wasm {
+    soroban_sdk::contractimport!(file = "../../target/wasm32v1-none/release/vault.wasm");
+}
+
+/// Our own bounds for each function: what we measured, with instructions, memory, and bytes
+/// rounded up, and the entry counts kept exact.
+/// Columns: instructions, memory bytes, entries read, entries written, bytes written, event bytes.
+const BOUNDS: [(&str, [i64; 6]); 4] = [
+    ("deposit", [600_000, 1_300_000, 9, 4, 700, 400]),
+    ("shares", [350_000, 1_250_000, 3, 0, 0, 0]),
+    ("withdraw", [600_000, 1_300_000, 8, 4, 700, 300]),
+    ("token", [350_000, 1_250_000, 2, 0, 0, 0]),
+];
+
+/// Prints one line for the call that just ran (our gas report), and fails if any resource is
+/// above its bound (our `forge snapshot --check`).
+fn check(env: &Env, name: &str) {
+    let r = env.cost_estimate().resources();
+    let used = [
+        r.instructions,
+        r.mem_bytes,
+        i64::from(r.disk_read_entries + r.memory_read_entries),
+        i64::from(r.write_entries),
+        i64::from(r.write_bytes),
+        i64::from(r.contract_events_size_bytes),
+    ];
+    let (_, bound) = BOUNDS.iter().find(|(f, _)| *f == name).unwrap();
+    println!(
+        "{name:<9} instructions {:>7}  memory {:>9}  entries read {}  written {}  \
+         bytes written {:>3}  event bytes {:>3}",
+        used[0], used[1], used[2], used[3], used[4], used[5]
+    );
+    let labels = [
+        "instructions",
+        "memory bytes",
+        "entries read",
+        "entries written",
+        "bytes written",
+        "event bytes",
+    ];
+    for (k, label) in labels.iter().enumerate() {
+        assert!(
+            used[k] <= bound[k],
+            "{name}: {label} {} above its bound {}",
+            used[k],
+            bound[k]
+        );
+    }
+}
+
+struct Setup<'a> {
+    env: Env,
+    token: Address,
+    vault: wasm::Client<'a>,
+    user: Address,
+}
+
+/// The same setup as before, with the vault registered from its Wasm.
+fn setup<'a>() -> Setup<'a> {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let token = env.register_stellar_asset_contract_v2(admin).address();
+    let vault = wasm::Client::new(&env, &env.register(wasm::WASM, (&token,)));
+    let user = Address::generate(&env);
+    StellarAssetClient::new(&env, &token)
+        .mock_all_auths()
+        .mint(&user, &1000);
+    Setup {
+        env,
+        token,
+        vault,
+        user,
+    }
+}
+
+fn deposit(s: &Setup, amount: i128) {
+    let auth = [MockAuth {
+        address: &s.user,
+        invoke: &MockAuthInvoke {
+            contract: &s.vault.address,
+            fn_name: "deposit",
+            args: (&s.user, amount).into_val(&s.env),
+            sub_invokes: &[MockAuthInvoke {
+                contract: &s.token,
+                fn_name: "transfer",
+                args: (&s.user, &s.vault.address, amount).into_val(&s.env),
+                sub_invokes: &[],
+            }],
+        },
+    }];
+    s.vault.mock_auths(&auth).deposit(&s.user, &amount);
+}
+
+fn withdraw(s: &Setup, shares: i128) {
+    let auth = [MockAuth {
+        address: &s.user,
+        invoke: &MockAuthInvoke {
+            contract: &s.vault.address,
+            fn_name: "withdraw",
+            args: (&s.user, shares).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }];
+    s.vault.mock_auths(&auth).withdraw(&s.user, &shares);
+}
+
+#[test]
+fn deposit_resources() {
+    let s = setup();
+    deposit(&s, 1000);
+    println!("{:#?}", s.env.cost_estimate().resources());
+}
+
+#[test]
+fn each_function_under_its_bound() {
+    let s = setup();
+    deposit(&s, 1000);
+    check(&s.env, "deposit");
+    s.vault.shares(&s.user);
+    check(&s.env, "shares");
+    withdraw(&s, 400);
+    check(&s.env, "withdraw");
+    s.vault.token();
+    check(&s.env, "token");
+}
+```
+
+Build the Wasm, then run the test:
+
+```bash
+stellar contract build
+cargo test -- test_resources --nocapture --test-threads=1
+```
+
+```text
+test test_resources::each_function_under_its_bound ... deposit   instructions  583599  memory   1250903  entries read 9  written 4  bytes written 664  event bytes 392
+shares    instructions  319261  memory   1207161  entries read 3  written 0  bytes written   0  event bytes   0
+withdraw  instructions  561649  memory   1244481  entries read 8  written 4  bytes written 664  event bytes 236
+token     instructions  311212  memory   1206586  entries read 2  written 0  bytes written   0  event bytes   0
+...
+ok
+```
+
+Your figures will likely be a little different from ours, since they depend on the Rust compiler and the SDK that built and ran the contract. (These came from soroban-sdk 30.0.0, with the Wasm built by Rust 1.100.1 through stellar-cli 30.0.1.) That's also why the bounds have some headroom.
+
+Where Foundry gives you one gas figure per function, you get one figure per resource, and each has its own limit and its own fee rate. The test fails CI when a function's cost goes above its bound, which is the job `forge snapshot --check` usually does. It won't fail when a cost goes _down_, though, so lower the bounds by hand after a change that saves resources. And since `contractimport!` reads the Wasm when the test compiles, `stellar contract build` has to run before `cargo test`, in CI as well as on your machine. Tools that copy your source somewhere else to build it need the Wasm too: run `cargo mutants --copy-target=true`.
+
+If you want a fee, `env.cost_estimate().fee()` gives an estimate at the SDK's own snapshot of the fee rates, which can come out higher than what the network charges today. [Reading what a call used](/docs/build/guides/fees/resource-limits#cost-estimate) explains why. For a fee you can count on, simulate the transaction against the network.
+
+## Gas limits in tests {#limits}
+
+Foundry is generous by default. Its default `gas_limit` is 1,073,741,824, which is 64 times the 16,777,216 gas that [EIP-7825](https://eips.ethereum.org/EIPS/eip-7825) allows a single Ethereum transaction since the Fusaka upgrade. Foundry also doesn't enforce that cap unless you turn on `enable_tx_gas_limit`, and if you do, lower `gas_limit` to 16,777,216 along with it, or every test fails in `setUp()` because the default is over the cap. So a Foundry test can happily pass a call that Ethereum Mainnet would reject today: with Foundry 1.7.1 and 1.11.0, a call that writes 1,000 new storage slots used about 22 million gas and passed under the default settings, and ran out of gas with `gas_limit = 16777216`. (Glamsterdam, the next Ethereum upgrade, is set to apply that cap only to execution gas and to move most of the cost of a new storage slot outside it. It has no Mainnet date yet, so this particular example is tied to today's rules.)
+
+A Stellar test is strict out of the box. Since soroban-sdk 25, each top-level call in a test is checked against a snapshot of Mainnet's per-transaction limits that ships with the SDK. You don't have to set anything. [Resource limits in unit tests](/docs/build/guides/fees/resource-limits#tests) has the details, including the date of the snapshot in soroban-sdk 30.0.0.
+
+A call over a limit fails with `Error(Budget, ExceededLimit)`. Here's a function that hashes a value over and over with Keccak-256, so its cost grows with `rounds`:
+
+```rust
+pub fn hash_rounds(env: Env, rounds: u32) -> BytesN<32> {
+    let mut value = BytesN::from_array(&env, &[0; 32]);
+    for _ in 0..rounds {
+        value = env.crypto().keccak256(&Bytes::from(value)).into();
+    }
+    value
+}
+```
+
+With the contract registered from its Wasm, `hash_rounds(50000)` goes over the instruction limit, and the test prints the limit it crossed:
+
+```text wrap
+Invocation exceeded the transaction resource limits, it's likely going to fail when executed in a real network. The following limits are exceeded:
+instructions: 400003702 > 400000000
+See diagnostic events for invocation trace.
+```
+
+A loop that runs entirely inside the contract's own Wasm, with no host calls, stops a little differently. You get the same `Error(Budget, ExceededLimit)`, but no list of limits, and the event log says `VM call trapped: OutOfFuel`.
+
+Either way, a call that goes over the CPU or memory limit panics, even through `try_`, and every later call on the same `Env` panics as well. So a test that expects the failure should end with that call, and assert it with `#[should_panic(expected = "Error(Budget, ExceededLimit)")]`.
+
+<Warning>
+
+**A passing test doesn't guarantee a passing transaction.** The test host doesn't check the size of the transaction, or the return value's share of the [limit on events and return value](/docs/networks/resource-limits-fees#transaction-limits). A call can pass its test and still fail on the network. [Resource limits in unit tests](/docs/build/guides/fees/resource-limits#tests) shows an example.
+
+</Warning>
+
+You can turn the check off. `env.cost_estimate().disable_resource_limits()` turns it off for a test. `env.cost_estimate().budget().reset_unlimited()` is a half measure: it lifts only the CPU and memory budget, and the call is still checked against Mainnet's limits when it returns. The same `hash_rounds(50000)` then runs to the end, and fails with `instructions: 508167524 > 400000000`.
+
+Fuzz targets often turn the limits off, so that they can explore deep code paths. That's reasonable, but keep the check on in at least one fuzz or property test that registers the contract from its Wasm. That way, an input that costs more than Mainnet allows fails in your tests, rather than in front of your users. A natively registered contract can pass that same input, since its figures leave out the VM.
+
+## What can go wrong {#troubleshooting}
+
+| You see | What's going on, and what to do |
+| --- | --- |
+| A test passes for a function that never calls `require_auth` | **The mock doesn't care whether the function asks.** `mock_all_auths()` lets checks pass with no signature, and `mock_auths()` doesn't fail when the function never checks at all ([What `mock_all_auths()` does not check](/docs/build/guides/testing/test-contract-auth#mock-all-auths)). Call the function with no authorization mode set, and assert that it fails with `Error(Auth, InvalidAction)`. Or assert that `env.auths()` lists the address after the call. |
+| `Err(Err(Abort))` or `Err(Ok(Error(Context, InvalidAction)))` from a `try_` call | **The host failed inside the call,** for example on a failed authorization or a re-entry, and `try_` doesn't carry the cause. You get `Err(Err(Abort))` from a function that returns its own error type, and `Err(Ok(Error(Context, InvalidAction)))` from one that doesn't. Call the function without `try_` and read the panic. To assert it, compare the `try_` result exactly and add a call that succeeds without the faulty part, as [the port](#port-a-test) does, or use `#[should_panic(expected = "...")]` with the failing call last. |
+| Cost figures far below what the network charges, or no stack overflow in a test | **The contract is registered natively,** so the figures leave out the Wasm VM, and the VM's stack limits don't apply. Register it from its Wasm ([Call depth and memory](/docs/build/guides/fees/resource-limits#call-depth)). |
+| A temporary entry disappears after 16 ledgers, or a persistent entry gets restored after 4,096 | **These are the test environment's default lifetimes,** far shorter than [Mainnet's](/docs/networks/resource-limits-fees#lifetimes). Its maximum lifetime is longer than Mainnet's, too. Set Mainnet's values in the test, as [Testing lifetimes](/docs/learn/migrate/evm/design/storage#test) does. |
+| A payout passes in a test and fails on the network | **The test ledger's base reserve is 0,** and `Address::generate` returns contract addresses, which don't need a trustline. Set the network's base reserve with `env.ledger().set_base_reserve`, and make your recipients classic accounts ([Testing your payouts](/docs/learn/migrate/evm/design/tokens-and-value#test)). |
+| `Error(Budget, ExceededLimit)` after `budget().reset_default()` | **`reset_default()` lowers the CPU limit** to the host's default of 100,000,000 instructions, well below [Mainnet's per-transaction limit](/docs/networks/resource-limits-fees#transaction-limits). Remove the call. |
+| `error[E0599]`, naming `random` and `soroban_sdk::Address` | **`Address::random` is gone** from current SDKs, and the compiler won't suggest the replacement. Use `Address::generate(&env)`, from the `testutils::Address` trait. |
+
+## Where to go next {#next}
+
+- See how your contract's [authorization](/docs/learn/migrate/evm/design/authorization#test) changes, and how to test it without letting `mock_all_auths` hide a missing check.
+- When your tests pass and you're getting ready for Mainnet, [keep your contract's data alive](/docs/build/guides/archival/keep-data-alive) with a scheduled job that extends its entries.
+- Back to [the EVM hub](/docs/learn/migrate/evm), for the rest of the move from Solidity.

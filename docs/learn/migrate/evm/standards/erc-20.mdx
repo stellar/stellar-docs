@@ -1,0 +1,336 @@
+---
+title: "ERC-20 on Stellar: the SEP-41 token interface"
+sidebarTitle: ERC-20
+description: "Port an ERC-20 token or integration to Stellar smart contracts. See how balanceOf, transfer, approve, and transferFrom map to SEP-41, and what launching a token involves."
+---
+
+Stellar's counterpart to ERC-20 is called [SEP-41](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md), and you'll recognize almost all of it. (A SEP is a [Stellar Ecosystem Proposal](/docs/learn/fundamentals/stellar-ecosystem-proposals), so think of an ERC with a different letterhead.) It has balances, transfers, approvals, and allowances, and they do what you'd expect them to do.
+
+There are three differences that will touch nearly every line you port, so let's get those out of the way first:
+
+- **Whoever is acting is an argument.** There's no `msg.sender` to lean on. `transfer(to, value)` becomes `transfer(from, to, amount)`, and the token calls `from.require_auth()` to check that `from` agreed to it. [Authorization for Solidity developers](/docs/learn/migrate/evm/design/authorization#msg-sender) explains what's going on behind that call.
+- **Allowances expire.** `approve` takes one more argument, the last [ledger](/docs/learn/fundamentals/stellar-data-structures/ledgers) (Stellar's word for a block) in which the allowance is good.
+- **Amounts are `i128`.** That's a [signed type](/docs/learn/migrate/evm/lookup/solidity-constructs#numbers), so your token has to reject negative amounts on its own.
+
+This page is meant for looking things up, so feel free to jump straight to the function you need. If you're still deciding what kind of token to build, start with [Tokens and value](/docs/learn/migrate/evm/design/tokens-and-value#asset-or-token) instead.
+
+<Info>
+
+SEP-41 is officially still a draft (version 0.5.2, as of this writing), but it isn't an experiment. It's the interface that the built-in [Stellar Asset Contract](/docs/tokens/stellar-asset-contract) implements for every asset on the network, and the Rust SDK ships with a client for it.
+
+</Info>
+
+## Functions and events {#functions}
+
+| ERC-20 | SEP-41 | What's different |
+| --- | --- | --- |
+| [`name()`, `symbol()`, `decimals()`](#metadata) | `name()`, `symbol()`, `decimals()` | They're required, and `decimals` is a `u32` |
+| [`totalSupply()`](#totalsupply) | None | Your token keeps its own count, if it needs one |
+| [`balanceOf(account)`](#balanceof) | `balance(id)` | Returns an `i128` |
+| [`transfer(to, value)`](#transfer) | `transfer(from, to, amount)` | `from` is an argument, and nothing is returned |
+| [`transferFrom(from, to, value)`](#transferfrom) | `transfer_from(spender, from, to, amount)` | `spender` is an argument, and nothing is returned |
+| [`approve(spender, value)`](#approve) | `approve(from, spender, amount, live_until_ledger)` | The allowance expires |
+| [`allowance(owner, spender)`](#allowance) | `allowance(from, spender)` | Returns 0 once the allowance has expired |
+| [`Transfer` event](#transfer-event) | `transfer`, `mint`, and `burn` events | Minting and burning have their own events |
+| [`Approval` event](#approval-event) | `approve` event | Includes the expiration ledger |
+| None | [`burn`, `burn_from`](#stellar-only) | Burning is part of the interface |
+
+## Where the code comes from {#library}
+
+You might not need to write a token at all. If you issue a [Stellar asset](/docs/tokens/how-to-issue-an-asset), the Stellar Asset Contract (SAC) gives it this entire interface, and there's no code for you to deploy or audit. When you _do_ need your own contract, you have a few places to start:
+
+- **The SDK.** soroban-sdk declares SEP-41 as a trait, [`token::TokenInterface`](https://docs.rs/soroban-sdk/30.0.0/soroban_sdk/token/trait.TokenInterface.html), so the compiler will tell you if a signature is off. `token::TokenClient` is the matching client, and it can call any SEP-41 token, like wrapping an address in `IERC20`.
+- **The example token.** [This walkthrough](/docs/build/smart-contracts/example-contracts/tokens) covers a complete contract token, including storage and tests.
+- **OpenZeppelin.** [Their Stellar library](/docs/tools/openzeppelin-contracts) has a `fungible` module. You'll want both its `FungibleToken` and `FungibleBurnable` traits for the full SEP-41 interface. Release 0.8.0 is built on soroban-sdk 28, so check that against the version in your project.
+
+## `name`, `symbol`, and `decimals` {#metadata}
+
+```solidity Solidity
+function name() external view returns (string memory);
+function symbol() external view returns (string memory);
+function decimals() external view returns (uint8);
+```
+
+```rust Rust
+fn name(env: Env) -> String;
+fn symbol(env: Env) -> String;
+fn decimals(env: Env) -> u32;
+```
+
+These three are optional in ERC-20, and required in SEP-41. A contract token can return whatever it likes. A SAC fills them in from the asset itself:
+
+|  | `astroDollar`, an issued asset | XLM |
+| --- | --- | --- |
+| `name()` | `astroDollar:G...` (the code, then the issuer's address) | `native` |
+| `symbol()` | `astroDollar` | `native` |
+| `decimals()` | `7` | `7` |
+
+If you've got `1e18` constants lying around, have a look at [Decimals and `1e18`](/docs/learn/migrate/evm/design/tokens-and-value#decimals) before you change any of them.
+
+## `totalSupply` {#totalsupply}
+
+SEP-41 doesn't have this one, and neither does the SAC. A contract token is free to add a function for it and keep count as it mints and burns. (The token vault standard, [SEP-56](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0056.md), does exactly that with `total_supply`.) Off-chain, you can add up the token's events: `mint` raises the supply, while `burn` and `clawback` lower it.
+
+## `balanceOf` {#balanceof}
+
+```solidity Solidity
+function balanceOf(address account) external view returns (uint256);
+```
+
+```rust Rust
+fn balance(env: Env, id: Address) -> i128;
+```
+
+SEP-41 says that an address with no balance returns 0, just like you're used to. The SAC has a few exceptions that are worth knowing about. Accounts hold assets in [trustlines](/docs/learn/fundamentals/stellar-data-structures/accounts#trustlines), and if an account doesn't have one for this asset, `balance` _fails_ with `Error(Contract, #13)` instead of returning 0. For XLM, an account that doesn't exist fails with `Error(Contract, #6)`. And the issuer's balance is the largest `i64`, since an issuer can create as much of its asset as it likes. Contract addresses don't need a trustline, so they return 0 as usual.
+
+## `transfer` {#transfer}
+
+```solidity Solidity
+function transfer(address to, uint256 value) external returns (bool);
+```
+
+```rust Rust
+fn transfer(env: Env, from: Address, to: MuxedAddress, amount: i128);
+```
+
+If you're writing a token, the most important line in `transfer` is `from.require_auth()`. Since `from` is an ordinary argument, anybody can call this function with anybody's address. Without that check, they could also move anybody's tokens.
+
+A few other things to know:
+
+- **Nothing is returned.** A transfer that fails will fail the calling contract as well, so there's no `bool` to check, and no need for `SafeERC20`. If you want to handle the failure yourself, call `try_transfer` on the client. [When a call fails](/docs/learn/migrate/evm/design/call-patterns#failing-calls) has the details.
+- **The recipient might not be able to receive.** An account needs a trustline before it can hold a Stellar asset, and a transfer without one fails. That matters a lot if you're paying out to a list of people, so see [Payouts can fail because of the recipient](/docs/learn/migrate/evm/design/tokens-and-value#payouts).
+- **`to` is a `MuxedAddress`.** That's an address which can carry an extra ID, so an exchange can tell its customers' deposits apart without needing an address for each one. A plain address works here too. The ID doesn't affect balances; it only shows up in the event. [Sending to a muxed address](/docs/tokens/stellar-asset-contract#sending-to-a-muxed-address) explains more.
+- **Negative amounts are possible.** The SAC rejects them with `Error(Contract, #8)`. Your own token needs to check, too.
+
+## `transferFrom` {#transferfrom}
+
+```solidity Solidity
+function transferFrom(address from, address to, uint256 value) external returns (bool);
+```
+
+```rust Rust
+fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128);
+```
+
+Here it's the `spender` who authorizes the call, and who uses up some of their allowance. Trying to spend more than that will fail. On the SAC, that's `Error(Contract, #9)`, but SEP-41 doesn't define error codes, so other tokens will have their own.
+
+Before you port a `transferFrom`, though, ask yourself whether you still need it. In Solidity, a vault's `deposit` usually calls `transferFrom`, because that's how a contract pulls plain ERC-20 tokens from a user. (Extras like `permit`, or a wallet that batches calls, can hide the approval, but there's still an allowance underneath.) On Stellar, `deposit` can call plain `transfer`, with the user as `from`, and the [user's authorization for `deposit` covers the transfer](/docs/learn/migrate/evm/design/authorization#approve-transferfrom) as well. That means no approval transaction, and no leftover allowance. There's an example in [Tokens and value](/docs/learn/migrate/evm/design/tokens-and-value#msg-value).
+
+## `approve` {#approve}
+
+```solidity Solidity
+function approve(address spender, uint256 value) external returns (bool);
+```
+
+```rust Rust
+fn approve(env: Env, from: Address, spender: Address, amount: i128, live_until_ledger: u32);
+```
+
+Since most one-time pulls don't need an allowance anymore, the main use for `approve` is when the user won't be around to sign, like a subscription.
+
+The allowance works through the ledger `live_until_ledger`, and counts as 0 after that. You can't push the date out forever, either. The SAC won't accept a ledger beyond the network's [maximum TTL](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl), which is the longest that any ledger entry can live without being extended. In a contract, `env.ledger().max_live_until_ledger()` tells you the furthest ledger you can use. That means an approval on the SAC is never permanent, and a long-running subscription has to ask its user to approve again from time to time.
+
+As for "unlimited" approvals, you can pass `i128::MAX` as the amount, but it isn't a magic number. OpenZeppelin's `ERC20` leaves an allowance of `type(uint256).max` alone when it's spent. The SAC subtracts from it like any other amount.
+
+To revoke an allowance, set the amount to 0. Calling `approve` again replaces the old allowance instead of adding to it, which means the [well-known race condition](https://github.com/ethereum/EIPs/issues/20#issuecomment-263524729) in ERC-20 exists here as well. [Allowances](/docs/tokens/token-interface#allowances) covers how to avoid it.
+
+## `allowance` {#allowance}
+
+```solidity Solidity
+function allowance(address owner, address spender) external view returns (uint256);
+```
+
+```rust Rust
+fn allowance(env: Env, from: Address, spender: Address) -> i128;
+```
+
+This returns whatever `spender` has left, or 0 if the allowance has expired. If you're writing your own token, make sure yours does that comparison. SEP-41 expects an expired allowance to read as 0.
+
+## `Transfer` event {#transfer-event}
+
+```solidity Solidity
+event Transfer(address indexed from, address indexed to, uint256 value);
+```
+
+```rust Rust
+#[contractevent(data_format = "single-value")]
+pub struct Transfer {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub to: Address,
+    pub amount: i128,
+}
+```
+
+A `#[topic]` field is what you'd call an `indexed` parameter, and the event's name (`transfer`) is the first topic. If you're building an indexer, watch out for these:
+
+- **Mints and burns aren't transfers.** ERC-20 tokens report a mint as a `Transfer` from the zero address. SEP-41 has separate `mint`, `burn`, and `clawback` events, so an indexer that only watches `transfer` will end up with the wrong balances.
+- **The data has two possible shapes.** It's either the amount by itself, or a map with an `amount` key. A transfer to a muxed address uses the map, with the ID in `to_muxed_id`.
+- **The SAC adds a topic.** Its events end with one extra topic that names the asset. And when the asset's issuer is on one side of a transfer, the SAC emits `mint` or `burn` _instead of_ `transfer`.
+
+One pleasant surprise is that ordinary payments, which don't involve a contract at all, emit these same events. [Token events](/docs/tokens/token-interface#events-sep-41-tokens-vs-stellar-asset-contracts) lists all the shapes side by side.
+
+## `Approval` event {#approval-event}
+
+```solidity Solidity
+event Approval(address indexed owner, address indexed spender, uint256 value);
+```
+
+```rust Rust
+#[contractevent(data_format = "vec")]
+pub struct Approve {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub spender: Address,
+    pub amount: i128,
+    pub live_until_ledger: u32,
+}
+```
+
+This is the same idea, but with the expiration ledger next to the amount. Like `transfer`, the data has two possible shapes: a `vec` of the amount and the ledger (which the SAC uses), or a map with `amount` and `live_until_ledger` keys. No event is emitted when an allowance expires, so if you're tracking allowances, you'll want to keep that number.
+
+## `burn`, `burn_from`, `mint`, and `clawback` {#stellar-only}
+
+```rust Rust
+fn burn(env: Env, from: Address, amount: i128);
+fn burn_from(env: Env, spender: Address, from: Address, amount: i128);
+```
+
+ERC-20 leaves burning up to each token, but SEP-41 makes it part of the interface. A holder can burn their own tokens with `burn`, and a spender can do it from an allowance with `burn_from`.
+
+Minting and clawback are halfway in. SEP-41 defines the _events_, and leaves the functions up to you. So if you're adding an admin burn, emit a `clawback` event, and don't call the function `burn`, since that name is taken. [Pausing, freezing, and admin burns](/docs/learn/migrate/evm/design/tokens-and-value#issuer-controls) has an example.
+
+## Launching a token {#launch}
+
+On Ethereum, a token launch is usually a contract deployment with a mint in the constructor. Here's what those same steps look like for each kind of Stellar token:
+
+| Step | Stellar asset | Contract token |
+| --- | --- | --- |
+| Write the code | Nothing to write | A Rust contract that implements `TokenInterface` |
+| Deploy it (`forge create`) | Nothing to deploy, unless contracts will use the asset. Then anyone can run `stellar contract asset deploy` once | `stellar contract build`, then `stellar contract deploy`, with constructor arguments after `--` |
+| Mint the supply | Send a payment from the issuing account | Call whatever mint function you wrote |
+| Get it to holders | Accounts add a trustline first | Nothing needed from the holder |
+| Set up admin controls | Turn on [flags](/docs/tokens/control-asset-access#controlling-access-to-an-asset-with-flags) on the issuing account, before the first trustline or contract balance exists | Build them into the contract |
+| Show a name and logo in wallets | List the asset in your [`stellar.toml`](/docs/tokens/publishing-asset-info) file | The same file, with the token's [contract ID](/docs/tokens/publishing-asset-info#contract-tokens) |
+| Verify the source (`forge verify-contract`) | Nothing to verify, since the SAC is part of the network | See [contract verification](/docs/learn/migrate/evm/lookup/tools#verification) and [Verify a deployed contract](/docs/build/guides/conventions/verify-deployed-contract) |
+
+[Issue an asset](/docs/tokens/how-to-issue-an-asset) walks through the first column of that table from start to finish, and [Deploy a contract](/docs/build/smart-contracts/getting-started/deploy-to-testnet) gets you going on the second.
+
+## What doesn't carry over {#no-counterpart}
+
+Some familiar parts of the ERC-20 world don't have a match on Stellar, mostly because the problem they solve isn't there:
+
+- **`SafeERC20`.** There's no return value to check, so there's nothing to wrap.
+- **The zero address.** Mints and burns have events of their own, and there's no special address that means "nobody."
+- **`permit` (ERC-2612).** It saves your users from sending a separate approval transaction. On Stellar, they can [authorize the token transfer as part of the call that needs it](/docs/learn/migrate/evm/standards/erc-2612).
+- **Receiver hooks (ERC-777 and ERC-1363).** A SEP-41 token doesn't call the recipient. [Callbacks and hooks](/docs/learn/migrate/evm/design/call-patterns#callbacks-hooks) suggests what to do instead.
+- **Approvals that never expire.** Every allowance has a last ledger.
+
+## A token in both languages {#example}
+
+Let's put it all together. These are the same four functions in Solidity and in Rust, written by hand without a library so you can see where everything went. We've left out the storage helpers and the getters on the Rust side to keep the comparison readable.
+
+<CodeGroup>
+
+```solidity Solidity
+function transfer(address to, uint256 value) external returns (bool) {
+    balanceOf[msg.sender] -= value;
+    balanceOf[to] += value;
+    emit Transfer(msg.sender, to, value);
+    return true;
+}
+
+function approve(address spender, uint256 value) external returns (bool) {
+    allowance[msg.sender][spender] = value;
+    emit Approval(msg.sender, spender, value);
+    return true;
+}
+
+function transferFrom(address from, address to, uint256 value) external returns (bool) {
+    allowance[from][msg.sender] -= value;
+    balanceOf[from] -= value;
+    balanceOf[to] += value;
+    emit Transfer(from, to, value);
+    return true;
+}
+
+function mint(address to, uint256 value) external {
+    if (msg.sender != owner) revert NotOwner(msg.sender);
+    totalSupply += value;
+    balanceOf[to] += value;
+    emit Transfer(address(0), to, value);
+}
+```
+
+```rust Rust
+#[contractimpl(contracttrait)]
+impl TokenInterface for AstroDollar {
+    fn transfer(env: Env, from: Address, to: MuxedAddress, amount: i128) {
+        from.require_auth();
+        check_amount(&env, amount);
+        subtract(&env, &from, amount);
+        add(&env, &to.address(), amount);
+        // ... publish the `transfer` event, including `to.id()` if there is one
+    }
+
+    fn approve(env: Env, from: Address, spender: Address, amount: i128, live_until_ledger: u32) {
+        from.require_auth();
+        check_amount(&env, amount);
+        if live_until_ledger > env.ledger().max_live_until_ledger() {
+            panic_with_error!(&env, TokenError::LiveUntilAboveMaximum);
+        }
+        // ... reject a ledger that's already past (unless the amount is 0),
+        // store the allowance in temporary storage, extend its lifetime to
+        // `live_until_ledger`, then publish the `approve` event
+    }
+
+    fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128) {
+        spender.require_auth();
+        check_amount(&env, amount);
+        spend_allowance(&env, &from, &spender, amount);
+        subtract(&env, &from, amount);
+        add(&env, &to, amount);
+        Transfer { from, to, amount }.publish(&env);
+    }
+
+    // ... allowance, balance, burn, burn_from, decimals, name, and symbol
+}
+
+#[contractimpl]
+impl AstroDollar {
+    // `mint` isn't part of SEP-41, so it goes in its own `impl` block.
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        check_amount(&env, amount);
+        add(&env, &to, amount);
+        Mint { to, amount }.publish(&env);
+    }
+}
+
+// An i128 can be negative, unlike a uint256, so every function that takes an amount checks it.
+fn check_amount(env: &Env, amount: i128) {
+    if amount < 0 {
+        panic_with_error!(env, TokenError::NegativeAmount);
+    }
+}
+```
+
+</CodeGroup>
+
+Allowances are a nice fit for temporary storage, by the way. Extend the entry's lifetime to `live_until_ledger` when you write it, and it gets deleted on its own after that, so old approvals don't pile up. (Skip the extension, and a new temporary entry only lives for the network's minimum, which can be a lot shorter than the allowance.) [Storage for Solidity developers](/docs/learn/migrate/evm/design/storage) goes into how to pick a storage type.
+
+<Note>
+
+This is here to show you the shape of a token, and it isn't something to launch with. For one thing, it doesn't extend the lifetime of anybody's balance. The [example token](/docs/build/smart-contracts/example-contracts/tokens) is a better base to build on.
+
+</Note>
+
+## Related pages {#related}
+
+- [Tokens and value for Solidity developers](/docs/learn/migrate/evm/design/tokens-and-value): decimals, payouts, and admin controls.
+- [Token Interface](/docs/tokens/token-interface): the full SEP-41 trait, with its comments and events.
+- [Stellar Asset Contract](/docs/tokens/stellar-asset-contract): the functions and error codes of the built-in token contract.
+- [ERC-721 on Stellar](/docs/learn/migrate/evm/standards/erc-721): the same kind of mapping for NFTs.

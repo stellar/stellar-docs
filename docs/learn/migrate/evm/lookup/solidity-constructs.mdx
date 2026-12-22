@@ -1,0 +1,789 @@
+---
+title: "Solidity to Stellar smart contracts, construct by construct"
+sidebarTitle: Solidity constructs
+description: "Look up a Solidity construct, like msg.sender, mapping, modifier, payable, immutable, address(0), CREATE2, or a custom error, and find what Stellar smart contracts use instead."
+---
+
+You already know where everything goes in a Solidity contract. You know what `msg.sender` is, where `mapping` keeps its values, and what a `modifier` does to the function underneath it. This page is for the moment you reach for one of those and wonder what a Stellar smart contract does instead.
+
+The short answer for the three you'll meet first: `msg.sender` becomes an address argument that the function checks with `require_auth()`, a base contract becomes a Rust trait (and a modifier becomes a plain function call at the top of each function), and a `uint256` token amount becomes an `i128`.
+
+For everything else, search this page for the construct you're porting. Each table gives you the Stellar counterpart in a line, and links to the page that tells the whole story. Where nothing else in the docs covers a construct, there's a short section below its table, with code.
+
+## Authorization and identity {#authorization}
+
+There's no implicit caller on Stellar. A function that acts on behalf of an address takes that address as an argument and asks the network to confirm it approved the call. [Authorization for Solidity developers](/docs/learn/migrate/evm/design/authorization) explains how that works, and why it replaces most of what you'd normally write by hand.
+
+| Solidity | On Stellar |
+| --- | --- |
+| `msg.sender` | **No equivalent.** The function takes the acting address as an argument and calls `require_auth()` on it. See [`msg.sender` and `require_auth`](/docs/learn/migrate/evm/design/authorization#msg-sender) |
+| `tx.origin` | **No equivalent.** A contract can't read the account that sent the transaction |
+| `onlyOwner` | Read the stored owner, then call `require_auth()` on it. OpenZeppelin's version is [below](#openzeppelin) |
+| `initialize`, `Initializable` | `__constructor`, which runs as part of the deployment, so nobody can call it first. See [initialization and constructors](/docs/learn/migrate/evm/design/authorization#initialize) |
+| `approve`, then `transferFrom` | Usually not needed: the user signs your contract's call _and_ the token `transfer` inside it, in one transaction. An allowance (with an expiration ledger) is still there for when the user isn't around. See [`approve` and `transferFrom`](/docs/learn/migrate/evm/design/authorization#approve-transferfrom) |
+| ERC-2612 `permit` | Not needed for the usual case, for the same reason. See [ERC-2612 on Stellar](/docs/learn/migrate/evm/standards/erc-2612#permit) |
+| EIP-712 signed orders | `require_auth_for_args`, which lets each signer approve their own payload. See [batches of signed orders](/docs/learn/migrate/evm/design/authorization#batches) and [EIP-712 and Stellar authorization entries](/docs/build/guides/auth/ethereum-signatures#eip-712) |
+| `ecrecover` | `env.crypto().secp256k1_recover(...)`, which returns a public key rather than an address. See [verifying an Ethereum signature](/docs/build/guides/auth/ethereum-signatures#verify) |
+| ERC-1271, a smart contract wallet | A contract account, whose `__check_auth` function decides what counts as a valid signature. See [ERC-4337 on Stellar](/docs/learn/migrate/evm/standards/erc-4337#erc-1271) |
+| `address` | `Address`, one type for both accounts and contracts. See [`Address`](/docs/learn/fundamentals/contract-development/types/built-in-types#address-address) |
+
+If you're porting an `ecrecover` check, two details will trip up a straight translation. `secp256k1_recover` takes the recovery ID itself (0 or 1 for a signature from an Ethereum wallet), so pass `v - 27`. A `v` of 27 or 28 is refused. And the network refuses any signature whose `s` value is in the upper half of the curve order. Ethereum's `ecrecover` accepts those, but OpenZeppelin's `ECDSA` library rejects them too, so if you were already using it, nothing changes.
+
+## Storage {#storage}
+
+Every value your contract keeps is a ledger entry with a storage type (instance, persistent, or temporary) and a lifetime that you're responsible for extending. [Storage for Solidity developers](/docs/learn/migrate/evm/design/storage) covers all of it, including how to plan for those lifetimes.
+
+| Solidity | On Stellar |
+| --- | --- |
+| A state variable | A ledger entry, with a storage type and a lifetime. See [how storage works](/docs/learn/migrate/evm/design/storage#the-rule) |
+| `mapping(K => V)` | One persistent entry per key, under an enum variant like `DataKey::Balance(Address)`. See [where your state variables go](/docs/learn/migrate/evm/design/storage#construct-map) |
+| Nested `mapping` | One entry per combination of keys |
+| `T[]` | A `Vec` with a maximum size in one entry, or a counter and one entry per index |
+| `EnumerableSet`, `EnumerableMap` | An index you maintain yourself. A contract can't list its own keys |
+| `struct` in storage | A `#[contracttype]` struct in one entry |
+| `constant` | A Rust `const` |
+| `immutable` | A value you set in `__constructor` and keep in instance storage |
+| `string`, `bytes` in storage | `String` or `Bytes` in one entry, which has a [maximum size](/docs/networks/resource-limits-fees#sizes) |
+| An unset value that reads as zero | A missing entry, which reads as `None`. For temporary data, `None` can also mean it expired. See [EVM habits that need a second look](/docs/learn/migrate/evm/design/storage#assumptions) |
+| `delete`, and the gas refund for clearing a slot | You can delete an entry, but there's no refund of the rent already paid |
+| `transient` variables, `tstore`, `tload` | **No equivalent.** Temporary storage lasts much longer than one transaction |
+| Storage layout, `__gap`, and ERC-1967 or ERC-7201 slots | Not needed, since there are no slots to collide. When you upgrade, watch your key names and stored struct shapes instead. See [EVM habits that need a second look](/docs/learn/migrate/evm/design/storage#assumptions) |
+
+## Calls, deployment, and upgrades {#calls}
+
+Calling another contract works much as you'd expect, but a few patterns change shape because a contract can't be re-entered while it's running. [Porting call patterns from Solidity](/docs/learn/migrate/evm/design/call-patterns) walks through each one. Deploying from a contract isn't covered anywhere else in the hub, so it gets [its own section](#deploy) below.
+
+| Solidity | On Stellar |
+| --- | --- |
+| A call to another contract | A generated client, or `env.invoke_contract`, with the contract's address and the function's name. See [Making cross-contract calls](/docs/build/guides/conventions/cross-contract) |
+| `nonReentrant`, `ReentrancyGuard` | Built in: the network refuses a call into a contract that's already running. Across several contracts, your order of operations still matters. See [reentrancy](/docs/learn/migrate/evm/design/call-patterns#re-entry) |
+| A callee that calls back into its caller | Refused for the same reason. See [a contract that asks its caller a question](/docs/learn/migrate/evm/design/call-patterns#query-back) |
+| A swap callback, an ERC-777 or ERC-1363 receiver hook | One function that pulls the tokens it needs. See [swap callbacks and token hooks](/docs/learn/migrate/evm/design/call-patterns#callbacks-hooks) |
+| `delegatecall`, `library` | A Rust crate compiled into your contract, or an ordinary call to another contract. See [`delegatecall` and libraries](/docs/learn/migrate/evm/design/call-patterns#delegatecall) |
+| `staticcall` | **No equivalent.** You can't force another contract's function to be read-only |
+| Transparent and UUPS proxies | The contract replaces its own code with `update_current_contract`. See [proxies and upgrades](/docs/learn/migrate/evm/design/call-patterns#proxies) |
+| `upgradeToAndCall` | An upgrader contract that calls `upgrade`, then `migrate`, in one transaction. See [upgrade and migrate in one transaction](/docs/build/guides/conventions/upgrading-contracts#upgrade-and-migrate-in-one-transaction) |
+| A beacon proxy | An executable reference that many contracts share. See [beacons](/docs/learn/migrate/evm/design/call-patterns#beacon) |
+| A diamond (EIP-2535) | One contract, or several that never call each other in a circle. See [diamonds](/docs/learn/migrate/evm/design/call-patterns#diamond) |
+| ERC-3156 flash loan | The same idea, with the receiver in a contract of its own. See [flash loans](/docs/learn/migrate/evm/design/call-patterns#flash-loan) |
+| Multicall | A small contract that makes the calls as itself. See [multicall and batching](/docs/learn/migrate/evm/design/call-patterns#multicall) |
+| `try` / `catch` | The `try_` version of the function on a generated client. See [`try`/`catch`](/docs/learn/migrate/evm/design/call-patterns#failing-calls) |
+| `selfdestruct` | **No equivalent.** A deployed contract can't remove itself. (On Ethereum, since the Cancun upgrade, `selfdestruct` only removes a contract in the transaction that created it, and Solidity has deprecated it.) |
+| `new Vault(...)`, `CREATE` | `deploy_contract`, with the hash of Wasm code that's been uploaded once. See [`new`, `CREATE2`, and factories](#deploy) |
+| `CREATE2`, a predicted address | A deployer with a salt. `deployed_address()` tells you the address before you deploy. See [`new`, `CREATE2`, and factories](#deploy) |
+| A factory contract | A contract that stores one Wasm hash and deploys an instance for each salt. See [`new`, `CREATE2`, and factories](#deploy) |
+
+### `new`, `CREATE2`, and factories {#deploy}
+
+On Ethereum, every deployment brings its contract's whole bytecode and pays to store it, even when the same code is already on chain (which is why factories often deploy EIP-1167 minimal proxies instead). On Stellar, a contract's WebAssembly (Wasm) code is uploaded to the network once and named by its hash, and each contract is an _instance_ that points to that code. A factory doesn't need the vault's code at all, just its hash, where a Solidity factory that uses `new` carries the vault's whole creation code inside its own bytecode. ([Deployment](/docs/learn/migrate/evm/start/platform#deployment) on the platform page has more on uploading and deploying.)
+
+Here's a factory that deploys one vault for each combination of salt, token, and admin, and can tell you a vault's address before it exists:
+
+<CodeGroup>
+
+```solidity Solidity
+contract VaultFactory {
+    function deployVault(bytes32 salt, IERC20 token, address admin) external returns (ConstructsVault) {
+        return new ConstructsVault{salt: salt}(token, admin);
+    }
+
+    function predictVault(bytes32 salt, IERC20 token, address admin) external view returns (address) {
+        bytes memory code = abi.encodePacked(type(ConstructsVault).creationCode, abi.encode(token, admin));
+        bytes32 hash = keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, keccak256(code)));
+        return address(uint160(uint256(hash)));
+    }
+}
+```
+
+```rust Rust
+use soroban_sdk::{
+    contract, contractimpl, contracttype, xdr::ToXdr, Address, BytesN, ContractExecutable, Env,
+};
+
+#[contracttype]
+pub enum DataKey {
+    VaultWasm,
+}
+
+#[contract]
+pub struct VaultFactory;
+
+#[contractimpl]
+impl VaultFactory {
+    pub fn __constructor(env: Env, vault_wasm: BytesN<32>) {
+        env.storage()
+            .instance()
+            .set(&DataKey::VaultWasm, &vault_wasm);
+    }
+
+    pub fn deploy_vault(env: Env, salt: BytesN<32>, token: Address, admin: Address) -> Address {
+        let wasm: BytesN<32> = env.storage().instance().get(&DataKey::VaultWasm).unwrap();
+        let salt = Self::vault_salt(&env, salt, &token, &admin);
+        env.deployer()
+            .with_current_contract(salt)
+            .deploy_contract(ContractExecutable::Wasm(wasm), (token, admin))
+    }
+
+    pub fn predict_vault(env: Env, salt: BytesN<32>, token: Address, admin: Address) -> Address {
+        let salt = Self::vault_salt(&env, salt, &token, &admin);
+        env.deployer()
+            .with_current_contract(salt)
+            .deployed_address()
+    }
+
+    /// Ties the address to the constructor arguments, as `CREATE2` does.
+    fn vault_salt(env: &Env, salt: BytesN<32>, token: &Address, admin: &Address) -> BytesN<32> {
+        let preimage = (salt, token.clone(), admin.clone()).to_xdr(env);
+        env.crypto().sha256(&preimage).to_bytes()
+    }
+}
+```
+
+</CodeGroup>
+
+`with_current_contract(salt)` gives you a deployer that uses the factory's own address. `deploy_contract` creates the instance and passes `(token, admin)` to the vault's `__constructor`, which runs as part of the same deployment. If the constructor fails, the whole deployment is rolled back. The factory doesn't need anyone's approval for its own deployments, since a contract's own address is automatically authorized for the calls it makes directly. (Deploying under some other address, with `with_address`, needs that address's approval.)
+
+Notice that the factory doesn't deploy under the caller's salt as it is. It hashes the salt together with the token and the admin, so the address commits to all three, and `predict_vault` takes the same three arguments. With the caller's salt alone, anyone could deploy first with your salt and their own admin, and any funds already sent to the predicted address would sit in a vault they control.
+
+A few things work differently from `CREATE2`:
+
+- **The address only depends on the deployer, the salt, and the network.** A `CREATE2` address also commits to the creation code and the constructor arguments. A Stellar contract's address commits to neither unless the deployer puts them in the salt, as our factory does with the arguments. On its own, a predicted address tells you nothing about what will run there: that's whatever the deployer chooses to deploy. Trust the deployer's code, not the address. `Address::executable()` tells you which Wasm hash a contract runs right now, but it reports a contract that runs its code through an [executable reference](/docs/learn/migrate/evm/design/call-patterns#beacon) the same way, and whoever owns that reference can change the code later.
+- **A salt can only be used once per deployer.** With `CREATE2`, only the same salt _and_ the same creation code collide, so a new version of your contract gets a new address. Here the code isn't part of the address, so deploying a new version of your vault with the same salt and arguments collides. The second deployment fails with `Error(Storage, ExistingValue)` and the message "contract already exists". Use a new salt.
+- **The new contract can't call back into the factory from its constructor.** The factory is still running, so that call counts as re-entry and is refused. Pass whatever the constructor needs as an argument instead.
+
+The [deployer example](/docs/build/smart-contracts/example-contracts/deployer) is a complete project that deploys a contract from another contract, with tests.
+
+## Tokens and value {#tokens}
+
+There's no native currency built into a call on Stellar. XLM, and every other Stellar asset, is used from a contract through its [Stellar Asset Contract](/docs/tokens/stellar-asset-contract), which implements the same token interface that contract tokens do. [Tokens and value for Solidity developers](/docs/learn/migrate/evm/design/tokens-and-value) has the full picture.
+
+| Solidity | On Stellar |
+| --- | --- |
+| `msg.value`, `payable` | **No equivalent.** The amount is an argument, and the contract moves it with a token transfer. See [`msg.value`, `payable`, and `receive`](/docs/learn/migrate/evm/design/tokens-and-value#msg-value) |
+| `receive`, `fallback` | **No equivalent.** No code in your contract runs when tokens arrive |
+| Sending ether with `transfer`, `send`, or `call{value: ...}` | A `transfer` on XLM's Stellar Asset Contract, like any other token |
+| WETH | Not needed. Contracts already use XLM as a token |
+| ERC-20 | SEP-41, which every Stellar asset implements, and contract tokens can too. See [ERC-20 on Stellar](/docs/learn/migrate/evm/standards/erc-20) |
+| Checking the `bool` from `transfer`, `SafeERC20` | Not needed. SEP-41's `transfer` returns nothing, and a failed transfer fails your contract too, unless you call `try_transfer` |
+| `balanceOf(address(this))` as your accounting | Keep your own record. Anybody can send tokens to your contract without calling it. See [`balanceOf(address(this))`](/docs/learn/migrate/evm/design/tokens-and-value#balance-accounting) |
+| `totalSupply()` of another token | Not part of SEP-41, and the Stellar Asset Contract doesn't have one. See [`totalSupply` and the `bool` from `transfer`](/docs/learn/migrate/evm/design/tokens-and-value#sep41-gaps) |
+| `Pausable`, a blocklist, a holder freeze | Partly built into Stellar assets, and your own code in a contract token. See [pausing, freezing, and admin burns](/docs/learn/migrate/evm/design/tokens-and-value#issuer-controls) |
+
+## Numbers {#numbers}
+
+Most of your arithmetic will port as is, but the types change. [Porting Solidity math](/docs/learn/migrate/evm/lookup/porting-solidity-math) is the page to keep open while you do it.
+
+| Solidity | On Stellar |
+| --- | --- |
+| `uint256` for a token amount | `i128`, the amount type of SEP-41 and the Stellar Asset Contract. It's signed, so check for negative amounts. See [choosing an integer type](/docs/learn/migrate/evm/lookup/porting-solidity-math#integer-types) |
+| `uint256`, `int256` for anything else | `u32`, `u64`, `u128`, or the SDK's `U256`; `i32`, `i64`, `i128`, or `I256` |
+| `uint8`, `uint16`, `uint40`, and other widths | Widen to `u32` or `u64`. See [integer widths](#small-integers) |
+| `unchecked`, overflow | Checked by default, as long as `overflow-checks = true` is in your release profile (`stellar contract build` insists on it). See [overflow](/docs/learn/migrate/evm/lookup/porting-solidity-math#overflow) |
+| `mulDiv`, `FullMath` | Do the math in `U256`, which is wide enough for the product of two positive `i128` amounts. See [mulDiv and rounding](/docs/learn/migrate/evm/lookup/porting-solidity-math#muldiv) |
+| Bit masks on a `uint256` | `U256` has `shl` and `shr`, but no bitwise and, or, xor, or not. Keep flags in a `u64` or `u128`, which have the usual operators |
+| `1e18`, 18 decimals | 7 decimals for every Stellar asset. A contract token chooses its own. See [decimals and `1e18`](/docs/learn/migrate/evm/design/tokens-and-value#decimals) |
+| `WAD`, `RAY` | Scaled integers, as before. See [fixed point, WAD, and decimals](/docs/learn/migrate/evm/lookup/porting-solidity-math#fixed-point) |
+
+## Types and interfaces {#types}
+
+Contract types are a little stricter than Solidity's, and a few constructs that Solidity gives you for free (overloading, a zero address, `view`) don't exist. Each of the topics that needs more than a line has a section after the table.
+
+| Solidity | On Stellar |
+| --- | --- |
+| `uint8`, `uint16`, and other small widths | Not allowed in a contract's interface. See [integer widths](#small-integers) |
+| `bytes`, `bytes32` | `Bytes`, `BytesN<32>` |
+| Function overloading | **No equivalent.** Each function needs its own name. See [names and overloading](#names) |
+| Long function, argument, or event names | Limited to 30 or 32 characters. See [names and overloading](#names) |
+| A function selector, `bytes4`, `msg.sig` | The function's name, as a `Symbol` |
+| `address(0)` | **No equivalent.** Use `Option<Address>` for "not set". See [`address(0)`](#zero-address) |
+| `string.concat`, `abi.encodePacked` on strings | Build the text in `Bytes`, then convert it. See [strings](#strings) |
+| `interface` | A trait marked `#[contractclient]`, or `contractimport!` with a built Wasm file. See [interfaces and visibility](#interfaces) |
+| `struct` and `enum` in a function's arguments | `#[contracttype]`. See [Custom Types](/docs/learn/fundamentals/contract-development/types/custom-types) |
+| `public`, `external` | A `pub fn` inside the `#[contractimpl]` block. See [interfaces and visibility](#interfaces) |
+| `internal`, `private` | Any other function. See [interfaces and visibility](#interfaces) |
+| `view`, `pure` | **No equivalent.** Nothing in the interface marks a function as read-only. See [interfaces and visibility](#interfaces) |
+| The ABI file | The contract's interface, which is stored inside its Wasm |
+
+### Integer widths {#small-integers}
+
+Contract types don't have 8-bit or 16-bit integers, or odd widths like `uint40`. The integers a contract can take, return, or store are `u32`, `i32`, `u64`, `i64`, `u128`, `i128`, `U256`, and `I256`. Use a `u8` as an argument, and the build stops with:
+
+```text wrap
+error[E0277]: `u8` cannot be used in a contract spec
+```
+
+So widen at the boundary. ERC-20's `decimals()` returns a `uint8`, for example, while SEP-41's `decimals` returns a `u32`. If a value has to mean the same thing on both chains (because it's in a signed message, say, or it's synced from the EVM side), check that it still fits the original type, or a tighter limit if the value has one:
+
+```rust
+/// `uint16 feeBps; uint8 decimals;` widened to `u32`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub fee_bps: u32,
+    pub decimals: u32,
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[repr(u32)]
+pub enum ConfigError {
+    FeeAboveMaximum = 1,
+    DecimalsAboveUint8 = 2,
+}
+
+#[contractimpl]
+impl ConfiguredVault {
+    /// Admin only. The constructor, which stores the admin, is left out.
+    pub fn set_config(env: Env, config: Config) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        // 10,000 basis points is 100%. A `uint16` alone would allow up to 65,535.
+        if config.fee_bps > 10_000 {
+            panic_with_error!(&env, ConfigError::FeeAboveMaximum);
+        }
+        if config.decimals > u32::from(u8::MAX) {
+            panic_with_error!(&env, ConfigError::DecimalsAboveUint8);
+        }
+        env.storage().instance().set(&DataKey::Config, &config);
+    }
+}
+```
+
+Inside your contract, where a value never crosses the boundary, Rust's `u8` and `u16` are fine. The limit only applies to what crosses that boundary: arguments, return values, stored values, and event fields.
+
+### Names and overloading {#names}
+
+Solidity lets you overload, so `withdraw(uint256)` and `withdraw(uint256, address)` can live side by side. A Stellar contract exports one function per name, and two functions with the same name won't build. Give each one a name of its own, like `withdraw` and `withdraw_to`.
+
+Names also have length limits, which can catch a long, descriptive Solidity name by surprise. The build checks them for you, and points right at the problem:
+
+```text wrap
+error: contract function name is too long: 33, max is 32
+  --> src/lib.rs:10:12
+   |
+10 |     pub fn preview_withdraw_after_fee_charge(_env: Env, shares: i128) -> i128 {
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+Function names can have up to 32 characters, and argument and struct field names up to 30. [Name limits](/docs/learn/fundamentals/contract-development/types/custom-types#name-limits) lists them all, with the error for each. Events have two limits of their own:
+
+- **An event's name** becomes its first topic, in snake case, and a topic can have up to 32 characters. So a `WithdrawalExceedsAvailableBalance` event fails with ``topic `withdrawal_exceeds_available_balance` has length 36 greater than length limit of 32``. Either shorten the name, or set the topics yourself with `#[contractevent(topics = ["..."])]`.
+- **An event's fields** can have names of up to 30 characters, like arguments.
+
+### `address(0)` {#zero-address}
+
+`Address` doesn't have a zero value, or any default value. Every `Address` a function receives is a well-formed account or contract address (whether or not anything exists there yet), so a `require(admin != address(0))` that guards against a forgotten argument has nothing to port. (Watch out for one thing, though: the account address made of all zeros, `GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF`, is an ordinary, valid address as far as a contract is concerned. Comparing against it doesn't do what an `address(0)` check did.)
+
+Where your Solidity code uses `address(0)` to mean "nobody yet", use `Option<Address>`. A missing entry reads as `None`, which is exactly what you want:
+
+<CodeGroup>
+
+```solidity Solidity
+contract AdminVault {
+    address public admin;
+    address public pendingAdmin; // address(0) when none
+
+    constructor(address admin_) {
+        require(admin_ != address(0), "zero admin");
+        admin = admin_;
+    }
+
+    function proposeAdmin(address newAdmin) external {
+        require(msg.sender == admin, "not admin");
+        pendingAdmin = newAdmin;
+    }
+}
+```
+
+```rust Rust
+#[contractimpl]
+impl AdminVault {
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage().instance().set(&DataKey::Admin, &admin);
+    }
+
+    pub fn propose_admin(env: Env, new_admin: Address) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+    }
+
+    /// `None` until an admin is proposed: Solidity's `pendingAdmin == address(0)`.
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+}
+```
+
+</CodeGroup>
+
+### Strings {#strings}
+
+`String` in a contract is a simple container. It doesn't have a method to join or format strings, so there's no `string.concat`. Build the text in `Bytes`, which can `append`, and convert it with `to_string()`:
+
+```rust
+const PREFIX: &[u8] = b"Vault ";
+
+/// Solidity: `string.concat("Vault ", symbol)`
+pub fn share_name(env: Env, symbol: String) -> String {
+    let mut name = Bytes::from_slice(&env, PREFIX);
+    name.append(&symbol.to_bytes());
+    name.to_string()
+}
+```
+
+If you'd rather work in a fixed-size buffer, `String::from_bytes` converts a `&[u8]` the same way.
+
+### Interfaces and visibility {#interfaces}
+
+A Solidity `interface` becomes a Rust trait marked `#[contractclient]`, which generates a client you can call another contract with. If you have the other contract's built Wasm file instead, `contractimport!` generates the client from that.
+
+Visibility maps over neatly. A `pub fn` inside the `#[contractimpl]` block is part of the contract's interface, like `public` and `external`, and anyone can call it: accounts and contracts alike. Everything else (a function outside the block, or one inside it without `pub`) is internal.
+
+<CodeGroup>
+
+```solidity Solidity
+interface IVault {
+    function deposit(address user, uint256 amount) external;
+    function totalDeposits() external view returns (uint256);
+}
+
+contract Depositor {
+    /// `external`: part of the contract's interface, callable by accounts and other contracts.
+    function depositFor(IVault vault, uint256 amount) external {
+        vault.deposit(msg.sender, _checkedAmount(amount));
+    }
+
+    /// `internal`: not part of the interface.
+    function _checkedAmount(uint256 amount) internal pure returns (uint256) {
+        require(amount > 0, "amount must be positive");
+        return amount;
+    }
+}
+```
+
+```rust Rust
+/// Solidity: `interface IVault { ... }`
+#[contractclient(name = "VaultClient")]
+pub trait VaultInterface {
+    fn deposit(env: Env, user: Address, amount: i128);
+    fn total_deposits(env: Env) -> i128;
+}
+
+/// Outside the `#[contractimpl]` block: not exported.
+fn vault_at<'a>(env: &'a Env, vault: &Address) -> VaultClient<'a> {
+    VaultClient::new(env, vault)
+}
+
+#[contractimpl]
+impl Depositor {
+    /// Exported: `pub fn` inside the block.
+    pub fn deposit_for(env: Env, vault: Address, user: Address, amount: i128) {
+        user.require_auth();
+        let amount = Self::checked_amount(amount);
+        vault_at(&env, &vault).deposit(&user, &amount);
+    }
+
+    /// Inside the block without `pub`: not exported.
+    fn checked_amount(amount: i128) -> i128 {
+        assert!(amount > 0, "amount must be positive");
+        amount
+    }
+}
+```
+
+</CodeGroup>
+
+You can see the result with `stellar contract info interface --wasm <file>`, which prints only `deposit_for`:
+
+```text
+#[soroban_sdk::contractargs(name = "Args")]
+#[soroban_sdk::contractclient(name = "Client")]
+pub trait Contract {
+    fn deposit_for(
+        env: soroban_sdk::Env,
+        vault: soroban_sdk::Address,
+        user: soroban_sdk::Address,
+        amount: i128,
+    );
+}
+```
+
+That interface is also where you'll notice that `view` and `pure` are missing. A contract's interface lists each function's name, doc comment, arguments, and return type, and that's all, so a caller can't tell from it whether a function changes anything. There's no `staticcall` to enforce it, either.
+
+What you can do is simulate the call. A client reads a value by [simulating a call](/docs/build/guides/transactions/invoke-contract-tx-sdk#read) and stopping there, without signing, sending, or paying a fee. The simulation also returns the call's [footprint](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation), with each ledger entry it touched marked read-only or read-write. If nothing is marked read-write, _that_ call, with those arguments and that state, didn't write anything. It's useful evidence, but it's about one call, not a promise about the function. So name your read-only functions clearly, and say what they do in their doc comments, which end up in the interface too.
+
+## Inheritance and modifiers {#inheritance}
+
+Rust doesn't have inheritance, so each of these becomes code you write out. That's more typing, but the order things run in is right there in the code.
+
+| Solidity | On Stellar |
+| --- | --- |
+| `contract Vault is Base` | A trait marked `#[contracttrait]`, whose default methods become your contract's functions. Or plain library functions. See [base contracts](#base-contracts) |
+| `virtual`, `override` | A default method in the trait, and your contract's own version that replaces it |
+| `super` | **No equivalent.** Put the shared logic in a function both versions call |
+| An abstract contract, or an internal hook like `_authorizeUpgrade` | A method with no default body, in a plain Rust trait, so it isn't exported |
+| Several base contracts, C3 linearization | No automatic order. Call each base's check yourself, in the order Solidity used |
+| `using ... for` | A Rust trait, or just a function |
+| A modifier, like `whenNotPaused` or `onlyRole` | A function call at the top of each function. Code after `_;` goes at the end, and before every early `return`. See [modifiers](#modifiers) |
+| A modifier and a function body that both check the caller | Keep one. Two `require_auth()` calls for the same address in one function usually fail in simulation, with `Error(Auth, ExistingValue)`. See [checking the same address twice](/docs/learn/migrate/evm/design/authorization#duplicate-authorization) |
+
+### Base contracts, `virtual`, and `override` {#base-contracts}
+
+The closest thing to a base contract is a trait marked `#[contracttrait]`. Its default methods become functions on every contract that implements it with `#[contractimpl(contracttrait)]`. When your contract writes its own version of one, that's your `override`, and the other defaults stay as they are.
+
+A method with no default body is like an abstract function: every contract that implements the trait has to write it, or the build fails. Be careful where you put one, though. Every method in a `#[contracttrait]` trait is exported, including the ones without a default, so an internal hook like `_authorizeUpgrade` would end up callable by anyone. Put hooks in a plain Rust trait instead, and have the contract trait require it:
+
+<CodeGroup>
+
+```solidity Solidity
+abstract contract VaultBase {
+    function maxDeposit() public view virtual returns (uint256) {
+        return 1_000_000;
+    }
+
+    function minDeposit() public view virtual returns (uint256) {
+        return 1;
+    }
+
+    function upgrade(address newImplementation) external {
+        _authorizeUpgrade(newImplementation);
+        // ... the upgrade itself is left out: the example shows the hook only.
+    }
+
+    function _authorizeUpgrade(address newImplementation) internal virtual;
+}
+
+contract BaseVault is VaultBase {
+    address public immutable admin;
+
+    constructor(address admin_) {
+        admin = admin_;
+    }
+
+    function maxDeposit() public pure override returns (uint256) {
+        return 500_000;
+    }
+
+    function _authorizeUpgrade(address) internal view override {
+        require(msg.sender == admin, "not admin");
+    }
+}
+```
+
+```rust Rust
+/// `_authorizeUpgrade`: a plain Rust trait, so the hook is never exported.
+/// No body, so every vault has to write it.
+pub trait UpgradeHook {
+    fn authorize_upgrade(env: &Env);
+}
+
+#[contracttrait]
+pub trait VaultBase: UpgradeHook {
+    fn max_deposit(_env: &Env) -> i128 {
+        1_000_000
+    }
+
+    fn min_deposit(_env: &Env) -> i128 {
+        1
+    }
+
+    fn upgrade(env: &Env, wasm_hash: BytesN<32>) {
+        Self::authorize_upgrade(env);
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(wasm_hash));
+    }
+}
+
+#[contractimpl(contracttrait)]
+impl VaultBase for Vault {
+    /// `override`: the vault's own version.
+    fn max_deposit(_env: &Env) -> i128 {
+        500_000
+    }
+}
+
+impl UpgradeHook for Vault {
+    fn authorize_upgrade(env: &Env) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+    }
+}
+```
+
+</CodeGroup>
+
+The vault's interface has the three trait functions and the vault's constructor (left out of the code above), and no `authorize_upgrade`:
+
+```text wrap
+#[soroban_sdk::contractargs(name = "Args")]
+#[soroban_sdk::contractclient(name = "Client")]
+pub trait Contract {
+    fn upgrade(env: soroban_sdk::Env, wasm_hash: soroban_sdk::BytesN<32>);
+    fn max_deposit(env: soroban_sdk::Env) -> i128;
+    fn min_deposit(env: soroban_sdk::Env) -> i128;
+    fn __constructor(env: soroban_sdk::Env, admin: soroban_sdk::Address);
+}
+```
+
+There's no `super`, either. An override can't call the default it replaced (Rust's `super` means something else entirely), so move the shared logic into a function that both versions call. If your Solidity contract has several bases that each add a check and pass control along with `super`, write down the order Solidity's C3 linearization runs them in, and call them in that order yourself.
+
+### Modifiers {#modifiers}
+
+Neither Rust nor the SDK has modifiers. A modifier's check becomes an ordinary function, called at the top of every function that had the modifier.
+
+The part that's easy to get wrong is code _after_ the `_;`. In Solidity, it runs even when the function body returns early. In Rust, it has to go at the end of the function, _and_ before every early `return`. Make a list of every function that carried each modifier, and add a test that each one still enforces it, since a missing line won't stand out the way a missing modifier would.
+
+<CodeGroup>
+
+```solidity Solidity
+modifier whenNotPaused() {
+    if (paused) revert EnforcedPause();
+    _;
+}
+
+modifier countsOperation() {
+    _;
+    operations += 1;
+    totalAfterLastOperation = total;
+}
+
+function deposit(uint256 amount) external whenNotPaused countsOperation {
+    balanceOf[msg.sender] += amount;
+    total += amount;
+}
+```
+
+```rust Rust
+/// `modifier whenNotPaused() { if (paused) revert EnforcedPause(); _; }`
+fn require_not_paused(env: &Env) {
+    if env
+        .storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
+    {
+        panic_with_error!(env, VaultError::Paused);
+    }
+}
+
+/// The code after `_;` in `countsOperation`, called at the end of each function that had it.
+fn record_operation(env: &Env) {
+    let storage = env.storage().instance();
+    let operations: u32 = storage.get(&DataKey::Operations).unwrap_or(0);
+    storage.set(&DataKey::Operations, &(operations + 1));
+    let total: i128 = storage.get(&DataKey::Total).unwrap_or(0);
+    storage.set(&DataKey::TotalAfterLastOperation, &total);
+}
+
+#[contractimpl]
+impl PausableVault {
+    pub fn deposit(env: Env, user: Address, amount: i128) {
+        require_not_paused(&env);
+        user.require_auth();
+        // `uint256` can't be negative, but `i128` can.
+        if amount < 0 {
+            panic_with_error!(&env, VaultError::NegativeAmount);
+        }
+        let balance = Self::balance(env.clone(), user.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::Balance(user), &(balance + amount));
+        let total: i128 = env.storage().instance().get(&DataKey::Total).unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::Total, &(total + amount));
+        record_operation(&env);
+    }
+}
+```
+
+</CodeGroup>
+
+If you'd rather not write these yourself, OpenZeppelin's Stellar library has attributes that work like the common modifiers. They're [below](#openzeppelin).
+
+## Events and errors {#events-errors}
+
+| Solidity | On Stellar |
+| --- | --- |
+| `event`, `emit` | A struct marked `#[contractevent]`, and its `publish` method. See [events](#events) |
+| `indexed` | Fields marked `#[topic]`. The rest of the fields are the event's data |
+| `eth_getLogs`, an indexer | Stellar RPC's `getEvents`, which only keeps recent events. See [event history and RPC retention](/docs/data/indexers/coming-from-the-graph#history) |
+| `require(condition, "message")`, `revert("message")` | An error from a `#[contracterror]` enum, raised with `panic_with_error!`. A `panic!` message doesn't reach the caller. See [errors](#errors) |
+| A custom error with arguments, from `revert MyError(...)` or `require(condition, MyError(...))` | The same enum. The caller gets the error's number, and the arguments are lost |
+
+### `require`, `revert`, and custom errors {#errors}
+
+A Stellar contract fails with an error from an enum marked `#[contracterror]`, where each error is a `u32`. You can raise one with `panic_with_error!`, or return it as the `Err` of a `Result`. The [error enum guide](/docs/build/guides/conventions/error-enum) shows both.
+
+Two things will feel different. A custom error can't carry arguments, so the caller learns _which_ error happened and nothing more. And a message in `panic!("...")` doesn't make it into the compiled contract at all, so it's a poor replacement for `require(condition, "message")`. (Don't let your tests fool you here. A test that registers the contract as Rust code, rather than from its Wasm, _does_ show the message.)
+
+<CodeGroup>
+
+```solidity Solidity
+contract ErrorVault {
+    mapping(address => uint256) public shares;
+
+    error InsufficientShares(uint256 have, uint256 want);
+
+    function withdrawWithMessage(uint256 amount) external view {
+        require(amount <= shares[msg.sender], "insufficient shares");
+    }
+
+    function withdraw(uint256 amount) external view {
+        uint256 have = shares[msg.sender];
+        if (amount > have) revert InsufficientShares(have, amount);
+    }
+}
+```
+
+```rust Rust
+#[contracterror]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[repr(u32)]
+pub enum VaultError {
+    /// Solidity: `error InsufficientShares(uint256 have, uint256 want);`
+    InsufficientShares = 1,
+}
+
+#[contractimpl]
+impl ErrorVault {
+    // This only shows the errors. A withdraw that pays out also needs `user.require_auth()`,
+    // and has to refuse shares below 1.
+    pub fn withdraw(env: Env, user: Address, shares: i128) {
+        let have = Self::shares(env.clone(), user);
+        if shares > have {
+            panic_with_error!(&env, VaultError::InsufficientShares);
+        }
+    }
+
+    pub fn withdraw_with_message(env: Env, user: Address, shares: i128) {
+        let have = Self::shares(env.clone(), user);
+        if shares > have {
+            panic!("insufficient shares");
+        }
+    }
+}
+```
+
+</CodeGroup>
+
+Here's what a caller sees when each version fails, in a test with the vault registered from its Wasm:
+
+| The vault fails with | What the caller sees |
+| --- | --- |
+| `panic_with_error!(&env, VaultError::InsufficientShares)` | **A test's `try_` call:** `Err(Ok(Error(Contract, #1)))`<br />**The plain call:** `HostError: Error(Contract, #1)`<br />**Another contract's `try_` call:** `Error(Contract, #1)` |
+| `panic!("insufficient shares")` | **A test's `try_` call:** `Err(Ok(Error(Context, InvalidAction)))`<br />**The plain call:** `HostError: Error(WasmVm, InvalidAction)`, with no "insufficient shares" anywhere<br />**Another contract's `try_` call:** `Error(Context, InvalidAction)` |
+
+When you run into one of these, [Stellar error messages for EVM developers](/docs/learn/migrate/evm/lookup/errors) can help you work out what happened.
+
+### `event` and `indexed` {#events}
+
+An event is a struct marked `#[contractevent]`, which you publish with its `publish` method. Its first topic is the struct's name in snake case (`deposit` for `Deposit`), followed by any fields marked `#[topic]`, which play the role of `indexed`. The other fields go into the event's data, as a map of field names to values.
+
+<CodeGroup>
+
+```solidity Solidity
+event Deposit(address indexed user, uint256 amount);
+
+function deposit(uint256 amount) external {
+    require(token.transferFrom(msg.sender, address(this), amount), "transfer failed");
+    totalDeposits += amount;
+    emit Deposit(msg.sender, amount);
+}
+```
+
+```rust Rust
+/// Solidity: `event Deposit(address indexed user, uint256 amount);`
+#[contractevent]
+pub struct Deposit {
+    #[topic]
+    pub user: Address,
+    pub amount: i128,
+}
+
+#[contractimpl]
+impl Vault {
+    pub fn deposit(env: Env, user: Address, amount: i128) {
+        user.require_auth();
+        if amount < 0 {
+            panic_with_error!(&env, VaultError::NegativeAmount);
+        }
+        let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        let vault = env.current_contract_address();
+        token::TokenClient::new(&env, &token).transfer(&user, &vault, &amount);
+        let total = Self::total_deposits(env.clone()) + amount;
+        env.storage().instance().set(&DataKey::Total, &total);
+        Deposit { user, amount }.publish(&env);
+    }
+}
+```
+
+</CodeGroup>
+
+As on Ethereum, a call that fails takes its events with it. There's also a size limit on the events (and return value) of each transaction. [Publish events from a Rust contract](/docs/build/guides/events/publish#failed-calls-and-limits) covers both, and how to design events your indexers will thank you for.
+
+## Global variables and functions {#environment}
+
+A contract gets everything it knows about the ledger it's running in from `env.ledger()`: mainly the ledger's sequence number, its close time, and the network ID. That's a shorter list than Solidity's `block`, `msg`, and `tx` globals, so a few of them have no counterpart at all.
+
+| Solidity | On Stellar |
+| --- | --- |
+| `block.number` | `env.ledger().sequence()`, a `u32` |
+| `block.timestamp` | `env.ledger().timestamp()`, in whole seconds, as a `u64`. Since Protocol 30, two ledgers in a row can have the same timestamp. See [close time](/docs/learn/fundamentals/stellar-data-structures/ledgers#close-time) |
+| `block.chainid` | `env.ledger().network_id()`, the SHA-256 hash of the network's passphrase |
+| `blockhash`, `block.prevrandao` | No ledger hash. `env.prng()` gives you pseudo-random numbers, which the SDK says are "not suitable for security-sensitive work" |
+| `gasleft()` | **No equivalent.** See [metering and the resource fee](/docs/build/guides/fees/resource-limits#metering) |
+| `address(this)` | `env.current_contract_address()` |
+| `msg.data`, `msg.sig` | **No equivalent.** Arguments arrive as typed values |
+| `abi.encode`, `abi.decode` | `to_xdr` and `from_xdr`, which use Stellar's [XDR](/docs/learn/fundamentals/data-format/xdr) format. Data in another chain's format gets parsed from `Bytes` |
+| `keccak256`, `sha256` | `env.crypto().keccak256(...)`, `env.crypto().sha256(...)` |
+| `extcodesize`, `address.code.length` | `address.exists()`, or `address.executable()` to find out what kind of thing is there: Wasm code (with its hash), a Stellar Asset Contract, an account, or nothing at all. A contract that runs its code through an executable reference shows up as Wasm, with the hash the reference points to today |
+| `block.coinbase`, `block.basefee`, `block.gaslimit`, `tx.gasprice` | **No equivalent** |
+
+## OpenZeppelin Contracts {#openzeppelin}
+
+OpenZeppelin has a separate library for Stellar, written in Rust, with modules for access control, pausing, upgrades, and tokens. [OpenZeppelin Stellar Contracts](/docs/tools/openzeppelin-contracts) has the full list of modules, and a contract wizard.
+
+<Note>
+
+**Check the SDK version first.** Release 0.8.0 of the library depends on soroban-sdk 28.0.0, so a project that uses it needs to stay on soroban-sdk 28 until a release built on a newer SDK comes out.
+
+</Note>
+
+| OpenZeppelin Contracts | In OpenZeppelin's Stellar library |
+| --- | --- |
+| `Ownable`, `onlyOwner` | The `Ownable` trait, and `#[only_owner]`, which reads the stored owner and calls `require_auth()` on it. See [default functions](#oz-default-methods) |
+| `AccessControl`, `onlyRole` | The `AccessControl` trait, and `#[only_role(caller, "role")]`, which checks the role _and_ calls `require_auth()` on `caller`. `#[has_role]` only checks the role. See [default functions](#oz-default-methods) |
+| `Pausable`, `whenNotPaused` | The `Pausable` trait, and `#[when_not_paused]`, which fails the call with contract error 1000 while the contract is paused |
+| `ReentrancyGuard` | Not needed. The network refuses re-entry into a running contract. See [reentrancy](/docs/learn/migrate/evm/design/call-patterns#re-entry) |
+| `SafeERC20` | Not needed. A failed `transfer` fails your contract too |
+| `UUPSUpgradeable` | The `Upgradeable` trait: one `upgrade` function that you guard yourself. `set_schema_version` and `get_schema_version` help you keep track of migrations |
+| `ERC20`, `ERC721`, `ERC4626`, and ERC-3643 (which OpenZeppelin Contracts doesn't implement) | The `fungible`, `non_fungible`, `vault`, and `rwa` token modules. See [ERC-20](/docs/learn/migrate/evm/standards/erc-20#library), [ERC-721](/docs/learn/migrate/evm/standards/erc-721#library), [ERC-4626](/docs/learn/migrate/evm/standards/erc-4626#library), and [ERC-3643](/docs/learn/migrate/evm/standards/erc-3643#library) |
+| `Math`, and the WAD math of other libraries | A fixed-point module, with a `Wad` type that uses 18 decimals. See [replacing your math library](/docs/learn/migrate/evm/lookup/porting-solidity-math#libraries) |
+
+### Default functions of `Ownable` and `AccessControl` {#oz-default-methods}
+
+When your contract implements the library's `Ownable` or `AccessControl` trait, it gets every default method as a public function, whether you asked for it or not. Most of them match what OpenZeppelin's Solidity versions already make public, like `renounceOwnership` and `grantRole`. A few don't: `AccessControl` also exports `set_role_admin` (internal in Solidity), `transfer_admin_role`, `accept_admin_transfer`, and `renounce_admin`.
+
+- **`Ownable`** adds `renounce_ownership`. After the owner calls it, the stored owner is gone, and every `#[only_owner]` function fails with contract error 2100 (`OwnerNotSet`) from then on.
+- **`AccessControl`** adds `grant_role`, `revoke_role`, `renounce_role`, and `renounce_admin`, among others. `grant_role` grants the role and nothing else, so if your contract has its own function that grants a role and updates some other state alongside it, `grant_role` is a way around that function.
+
+If your Solidity contract had no way to give up ownership (or the admin role), override the renounce functions in your implementation so that they fail. And if your contract keeps state next to its roles, override `grant_role`, `revoke_role`, and `renounce_role` so that they keep that state up to date. Don't skip the last one: it removes the caller's role without going through your `revoke_role`. (You can also override it to fail.)
+
+## SDK names in older code {#sdk-names}
+
+If you're learning from an older example, you might see some names that the SDK has since replaced. They all still build, and most of them print a deprecation warning that tells you what to use instead.
+
+| In older code | Today |
+| --- | --- |
+| `token::Client` | `TokenClient`. The old name still builds, without a warning |
+| `update_current_contract_wasm(hash)` | `update_current_contract(ContractExecutable::Wasm(hash))` |
+| `deploy(hash)`, `deploy_v2(hash, args)` | `deploy_contract(ContractExecutable::Wasm(hash), args)` |
+| `env.events().publish(topics, data)` | A `#[contractevent]` struct, and its `publish` method. See [events](#events) |
+
+## Where to go next {#next}
+
+If you're porting a protocol, you'll be porting its tests too. [Testing for Foundry users](/docs/build/guides/testing/coming-from-foundry) shows how a Foundry test suite maps to Rust tests.
