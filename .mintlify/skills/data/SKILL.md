@@ -278,7 +278,7 @@ LIMIT 100
 ### Galexie
 
 Self-hosted data pipeline for processing Stellar ledger data:
-- https://github.com/stellar/galexie
+- [https://github.com/stellar/galexie](https://github.com/stellar/galexie)
 
 ### Data Lake
 
@@ -288,18 +288,18 @@ RPC "Infinite Scroll" is powered by the Stellar data lake — a cloud-based obje
 - **Hosted**: [Quasar (Lightsail Network)](https://quasar.lightsail.network) provides hosted Galexie Data Lake + Archive RPC endpoints
 - **Size**: ~3.8TB, growing ~0.5TB/year
 - **Cost**: ~$160/month self-hosted ($60 compute + $100 storage)
-- **Docs**: https://developers.stellar.org/docs/data/apis/rpc/admin-guide/data-lake-integration
+- **Docs**: [https://developers.stellar.org/docs/data/apis/rpc/admin-guide/data-lake-integration](https://developers.stellar.org/docs/data/apis/rpc/admin-guide/data-lake-integration)
 
 ### Third-Party Indexers
 
 For complex queries, event streaming, or custom data pipelines beyond what RPC/Horizon provide:
 
-- **Mercury** — Stellar-native indexer with Retroshades, GraphQL API (https://mercurydata.app)
-- **SubQuery** — Multi-chain indexer with Stellar support, event handlers (https://subquery.network)
-- **Goldsky** — Real-time data replication pipelines and subgraphs (https://goldsky.com)
-- **StellarExpert API** — Free, no-auth REST API for assets, accounts, ledger resolution (https://stellar.expert/openapi.html)
+- **Mercury** — Stellar-native indexer with Retroshades, GraphQL API ([https://mercurydata.app](https://mercurydata.app))
+- **SubQuery** — Multi-chain indexer with Stellar support, event handlers ([https://subquery.network](https://subquery.network))
+- **Goldsky** — Real-time data replication pipelines and subgraphs ([https://goldsky.com](https://goldsky.com))
+- **StellarExpert API** — Free, no-auth REST API for assets, accounts, ledger resolution ([https://stellar.expert/openapi.html](https://stellar.expert/openapi.html))
 
-See the full indexer directory: https://developers.stellar.org/docs/data/indexers
+See the full indexer directory: [https://developers.stellar.org/docs/data/indexers](https://developers.stellar.org/docs/data/indexers)
 
 ## Network Configuration
 

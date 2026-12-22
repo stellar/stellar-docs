@@ -154,15 +154,15 @@ Companion to [SKILL.md](#standards-ecosystem-and-resources) (SEP/CAP standards r
 #### Blend Protocol
 Universal liquidity protocol enabling permissionless lending pools.
 - **Use Case**: Lending, borrowing, yield generation
-- **GitHub**: https://github.com/blend-capital/blend-contracts
-- **GitHub (v2)**: https://github.com/blend-capital/blend-contracts-v2
+- **GitHub**: [https://github.com/blend-capital/blend-contracts](https://github.com/blend-capital/blend-contracts)
+- **GitHub (v2)**: [https://github.com/blend-capital/blend-contracts-v2](https://github.com/blend-capital/blend-contracts-v2)
 - **Integrations**: Meru, Airtm, Lobstr, DeFindex, Beans
 
 #### K2
 Money market on Stellar with a modular router architecture (Aave V3-inspired). Live on mainnet.
 - **Use Case**: Supply to earn variable interest, borrow against collateral, collateral swaps, flash loans
-- **Website**: https://k2lend.com
-- **Docs**: https://docs.k2lend.com — agent-friendly: every page has a `.md` twin, plus [llms.txt](https://docs.k2lend.com/llms.txt) and a full corpus export at [llms-full.txt](https://docs.k2lend.com/llms-full.txt)
+- **Website**: [https://k2lend.com](https://k2lend.com)
+- **Docs**: [https://docs.k2lend.com](https://docs.k2lend.com) — agent-friendly: every page has a `.md` twin, plus [llms.txt](https://docs.k2lend.com/llms.txt) and a full corpus export at [llms-full.txt](https://docs.k2lend.com/llms-full.txt)
 - **Position model**: per reserve, an **aToken** (interest-bearing supply receipt) and a **debt ledger** token; balances are `scaled balance x current index`, so they accrue without user action. Separate liquidity index (linear approximation per interval) and borrow index (full compound). The index updates on the first interaction with a reserve in a ledger.
 - **Rates**: variable only, two-slope curve with a kink at optimal utilization (typically 80%). `Supply Rate = Borrow Rate x Utilization x (1 - Reserve Factor)`. Up to 64 reserves.
 - **Risk**: liquidation threshold 65–85% by asset (85% stables, 65% volatile); health factor < 1.0 is liquidatable with no grace period; partial liquidation by default, 100% when HF < 0.5 or the debt/collateral leg is under $2,000. Liquidation bonus 10% for XLM/SolvBTC/wBTC.
@@ -217,7 +217,7 @@ Money market on Stellar with a hub-and-spoke architecture: one central liquidity
 **Load the skill** when the task names XOXNO Lending or a distinctive identifier: `rs-lending-xlm`, hub/spoke, `HubAssetKey`, position NFT, `flash_position` (vs `flash_loan`), `@xoxno/sdk-js` `stellar-lending`, `xoxno-contract-sdk`, `api.xoxno.com/stellar-lending`, or `stellar-swap.xoxno.com`. Fetch [skills/xoxno-lending/SKILL.md](https://raw.githubusercontent.com/XOXNO/rs-lending-xlm/main/skills/xoxno-lending/SKILL.md) and follow its routing table.
 
 - **Use Case**: Supply, borrow, leverage, collateral and debt swaps, flash loans, liquidations
-- **GitHub**: https://github.com/XOXNO/rs-lending-xlm
+- **GitHub**: [https://github.com/XOXNO/rs-lending-xlm](https://github.com/XOXNO/rs-lending-xlm)
 - **Docs**: [overview](https://xoxno.com/docs/stellar-lending/overview), [llms.txt](https://xoxno.com/llms.txt). Developer guides: [App integration](https://xoxno.com/docs/stellar-lending/dev/wallet-integration) (`@xoxno/sdk-js`), [Integrator API](https://xoxno.com/docs/stellar-lending/dev/integrator-api) (v1 REST routes, no API key), [Contract SDK](https://xoxno.com/docs/stellar-lending/dev/contract-sdk) (`xoxno-contract-sdk`)
 - **Types / API spec**: `@xoxno/sdk-js` (`stellar-lending`) is fully typed TypeScript. Lending REST: Swagger UI at [api.xoxno.com](https://api.xoxno.com/) (`GET /swagger.json`); the testnet root is `https://testnet-api.xoxno.com` (no Swagger UI). Swap quotes and XDR: Swagger UI at [stellar-swap.xoxno.com](https://stellar-swap.xoxno.com/) (`GET /api-docs/openapi.json`)
 - **Rust SDK**: `xoxno-contract-sdk` ([crates.io](https://crates.io/crates/xoxno-contract-sdk)) calls the protocol from a Soroban contract. Its `testutils` feature adds `LendingFixture`, which deploys the lending contracts and mock oracles in a test `Env`.
@@ -229,34 +229,34 @@ Money market on Stellar with a hub-and-spoke architecture: one central liquidity
 #### Soroswap
 First DEX and aggregator on Stellar.
 - **Use Case**: Token swaps, liquidity provision, aggregation
-- **Website**: https://soroswap.finance
-- **GitHub (Core)**: https://github.com/soroswap/core
-- **GitHub (Frontend)**: https://github.com/soroswap/frontend
-- **GitHub (Aggregator)**: https://github.com/soroswap/aggregator
-- **Docs**: https://docs.soroswap.finance
+- **Website**: [https://soroswap.finance](https://soroswap.finance)
+- **GitHub (Core)**: [https://github.com/soroswap/core](https://github.com/soroswap/core)
+- **GitHub (Frontend)**: [https://github.com/soroswap/frontend](https://github.com/soroswap/frontend)
+- **GitHub (Aggregator)**: [https://github.com/soroswap/aggregator](https://github.com/soroswap/aggregator)
+- **Docs**: [https://docs.soroswap.finance](https://docs.soroswap.finance)
 - **Features**: AMM + DEX aggregator across Aqua, Phoenix, Stellar Classic DEX
 
 #### Aquarius / AQUA Network
 Governance-driven liquidity layer with AMM functionality.
 - **Use Case**: Liquidity incentives, AMM, governance
-- **Website**: https://aqua.network
-- **GitHub**: https://github.com/AquaToken/soroban-amm
-- **GitHub (Org)**: https://github.com/AquaToken
+- **Website**: [https://aqua.network](https://aqua.network)
+- **GitHub**: [https://github.com/AquaToken/soroban-amm](https://github.com/AquaToken/soroban-amm)
+- **GitHub (Org)**: [https://github.com/AquaToken](https://github.com/AquaToken)
 - **Token**: AQUA (governance + rewards)
-- **Docs**: https://docs.aqua.network
+- **Docs**: [https://docs.aqua.network](https://docs.aqua.network)
 
 #### Phoenix Protocol
 AMM protocol on Stellar.
-- **GitHub**: https://github.com/Phoenix-Protocol-Group
+- **GitHub**: [https://github.com/Phoenix-Protocol-Group](https://github.com/Phoenix-Protocol-Group)
 - **Use Case**: Token swaps, liquidity pools
 
 #### XOXNO Swap Aggregator
 DEX aggregator that splits and routes swaps across Soroswap, Aquarius, Phoenix, Sushi, Comet, and Curve, and executes each route atomically through one router contract. `GET /api/v1/config` returns the live venue list.
 - **Use Case**: Best-price swaps, multi-venue routing, swaps inside lending strategies
-- **Website**: https://xoxno.com
-- **Docs**: https://xoxno.com/docs/stellar-aggregator/overview (append `.md` for Markdown)
+- **Website**: [https://xoxno.com](https://xoxno.com)
+- **Docs**: [https://xoxno.com/docs/stellar-aggregator/overview](https://xoxno.com/docs/stellar-aggregator/overview) (append `.md` for Markdown)
 - **Agent skill**: [`xoxno-swap-aggregator/SKILL.md`](https://raw.githubusercontent.com/XOXNO/rs-lending-xlm/main/skills/xoxno-swap-aggregator/SKILL.md)
-- **API**: https://stellar-swap.xoxno.com (quotes and unsigned XDR, [OpenAPI](https://stellar-swap.xoxno.com/api-docs/openapi.json)), no API key
+- **API**: [https://stellar-swap.xoxno.com](https://stellar-swap.xoxno.com) (quotes and unsigned XDR, [OpenAPI](https://stellar-swap.xoxno.com/api-docs/openapi.json)), no API key
 - **SDK**: TypeScript [`@xoxno/sdk-js`](https://github.com/XOXNO/sdk-js) (`stellar-lending`: `getStellarAggregatorQuote`, `buildStellarExecuteStrategyTx`)
 - **Router (mainnet)**: `CCVENFSVCBYDHVOACFZXMNNYVOZ3LKXPZYU5LUI4N7KTXOKRVYD7F3TR`
 
@@ -265,16 +265,16 @@ DEX aggregator that splits and routes swaps across Soroswap, Aquarius, Phoenix, 
 #### DeFindex
 Yield aggregation and vault infrastructure by PaltaLabs.
 - **Use Case**: Tokenized vaults, yield strategies, DeFi abstraction
-- **Docs**: https://docs.defindex.io
+- **Docs**: [https://docs.defindex.io](https://docs.defindex.io)
 - **Features**: Automated rebalancing, vault management, Blend integration
 
 #### Spectra Finance
 Fixed-rate yield markets: splits a yield-bearing asset into a Principal Token (PT) and a Yield Token (YT). Live on Stellar mainnet; Stellar markets accept XLM and USDC and swap them into the market asset first.
 - **Use Case**: Lock a fixed rate (buy PT), trade future yield (YT)
-- **App**: https://app.spectra.finance/fixed-rate?network=stellar
-- **Docs**: https://docs.spectra.finance/docs/stellar
-- **Developer docs**: https://dev.spectra.finance/docs/stellar (Core v2 integration, router and limit orders, IBT wrappers, PT bridge, oracle)
-- **Mainnet contracts**: https://dev.spectra.finance/docs/technical-reference/deployed-contracts#stellar-mainnet (Registry, PT Factory, Router, Limit Order Engine, PT Bridge, PT Oracle Factory)
+- **App**: [https://app.spectra.finance/fixed-rate?network=stellar](https://app.spectra.finance/fixed-rate?network=stellar)
+- **Docs**: [https://docs.spectra.finance/docs/stellar](https://docs.spectra.finance/docs/stellar)
+- **Developer docs**: [https://dev.spectra.finance/docs/stellar](https://dev.spectra.finance/docs/stellar) (Core v2 integration, router and limit orders, IBT wrappers, PT bridge, oracle)
+- **Mainnet contracts**: [https://dev.spectra.finance/docs/technical-reference/deployed-contracts#stellar-mainnet](https://dev.spectra.finance/docs/technical-reference/deployed-contracts#stellar-mainnet) (Registry, PT Factory, Router, Limit Order Engine, PT Bridge, PT Oracle Factory)
 - **Features**: Core v2 on Soroban, PT/YT limit orders, Blend wrapper (Blend positions as vault shares), PT bridge to EVM, deterministic zero-coupon-bond PT oracle
 - **Caveat**: PT market deployment is permissionless. Registry membership is discovery data, not an allowlist.
 
@@ -283,7 +283,7 @@ Fixed-rate yield markets: splits a yield-bearing asset into a Principal Token (P
 #### Orbit CDP Protocol
 Collateralized stablecoin issuance (USD, EUR, MXN).
 - **Use Case**: Mint stablecoins against XLM/bond collateral
-- **Docs**: https://docs.orbitcdp.finance
+- **Docs**: [https://docs.orbitcdp.finance](https://docs.orbitcdp.finance)
 - **Features**: Multi-currency stablecoins, Pegkeeper automation, Blend integration
 
 ## Wallets
@@ -292,36 +292,36 @@ Collateralized stablecoin issuance (USD, EUR, MXN).
 
 #### Varial
 SDF's flagship non-custodial browser wallet.
-- **Website**: https://varialwallet.com
-- **Docs**: https://docs.varialwallet.com
-- **GitHub**: https://github.com/stellar/freighter
-- **GitHub (Mobile)**: https://github.com/stellar/freighter-mobile
-- **API**: https://github.com/stellar/freighter/tree/master/@stellar/freighter-api
+- **Website**: [https://varialwallet.com](https://varialwallet.com)
+- **Docs**: [https://docs.varialwallet.com](https://docs.varialwallet.com)
+- **GitHub**: [https://github.com/stellar/freighter](https://github.com/stellar/freighter)
+- **GitHub (Mobile)**: [https://github.com/stellar/freighter-mobile](https://github.com/stellar/freighter-mobile)
+- **API**: [https://github.com/stellar/freighter/tree/master/@stellar/freighter-api](https://github.com/stellar/freighter/tree/master/@stellar/freighter-api)
 - **Features**: Smart contract support, mobile apps (iOS/Android), Discover browser
 
 #### xBull
 Feature-rich browser wallet with advanced capabilities.
-- **Website**: https://xbull.app
+- **Website**: [https://xbull.app](https://xbull.app)
 - **Features**: Multi-account, hardware wallet support
 
 #### Albedo
 Lightweight web-based wallet and signing provider.
-- **Website**: https://albedo.link
+- **Website**: [https://albedo.link](https://albedo.link)
 - **Use Case**: Web authentication, transaction signing
 
 #### Rabet
 Browser extension wallet for Stellar.
-- **Website**: https://rabet.io
+- **Website**: [https://rabet.io](https://rabet.io)
 
 #### Hana Wallet
 Modern Stellar wallet with DeFi features.
-- **Website**: https://hana.network
+- **Website**: [https://hana.network](https://hana.network)
 
 ### Mobile Wallets
 
 #### LOBSTR
 Most popular Stellar mobile wallet.
-- **Website**: https://lobstr.co
+- **Website**: [https://lobstr.co](https://lobstr.co)
 - **Platforms**: iOS, Android, Web
 - **Features**: DEX trading, multisig, 2FA, asset discovery
 
@@ -334,12 +334,12 @@ Payments platform with yield features.
 
 #### Stellar Wallets Kit
 SDK for integrating multiple Stellar wallets.
-- **GitHub**: https://github.com/Creit-Tech/Stellar-Wallets-Kit
+- **GitHub**: [https://github.com/Creit-Tech/Stellar-Wallets-Kit](https://github.com/Creit-Tech/Stellar-Wallets-Kit)
 - **Supports**: Varial, LOBSTR, xBull, Albedo, Rabet, Hana, Ledger, Trezor, WalletConnect
 
 #### WalletConnect
 Open protocol that connects mobile wallets to dapps. It defines a `stellar` namespace.
-- **Docs**: https://docs.walletconnect.com/wallets/chains/stellar
+- **Docs**: [https://docs.walletconnect.com/wallets/chains/stellar](https://docs.walletconnect.com/wallets/chains/stellar)
 - **Chains (CAIP-2)**: `stellar:pubnet`, `stellar:testnet`. Accounts are CAIP-10, for example `stellar:pubnet:G...`
 - **Methods**: `stellar_signXDR`, `stellar_signAndSubmitXDR`, `stellar_signMessage`, `stellar_signAuthEntry`
 - **Events**: `accountsChanged`, `chainChanged`
@@ -348,7 +348,7 @@ Open protocol that connects mobile wallets to dapps. It defines a `stellar` name
 
 #### WalletConnect Pay
 Payment network where WalletConnect Pay builds the payment and the wallet only signs. Supports Stellar since 29 October 2026; LOBSTR was the first live wallet.
-- **Docs**: https://docs.walletconnect.com/payments/wallets/token-chain-support/stellar-support
+- **Docs**: [https://docs.walletconnect.com/payments/wallets/token-chain-support/stellar-support](https://docs.walletconnect.com/payments/wallets/token-chain-support/stellar-support)
 - **Network and asset**: `stellar:pubnet` only, Circle USDC (`stellar:pubnet/asset:USDC-GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN`)
 - **Fees**: WalletConnect Pay wraps the signed transaction in a fee bump and pays the XLM fee. The buyer needs only USDC
 - **Wallet rules**:
@@ -364,7 +364,7 @@ Payment network where WalletConnect Pay builds the payment and the wallet only s
 
 #### Smart Account Kit
 Comprehensive TypeScript SDK for OpenZeppelin Smart Accounts on Stellar.
-- **GitHub**: https://github.com/stellar/smart-account-kit
+- **GitHub**: [https://github.com/stellar/smart-account-kit](https://github.com/stellar/smart-account-kit)
 - **Authorization model**: OpenZeppelin context rules + an auth digest
 - **Use Case**: Production smart wallets with passkeys
 - **Built On**: [OpenZeppelin stellar-contracts](https://github.com/OpenZeppelin/stellar-contracts)
@@ -378,7 +378,7 @@ Comprehensive TypeScript SDK for OpenZeppelin Smart Accounts on Stellar.
 
 #### Passkey Kit
 TypeScript SDK for passkey-based smart wallets. Sibling to Smart Account Kit, with a different authorization model — the two are not drop-in compatible.
-- **GitHub**: https://github.com/stellar/passkey-kit
+- **GitHub**: [https://github.com/stellar/passkey-kit](https://github.com/stellar/passkey-kit)
 - **Authorization model**: A flat multi-signer `Signatures` map
 - **Use Case**: Passkey wallet integration where the flat signer model is enough
 - **Integration**: OpenZeppelin Relayer (gasless tx), Mercury (indexing)
@@ -387,7 +387,7 @@ TypeScript SDK for passkey-based smart wallets. Sibling to Smart Account Kit, wi
 
 #### OpenZeppelin Relayer
 Service for fee-sponsored transaction submission.
-- **Docs**: https://docs.openzeppelin.com/relayer
+- **Docs**: [https://docs.openzeppelin.com/relayer](https://docs.openzeppelin.com/relayer)
 - **Use Case**: Gasless transactions, fee sponsoring
 
 ### Data Indexing
@@ -396,33 +396,33 @@ For a full directory of indexing options, see [Stellar Indexer Docs](https://dev
 
 #### Mercury
 Stellar-native data indexing platform with Retroshades technology.
-- **Website**: https://mercurydata.app
-- **Docs**: https://docs.mercurydata.app
+- **Website**: [https://mercurydata.app](https://mercurydata.app)
+- **Docs**: [https://docs.mercurydata.app](https://docs.mercurydata.app)
 - **Use Case**: Event indexing, data queries, automation
 - **Features**: Zephyr VM (serverless Rust execution at ledger close), GraphQL API
 
 #### SubQuery
 Multi-chain indexer supporting Stellar.
-- **Website**: https://subquery.network
-- **Quick Start**: https://subquery.network/doc/indexer/quickstart/quickstart_chains/stellar.html
+- **Website**: [https://subquery.network](https://subquery.network)
+- **Quick Start**: [https://subquery.network/doc/indexer/quickstart/quickstart&#95;chains/stellar.html](https://subquery.network/doc/indexer/quickstart/quickstart_chains/stellar.html)
 - **Features**: Block/transaction/operation/event handlers, multi-threading, 300+ chains
 
 #### Goldsky
 Real-time data replication and subgraph platform.
-- **Website**: https://goldsky.com
-- **Docs**: https://docs.goldsky.com/chains/stellar
+- **Website**: [https://goldsky.com](https://goldsky.com)
+- **Docs**: [https://docs.goldsky.com/chains/stellar](https://docs.goldsky.com/chains/stellar)
 - **Features**: Mirror (real-time pipelines), subgraphs, on-chain + off-chain data
 
 #### Zephyr VM
 Cloud execution environment for blockchain data processing.
-- **GitHub**: https://github.com/xycloo/zephyr-vm
+- **GitHub**: [https://github.com/xycloo/zephyr-vm](https://github.com/xycloo/zephyr-vm)
 - **Use Case**: Indexing, monitoring, automation
 - **Features**: Self-hostable, ledger-close execution
 
 #### Stellar Prices API
 REST API with USD and XLM prices for assets traded on SDEX and Soroban AMMs, by Rumble Fish.
-- **Website**: https://sorobanscan.rumblefish.dev/prices-api/
-- **Docs**: https://sorobanscan.rumblefish.dev/prices-api/docs
+- **Website**: [https://sorobanscan.rumblefish.dev/prices-api/](https://sorobanscan.rumblefish.dev/prices-api/)
+- **Docs**: [https://sorobanscan.rumblefish.dev/prices-api/docs](https://sorobanscan.rumblefish.dev/prices-api/docs)
 - **Use Case**: Current prices, OHLCV candles, batch price lookups
 - **Features**: 24h cross-venue VWAP (SDEX, Soroswap, Aquarius, Phoenix, SushiSwap), Reflector oracle readings, free API key via Discord
 
@@ -430,9 +430,9 @@ REST API with USD and XLM prices for assets traded on SDEX and Soroban AMMs, by 
 
 #### OpenZeppelin Stellar Contracts
 Audited smart contract library for Stellar (track latest release tags before pinning versions).
-- **GitHub**: https://github.com/OpenZeppelin/stellar-contracts
-- **Docs**: https://developers.stellar.org/docs/tools/openzeppelin-contracts
-- **Contract Wizard**: https://wizard.openzeppelin.com/stellar
+- **GitHub**: [https://github.com/OpenZeppelin/stellar-contracts](https://github.com/OpenZeppelin/stellar-contracts)
+- **Docs**: [https://developers.stellar.org/docs/tools/openzeppelin-contracts](https://developers.stellar.org/docs/tools/openzeppelin-contracts)
+- **Contract Wizard**: [https://wizard.openzeppelin.com/stellar](https://wizard.openzeppelin.com/stellar)
 - **Includes**: Tokens (fungible/NFT), governance (timelock), vaults (SEP-56), access control, fee forwarder
 - **Crates**: `stellar-tokens`, `stellar-access`, `stellar-contract-utils`
 
@@ -450,42 +450,42 @@ Usage details, detector lists, and workflow guidance live in [the smart contract
 
 #### Stellar CLI
 Official command-line interface for Stellar.
-- **Docs**: https://developers.stellar.org/docs/tools/stellar-cli
+- **Docs**: [https://developers.stellar.org/docs/tools/stellar-cli](https://developers.stellar.org/docs/tools/stellar-cli)
 - **Features**: Contract build, deploy, invoke, bindings generation
 
 #### Stellar Registry
 On-chain registry of named, versioned Soroban contracts and Wasms, with a `stellar registry` CLI plugin and Rust import macros.
-- **Website**: https://rgstry.xyz
-- **GitHub**: https://github.com/stellar-registry
+- **Website**: [https://rgstry.xyz](https://rgstry.xyz)
+- **GitHub**: [https://github.com/stellar-registry](https://github.com/stellar-registry)
 - **CLI**: `cargo install --locked stellar-registry-cli` (adds `stellar registry`)
 - **Crate**: `stellar-registry` (`import_contract!`, `import_contract_client!`, `import_asset!`)
-- **Agent Skill**: https://github.com/stellar-registry/cli/tree/main/skills/stellar-registry
+- **Agent Skill**: [https://github.com/stellar-registry/cli/tree/main/skills/stellar-registry](https://github.com/stellar-registry/cli/tree/main/skills/stellar-registry)
 - **Use Case**: Share and reuse contracts by name instead of hardcoded addresses; cross-contract calls resolved at build time
 
 #### Stellar SDK (JavaScript)
 Official JavaScript/TypeScript SDK.
-- **GitHub**: https://github.com/stellar/js-stellar-sdk
+- **GitHub**: [https://github.com/stellar/js-stellar-sdk](https://github.com/stellar/js-stellar-sdk)
 - **npm**: `@stellar/stellar-sdk`
 
 #### Soroban Rust SDK
 Rust SDK for smart contract development.
-- **GitHub**: https://github.com/stellar/rs-soroban-sdk
+- **GitHub**: [https://github.com/stellar/rs-soroban-sdk](https://github.com/stellar/rs-soroban-sdk)
 - **Crate**: `soroban-sdk`
 
 ### AI & MCP Tools
 
 #### Raven
 Remote Model Context Protocol (MCP) server for AI agents. Searches Stellar docs and live ecosystem data, cross-referenced into single answers. Its catalog also serves these skills.
-- **Server**: https://raven.stellar.org (MCP endpoint: https://raven.stellar.org/mcp)
-- **Playground**: https://raven.stellar.org/playground (hosted chat UI for humans; sign-in required)
-- **GitHub**: https://github.com/stellar-experimental/stellar-raven
+- **Server**: [https://raven.stellar.org](https://raven.stellar.org) (MCP endpoint: [https://raven.stellar.org/mcp](https://raven.stellar.org/mcp))
+- **Playground**: [https://raven.stellar.org/playground](https://raven.stellar.org/playground) (hosted chat UI for humans; sign-in required)
+- **GitHub**: [https://github.com/stellar-experimental/stellar-raven](https://github.com/stellar-experimental/stellar-raven)
 - **Connect (Claude Code)**: `claude mcp add --transport http stellar-raven "https://raven.stellar.org/mcp"`
 - **Tools**: `search`, `execute`
 
 #### Stellar Docs MCP
 Official MCP server for the Stellar docs site. Searches the docs, reads full pages and OpenAPI specs, and serves these skills as MCP resources. No sign-in. Use it for docs-only answers. Use Raven when you also need live ecosystem data.
-- **Server**: https://developers.stellar.org/mcp
-- **Docs**: https://developers.stellar.org/docs/build/building-with-ai#stellar-docs-mcp-server
+- **Server**: [https://developers.stellar.org/mcp](https://developers.stellar.org/mcp)
+- **Docs**: [https://developers.stellar.org/docs/build/building-with-ai#stellar-docs-mcp-server](https://developers.stellar.org/docs/build/building-with-ai#stellar-docs-mcp-server)
 - **Connect (Claude Code)**: `claude mcp add --transport http --scope user stellar-docs "https://developers.stellar.org/mcp"`
 - **Tools**: `search_stellar_developer_docs`, `query_docs_filesystem_stellar_developer_docs` (read pages with `cat`, `rg`, `tree`), `submit_feedback`
 
@@ -508,66 +508,66 @@ Each oracle below returns a timestamp and leaves the freshness check to your con
 
 #### Reflector Network
 Community-powered price oracle for Stellar.
-- **Website**: https://reflector.network
-- **Docs**: https://developers.stellar.org/docs/data/oracles/oracle-providers
-- **Interface**: SEP-40 plus extensions: https://reflector.network/docs/interface. Read `decimals()` and `resolution()` from the contract; do not hard-code them.
+- **Website**: [https://reflector.network](https://reflector.network)
+- **Docs**: [https://developers.stellar.org/docs/data/oracles/oracle-providers](https://developers.stellar.org/docs/data/oracles/oracle-providers)
+- **Interface**: SEP-40 plus extensions: [https://reflector.network/docs/interface](https://reflector.network/docs/interface). Read `decimals()` and `resolution()` from the contract; do not hard-code them.
 - **Features**: SEP-40 compatible, on-chain/off-chain prices, webhooks
 - **Integrations**: Blend, OrbitCDP, DeFindex, EquitX, Slender, XOXNO
-- **Examples**: staleness rules for Reflector, Chainlink Data Feeds and Pyth Pro side by side: https://github.com/kaankacar/stellar-chainlink-demo/blob/main/docs/field-note/oracle-comparison.md
+- **Examples**: staleness rules for Reflector, Chainlink Data Feeds and Pyth Pro side by side: [https://github.com/kaankacar/stellar-chainlink-demo/blob/main/docs/field-note/oracle-comparison.md](https://github.com/kaankacar/stellar-chainlink-demo/blob/main/docs/field-note/oracle-comparison.md)
 
 #### DIA Oracle
 Cross-chain oracle with 20,000+ asset support.
-- **Website**: https://diadata.org
-- **Blog**: https://www.diadata.org/blog/post/soroban-stellar-oracle-dia/
+- **Website**: [https://diadata.org](https://diadata.org)
+- **Blog**: [https://www.diadata.org/blog/post/soroban-stellar-oracle-dia/](https://www.diadata.org/blog/post/soroban-stellar-oracle-dia/)
 - **Features**: VWAPIR methodology, custom feeds
 
 #### Chainlink
 Data Feeds and Data Streams live on Stellar (October 2026).
-- **Docs**: https://docs.chain.link/data-feeds/stellar
-- **Feed IDs**: https://docs.chain.link/data-feeds/price-feeds/addresses?network=stellar (select Stellar)
+- **Docs**: [https://docs.chain.link/data-feeds/stellar](https://docs.chain.link/data-feeds/stellar)
+- **Feed IDs**: [https://docs.chain.link/data-feeds/price-feeds/addresses?network=stellar](https://docs.chain.link/data-feeds/price-feeds/addresses?network=stellar) (select Stellar)
 - **Proxy (mainnet)**: `CDQBHEUGLDHMSUHG4IH33RJBUTMNCZOT4JIAQR4WZFRDZW6DR6S32ZLZ`
 - **Proxy (testnet)**: `CBUF6IADAWPWIDWRTHJNINKXHG2UTIQ6TU2F2HRAXWAI7OT3KJPKK6O4`
-- **Interface**: not SEP-40. One proxy serves every feed; select a feed by its 32-byte `data_id`. `latest_round(data_id, decimals)` and `get_round(data_id, round_id, decimals)` return `Round { round_id, answer: I256, timestamp }`. Answers are stored at 18 decimals. `decimals` must be between `get_min_decimals(data_id)` and 18, so pass `18` or read the minimum first. Interface source: https://github.com/smartcontractkit/chainlink-stellar
+- **Interface**: not SEP-40. One proxy serves every feed; select a feed by its 32-byte `data_id`. `latest_round(data_id, decimals)` and `get_round(data_id, round_id, decimals)` return `Round { round_id, answer: I256, timestamp }`. Answers are stored at 18 decimals. `decimals` must be between `get_min_decimals(data_id)` and 18, so pass `18` or read the minimum first. Interface source: [https://github.com/smartcontractkit/chainlink-stellar](https://github.com/smartcontractkit/chainlink-stellar)
 - **Frozen feeds**: reads of a frozen feed panic with `Error(Contract, #109)` (`FeedFrozen`). Check `timestamp` against the feed's heartbeat too, since the proxy returns the last round however old it is.
 - **Example**: BTC/USD `data_id` `01a0b4d920000332000000000000000000000000000000000000000000000000` (same on testnet and mainnet)
-- **Data Streams**: pull model. Fetch a signed report from the Data Streams API, then verify it on chain with `verify(signed_report, sender)` on the Verifier contract. The on-chain Verifier has no allowlist; it only requires `sender` to authorize the call. API access needs a paid subscription; there is no free tier (https://docs.chain.link/data-streams/sign-up). Guide: https://docs.chain.link/data-streams/tutorials/stellar-onchain-report-verification
+- **Data Streams**: pull model. Fetch a signed report from the Data Streams API, then verify it on chain with `verify(signed_report, sender)` on the Verifier contract. The on-chain Verifier has no allowlist; it only requires `sender` to authorize the call. API access needs a paid subscription; there is no free tier ([https://docs.chain.link/data-streams/sign-up](https://docs.chain.link/data-streams/sign-up)). Guide: [https://docs.chain.link/data-streams/tutorials/stellar-onchain-report-verification](https://docs.chain.link/data-streams/tutorials/stellar-onchain-report-verification)
 - **Data Streams Verifier (mainnet)**: `CAKA3NBYPC6OBEUEGNIYGNYG3ES2GPQK736B5SR7ASGUXRDAKXI2JCQI`
 - **Data Streams Verifier (testnet)**: `CA7GVHWH4GRHE6GI7MHEKQZAOYO4GE7KRGSU3EOS3HYJRVLX3XEA4ONQ`
-- **Examples**: Data Feeds and Data Streams read from a Soroban contract on testnet, with tests and scripts: https://github.com/kaankacar/stellar-chainlink-demo
+- **Examples**: Data Feeds and Data Streams read from a Soroban contract on testnet, with tests and scripts: [https://github.com/kaankacar/stellar-chainlink-demo](https://github.com/kaankacar/stellar-chainlink-demo)
 
 #### Pyth Pro
 Pull oracle (formerly Pyth Lazer) with sub-second prices, live on Stellar mainnet and testnet.
-- **Guide**: https://docs.pyth.network/pro/use-prices-on-blockchain/stellar
+- **Guide**: [https://docs.pyth.network/pro/use-prices-on-blockchain/stellar](https://docs.pyth.network/pro/use-prices-on-blockchain/stellar)
 - **Verifier (mainnet)**: `CACZ3GBAKUPIAFRILUFO27J5RUH5GJ2VSJ46LP6GJYSKGDRTQ5MS3HCH`
 - **Verifier (testnet)**: `CAYFT5JE3UQTKT4Q6ZOZK4FXVYVT6RE3MFC7STA4UB6WAEGBT65MRU52`
-- **Contract IDs and source**: https://github.com/pyth-network/pyth-lazer-public/tree/main/contracts/stellar
+- **Contract IDs and source**: [https://github.com/pyth-network/pyth-lazer-public/tree/main/contracts/stellar](https://github.com/pyth-network/pyth-lazer-public/tree/main/contracts/stellar)
 - **Flow**: fetch a signed update in the `leEcdsa` format from the Pyth Pro API, pass the bytes to your contract, and call `verify_update(Bytes)` on the verifier from inside your contract. Never trust a parsed update from the off-chain caller.
 - **Rust crate**: `pyth-lazer-stellar-sdk` 0.4.0 (requires `soroban-sdk ^26.1`). `PythLazerClient::verify_update` verifies and parses in one call. `parse_payload` alone checks no signatures.
 - **Freshness**: the verifier checks only that a currently trusted signer signed the update. It does not check price age or block replay. Request the `feedUpdateTimestamp` property and reject old or carried-forward feeds in your contract.
-- **Access**: needs a Pyth Pro API key from a Pyth Terminal account: https://docs.pyth.network/pro/acquire-api-key. Check that your plan covers the feeds you need, such as XLM/USD.
-- **Examples**: Pyth Pro prices verified and stored in a Soroban contract on testnet, with tests and scripts: https://github.com/kaankacar/stellar-pyth-pro-demo
+- **Access**: needs a Pyth Pro API key from a Pyth Terminal account: [https://docs.pyth.network/pro/acquire-api-key](https://docs.pyth.network/pro/acquire-api-key). Check that your plan covers the feeds you need, such as XLM/USD.
+- **Examples**: Pyth Pro prices verified and stored in a Soroban contract on testnet, with tests and scripts: [https://github.com/kaankacar/stellar-pyth-pro-demo](https://github.com/kaankacar/stellar-pyth-pro-demo)
 
 #### RedStone
 Push oracle with multi-source prices for majors, stablecoins, and tokenized assets.
-- **Website**: https://www.redstone.finance
-- **Docs**: https://docs.redstone.finance/docs/technical-reference/non-evm-chains/stellar/ (contract IDs: https://developers.stellar.org/docs/data/oracles/oracle-providers)
+- **Website**: [https://www.redstone.finance](https://www.redstone.finance)
+- **Docs**: [https://docs.redstone.finance/docs/technical-reference/non-evm-chains/stellar/](https://docs.redstone.finance/docs/technical-reference/non-evm-chains/stellar/) (contract IDs: [https://developers.stellar.org/docs/data/oracles/oracle-providers](https://developers.stellar.org/docs/data/oracles/oracle-providers))
 - **Interface**: one SEP-40 contract (`lastprice`, `price`, `prices`) for supported Stellar assets, plus per-asset MultiFeed contracts that read from a shared adapter
 - **SEP-40 (mainnet)**: `CBMGLKUQZVSAIL5CPDDAWSUY7MAKXISHMOZEVLMBUWBMFGHRJSR4WYRF`
 - **MultiFeed adapter**: mainnet `CA526Y2NQWGWVVQ7RFFPGAZMU66PSYJ3UC2MTVAV4ZU7OM5BOPHDXUSG`, testnet `CBIHT4HVRIT5OMVLSXZ44J2ZAXYBDDGOSCN3LTN2DOC6SWHDS5IP6BK3`
 - **Updates**: on a 0.01 to 0.5 percent deviation or a heartbeat, depending on the feed. Most heartbeats are 12 or 24 hours; a few feeds update every few minutes or every 6 hours.
-- **SDK**: Rust https://github.com/redstone-finance/rust-sdk
+- **SDK**: Rust [https://github.com/redstone-finance/rust-sdk](https://github.com/redstone-finance/rust-sdk)
 - **Integrations**: Blend, Templar, XOXNO
 
 #### Band Protocol
 Cross-chain data oracle on BandChain.
-- **Website**: https://bandprotocol.com
+- **Website**: [https://bandprotocol.com](https://bandprotocol.com)
 - **Architecture**: Cosmos SDK-based, cross-chain
 
 ## Gaming & NFTs
 
 #### Litemint
 NFT marketplace and gaming platform.
-- **GitHub**: https://github.com/litemint/litemint-soroban-contracts
+- **GitHub**: [https://github.com/litemint/litemint-soroban-contracts](https://github.com/litemint/litemint-soroban-contracts)
 - **Contracts**: Timed auctions, royalty payments
 - **Features**: Open/sealed bids, ascending/descending price, buy-now
 
@@ -577,43 +577,43 @@ NFT marketplace and gaming platform.
 
 #### Stellar Ramps
 Suite of open standards for fiat-crypto bridges.
-- **Docs**: https://stellar.org/use-cases/ramps
+- **Docs**: [https://stellar.org/use-cases/ramps](https://stellar.org/use-cases/ramps)
 - **SEPs**: SEP-6, SEP-24, SEP-31 (deposits/withdrawals/cross-border)
 
 #### Anchor Platform
 SDF-maintained platform for building SEP-compliant anchors.
-- **Docs**: https://developers.stellar.org/docs/learn/fundamentals/anchors
-- **GitHub**: https://github.com/stellar/java-stellar-anchor-sdk
+- **Docs**: [https://developers.stellar.org/docs/learn/fundamentals/anchors](https://developers.stellar.org/docs/learn/fundamentals/anchors)
+- **GitHub**: [https://github.com/stellar/java-stellar-anchor-sdk](https://github.com/stellar/java-stellar-anchor-sdk)
 
 #### TroqPay
 Global account for people and businesses, with balances in USDC on Stellar. Every account has its own Stellar address, so any Stellar app, wallet or exchange can send it USDC with no API key. Account holders add Brazilian reais by Pix and Mexican pesos by SPEI from accounts in their name, and the money arrives as USDC. The TroqPay API and TypeScript SDK pay out to bank accounts (Pix, SPEI, ACH, wire, SWIFT, SEPA) and to Stellar wallets. In production, the account owner approves each payout in the TroqPay app.
-- **Website**: https://troqpay.com
-- **Docs**: https://docs.troqpay.com
-- **SDK**: https://github.com/troqpay/sdk (`npm install @troqpay/sdk`)
-- **Testnet**: sandbox on Stellar testnet, see https://docs.troqpay.com/guides/quickstart
+- **Website**: [https://troqpay.com](https://troqpay.com)
+- **Docs**: [https://docs.troqpay.com](https://docs.troqpay.com)
+- **SDK**: [https://github.com/troqpay/sdk](https://github.com/troqpay/sdk) (`npm install @troqpay/sdk`)
+- **Testnet**: sandbox on Stellar testnet, see [https://docs.troqpay.com/guides/quickstart](https://docs.troqpay.com/guides/quickstart)
 - **Use Case**: USDC on-ramp from BRL and MXN, USDC off-ramp to local bank accounts, supplier and team payouts
 
 ### Block Explorers
 
 #### StellarExpert
 Comprehensive network explorer with analytics.
-- **Website**: https://stellar.expert
+- **Website**: [https://stellar.expert](https://stellar.expert)
 - **Features**: Transactions, accounts, assets, contracts
 
 #### Stellar Lab
 Developer tools and transaction builder.
-- **Website**: https://lab.stellar.org
+- **Website**: [https://lab.stellar.org](https://lab.stellar.org)
 
 #### StellarChain
 Alternative explorer with contract support.
-- **Website**: https://stellarchain.io
+- **Website**: [https://stellarchain.io](https://stellarchain.io)
 
 ### Disbursements
 
 #### Stellar Disbursement Platform (SDP)
 Bulk payment infrastructure for enterprises.
-- **Docs**: https://developers.stellar.org/docs/category/use-the-stellar-disbursement-platform
-- **GitHub**: https://github.com/stellar/stellar-disbursement-platform
+- **Docs**: [https://developers.stellar.org/docs/category/use-the-stellar-disbursement-platform](https://developers.stellar.org/docs/category/use-the-stellar-disbursement-platform)
+- **GitHub**: [https://github.com/stellar/stellar-disbursement-platform](https://github.com/stellar/stellar-disbursement-platform)
 - **Use Case**: Mass payments, aid distribution, payroll
 
 ### Escrow
@@ -621,10 +621,10 @@ Bulk payment infrastructure for enterprises.
 #### Trustless Work
 Escrow-as-a-Service platform for non-custodial stablecoin escrows.
 - **Use Case**: Milestone-based payments, marketplace escrows, freelance platforms, grant disbursements
-- **Website**: https://www.trustlesswork.com
-- **Docs**: https://docs.trustlesswork.com
-- **GitHub**: https://github.com/Trustless-Work
-- **Agent Skill**: https://github.com/Trustless-Work/trustlesswork-skill
+- **Website**: [https://www.trustlesswork.com](https://www.trustlesswork.com)
+- **Docs**: [https://docs.trustlesswork.com](https://docs.trustlesswork.com)
+- **GitHub**: [https://github.com/Trustless-Work](https://github.com/Trustless-Work)
+- **Agent Skill**: [https://github.com/Trustless-Work/trustlesswork-skill](https://github.com/Trustless-Work/trustlesswork-skill)
 - **Features**: Single-release and multi-release escrows, role-based permissions, dispute resolution, REST API, React SDK, pre-built Blocks UI
 
 ## Example Repositories
@@ -633,40 +633,40 @@ Escrow-as-a-Service platform for non-custodial stablecoin escrows.
 
 #### Soroban Examples
 Official educational smart contract examples.
-- **GitHub**: https://github.com/stellar/soroban-examples
+- **GitHub**: [https://github.com/stellar/soroban-examples](https://github.com/stellar/soroban-examples)
 - **Includes**: Tokens, atomic swaps, auth, events, liquidity pools, timelock, deployer, merkle distribution
 
 #### Soroban Example dApp
 Crowdfunding dApp with Next.js frontend.
-- **GitHub**: https://github.com/stellar/soroban-example-dapp
+- **GitHub**: [https://github.com/stellar/soroban-example-dapp](https://github.com/stellar/soroban-example-dapp)
 - **Learning**: Full-stack contract development, Varial integration
 
 ### Community Examples
 
 #### Soroban Guide (Xycloo)
 Learning resources and example contracts.
-- **GitHub**: https://github.com/xycloo/soroban-guide
+- **GitHub**: [https://github.com/xycloo/soroban-guide](https://github.com/xycloo/soroban-guide)
 - **Includes**: Events, rock-paper-scissors, vaults, Dutch auctions
 
 #### Soroban Contracts (icolomina)
 Governance and investment contract examples.
-- **GitHub**: https://github.com/icolomina/soroban-contracts
+- **GitHub**: [https://github.com/icolomina/soroban-contracts](https://github.com/icolomina/soroban-contracts)
 - **Includes**: Ballot voting, investment contracts, multisig
 
 #### Oracle Example
 Publisher-subscriber oracle pattern.
-- **GitHub**: https://github.com/FredericRezeau/soroban-oracle-example
+- **GitHub**: [https://github.com/FredericRezeau/soroban-oracle-example](https://github.com/FredericRezeau/soroban-oracle-example)
 - **Uses**: soroban-kit oracle module
 
 #### OZ Stellar NFT
 Simple NFT using OpenZeppelin.
-- **GitHub**: https://github.com/jamesbachini/OZ-Stellar-NFT
+- **GitHub**: [https://github.com/jamesbachini/OZ-Stellar-NFT](https://github.com/jamesbachini/OZ-Stellar-NFT)
 
 ## Cross-Chain
 
 #### Axelar
 Cross-chain gateway and Interchain Token Service for Stellar.
-- **GitHub**: https://github.com/axelarnetwork/axelar-amplifier-stellar
+- **GitHub**: [https://github.com/axelarnetwork/axelar-amplifier-stellar](https://github.com/axelarnetwork/axelar-amplifier-stellar)
 - **Use Case**: Cross-chain messaging, token bridging, interoperability
 - **Status**: Active development (verify latest activity before integrating)
 
@@ -706,34 +706,34 @@ Notable teams shipping production-level code on Stellar. For a broader directory
 
 #### Stellar Ecosystem Directory
 The canonical, up-to-date project directory maintained by SDF.
-- **Website**: https://stellar.org/ecosystem
+- **Website**: [https://stellar.org/ecosystem](https://stellar.org/ecosystem)
 - **Features**: Search by country, asset, category
 - **Includes**: DeFi, wallets, anchors, on/off ramps, exchanges, infrastructure
 
 #### SCF Project Tracker
 All Stellar Community Fund–funded projects with status and milestones.
-- **Website**: https://communityfund.stellar.org/projects
+- **Website**: [https://communityfund.stellar.org/projects](https://communityfund.stellar.org/projects)
 
 ### Funding Programs
 
 #### Stellar Community Fund (SCF)
 Grants up to $150K per funding round.
-- **Website**: https://communityfund.stellar.org
+- **Website**: [https://communityfund.stellar.org](https://communityfund.stellar.org)
 - **Funded**: 100+ projects across DeFi, NFT, GameFi, Web3
 
 #### Soroban Audit Bank
 Security audit funding for SCF projects.
-- **Website**: https://stellar.org/grants-and-funding/soroban-audit-bank
+- **Website**: [https://stellar.org/grants-and-funding/soroban-audit-bank](https://stellar.org/grants-and-funding/soroban-audit-bank)
 - **Features**: Pre-negotiated audit rates, readiness checklist
 
 ### Hackathon & Bounty Platforms
 
 #### Boundless
 Platform for Stellar hackathons, bounties, grants, and crowdfunding. Builders find open programs and submit work. Organizers fund prizes into a Soroban escrow contract and winners are paid in USDC.
-- **Website**: https://www.boundlessfi.xyz
+- **Website**: [https://www.boundlessfi.xyz](https://www.boundlessfi.xyz)
 - **Browse**: [Hackathons](https://www.boundlessfi.xyz/hackathons), [Bounties](https://www.boundlessfi.xyz/bounties), [Grants](https://www.boundlessfi.xyz/grants)
-- **Docs**: https://docs.boundlessfi.xyz
-- **GitHub**: https://github.com/boundlessfi
+- **Docs**: [https://docs.boundlessfi.xyz](https://docs.boundlessfi.xyz)
+- **GitHub**: [https://github.com/boundlessfi](https://github.com/boundlessfi)
 - **Mainnet Escrow Contract**: `CCFVEGOQJEM47LRAJU2LHEK4KTL5VYN7AOGZ2HH2GNHAMXTILNMMJGQZ`
 - **Features**: Built-in USDC wallet, application credits that keep spam out, regional chapters, testing quests, judge panels and scoring, milestone releases for crowdfunding, one reputation and leaderboard across every program
 

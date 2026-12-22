@@ -68,7 +68,7 @@ If you have questions, feel free to ask in the [Stellar Developer Discord](https
 
 To work on the documentation, you'll need:
 
-- Node.js (v24, or higher): see https://nodejs.org/en/download/package-manager for details for your system
+- Node.js (v24, or higher): see [https://nodejs.org/en/download/package-manager](https://nodejs.org/en/download/package-manager) for details for your system
 - pnpm: e.g., `corepack enable pnpm`
 
 ### Development

@@ -82,7 +82,7 @@ const mainnetNetworkPassphrase = StellarSdk.Networks.PUBLIC;
 ```
 
 ### Environment Configuration
-> Use a provider-specific mainnet RPC URL (see: https://developers.stellar.org/docs/data/apis/rpc/providers).
+> Use a provider-specific mainnet RPC URL (see: [https://developers.stellar.org/docs/data/apis/rpc/providers](https://developers.stellar.org/docs/data/apis/rpc/providers)).
 
 ```typescript
 // lib/stellar.ts
@@ -931,7 +931,7 @@ const response = await client.submitSorobanTransaction({
 
 - **Testnet hosted instance**: `https://channels.openzeppelin.com/testnet` (API keys at `/gen`)
 - **Production**: Self-host via Docker ([GitHub](https://github.com/OpenZeppelin/openzeppelin-relayer))
-- **Stellar docs**: https://developers.stellar.org/docs/tools/openzeppelin-relayer
+- **Stellar docs**: [https://developers.stellar.org/docs/tools/openzeppelin-relayer](https://developers.stellar.org/docs/tools/openzeppelin-relayer)
 
 ### Choosing between the two kits
 
@@ -945,9 +945,9 @@ Passkey Kit and Smart Account Kit are sibling SDKs, not successive versions. The
 Both are maintained. Neither README declares the other deprecated.
 
 ### Resources
-- **GitHub**: https://github.com/stellar/smart-account-kit
-- **OpenZeppelin Contracts**: https://github.com/OpenZeppelin/stellar-contracts
-- **Passkey Kit**: https://github.com/stellar/passkey-kit (sibling SDK — see above)
+- **GitHub**: [https://github.com/stellar/smart-account-kit](https://github.com/stellar/smart-account-kit)
+- **OpenZeppelin Contracts**: [https://github.com/OpenZeppelin/stellar-contracts](https://github.com/OpenZeppelin/stellar-contracts)
+- **Passkey Kit**: [https://github.com/stellar/passkey-kit](https://github.com/stellar/passkey-kit) (sibling SDK — see above)
 
 ---
 

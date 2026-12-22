@@ -65,10 +65,10 @@ Prefer this repo's own pages — they are the living source of truth and update 
 Authoritative external sources for anything not settled in-repo (the repo itself is the source
 of truth for docs content — don't fetch the published site, it's just a build of these files
 and can lag the PR):
-- Protocol upgrade announcements: https://stellar.org/blog — fetch the list page and page one
+- Protocol upgrade announcements: [https://stellar.org/blog](https://stellar.org/blog) — fetch the list page and page one
   or two `?page=n` deep for recent posts; don't rely on the RSS feed (it's truncated).
-- SEPs and CAPs: https://github.com/stellar/stellar-protocol
-- Core / SDK / CLI releases: the relevant repo under https://github.com/stellar
+- SEPs and CAPs: [https://github.com/stellar/stellar-protocol](https://github.com/stellar/stellar-protocol)
+- Core / SDK / CLI releases: the relevant repo under [https://github.com/stellar](https://github.com/stellar)
 
 ## End every review with a recommendation line
 This reviewer cannot apply labels or block merges, so state the call explicitly as the final
