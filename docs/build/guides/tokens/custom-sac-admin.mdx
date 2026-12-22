@@ -76,7 +76,7 @@ stellar contract invoke \
 
 Unsurprisingly, it's set to the issuer's `GCS5...` account. Let's change that.
 
-### Set the `Admin` address to some contract `C...` address
+### Set the `Admin` address to some contract `C...` address {#set-the-admin-address-to-some-contract-c-address}
 
 For this part of the example, we'll use a simple "airdrop" contract as the `Admin` address. It has a very simple implementation, and only one main function, `claim_airdrop`. Whenever someone invokes that function, 12.3456789 `STAR` will be minted to their account.
 
@@ -106,7 +106,9 @@ impl StarDropContract {
 
 Notice the contract calls the SAC's [`trust` function](/docs/tokens/stellar-asset-contract#creating-trustlines-from-a-contract) before minting. As of Yardstick, Protocol 26 ([CAP-73](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0073.md)), this creates the receiver's `STAR` trustline as part of the same invocation, so a `G...` receiver doesn't need to set up a trustline in a separate transaction beforehand. The call is a no-op if the receiver is a contract address or already has the trustline, and it requires the receiver's authorization (which they're already providing by invoking `claim_airdrop`).
 
-This contract gets deployed, and the address might be (for example) `CDF4VYXJE2KPLIZHQAX4XQRZ3QAMVQJRTOCS3B3GEKONHMYSYK6QID7B`. We can now set the SAC `Admin` address to this contract:
+The contract can mint because of who calls `mint`. The SAC's `mint` requires the authorization of the current `Admin` address, and a contract authorizes every call it makes directly, with no signature. Once the airdrop contract is the `Admin`, its own call to `mint` passes that check: a claim carries one authorization entry, the receiver's, covering `claim_airdrop` and the `trust` call under it, and none for the airdrop contract.
+
+This contract gets deployed, and the address might be (for example) `CDF4VYXJE2KPLIZHQAX4XQRZ3QAMVQJRTOCS3B3GEKONHMYSYK6QID7B`. Use a test asset for the next step: this contract has no function that calls `set_admin`, so the role can never move again. [Plan the admin contract's functions](#plan-the-admin-contract) shows a contract that can hand it on. We can now set the SAC `Admin` address to this contract:
 
 ```sh
 stellar contract invoke \
@@ -127,7 +129,7 @@ stellar contract invoke \
 # CDF4VYXJE2KPLIZHQAX4XQRZ3QAMVQJRTOCS3B3GEKONHMYSYK6QID7B
 ```
 
-Now, since the airdrop contract is the administrator of the SAC, we can invoke its `claim_airdrop` function from any account we like. The contract's `trust` call takes care of creating the asset's trustline for the receiving account, so the receiver only needs enough XLM to cover the new trustline's [base reserve](/docs/learn/fundamentals/lumens#base-reserves).
+Now, since the airdrop contract is the administrator of the SAC, a receiver can claim by invoking its `claim_airdrop` function. The call needs the receiver's authorization, since `claim_airdrop` calls `receiver.require_auth()`: below, the receiver is the source account and signs the transaction. A claim for a receiver who did not authorize it fails with `Error(Auth, InvalidAction)`. The contract's `trust` call takes care of creating the asset's trustline for the receiving account, so the receiver only needs enough XLM to cover the new trustline's [base reserve](/docs/learn/fundamentals/lumens#base-reserves).
 
 ```sh
 stellar contract invoke \
@@ -142,6 +144,69 @@ Now, this `randomStarHolder` account will have a balance of 12.3456789 `STAR`, a
 ### Making a `payment` operation from the issuer account
 
 Since we haven't locked down the signer(s) of our issuer account, it's still entirely possible for the `GCS5...` issuer account to create and submit to the network any `payment` operations it wants. This means tokens could still be minted with a `payment` operation, or burned with a `clawback` operation, or trustline flags modified, etc. all using the original asset issuer's account. The `Admin` address of the SAC and the signing permissions of the issuer account operate and function independently of one another.
+
+## Plan the admin contract's functions {#plan-the-admin-contract}
+
+The SAC has four functions that require the `Admin` address's authorization: `mint`, `clawback`, `set_authorized` and `set_admin`. When the `Admin` is a contract, they can only be called through the functions that contract exposes: a contract that defines no `__check_auth` authorizes only the calls it makes itself.
+
+The airdrop contract above only calls `trust` and `mint`. Once it is the `Admin`, nothing can call `set_admin`, `clawback` or `set_authorized` on the SAC again: the issuer's signature no longer counts (`Error(Auth, InvalidAction)`, "Unauthorized function call for address", the airdrop contract's address), and an authorization entry in the airdrop contract's name fails because the contract has no `__check_auth` (`Error(Auth, InvalidAction)`, "failed account authentication with error", `Error(WasmVm, MissingValue)`). This is the case of the warning above: following the example as written gives the `Admin` role to a contract that can only mint, for good. `clawback` checks the trustline's clawback flag before it checks the `Admin`. On a trustline without the flag it fails with `Error(Contract, #10)`, "trustline isn't clawbackable", for the issuer's signature and for an entry in the airdrop contract's name alike; when the trustline has the clawback flag, `clawback` fails with the same two authorization errors as `set_admin`.
+
+An admin contract adds rules to these four functions and to nothing else. It can't add a check to `transfer` or `transfer_from`, which require only the authorization of the holder or the spender, and it can freeze holders one at a time with `set_authorized` when the issuer has the revocable flag. The issuer account also keeps its own operations, as the previous section shows.
+
+If the `Admin` role may ever need to move, give the admin contract a function that calls `set_admin`, guarded by an address that must authorize it. The contract below takes an `owner` in its constructor; `set_sac_admin` requires the owner's authorization and hands the `Admin` role to `new_admin`.
+
+```rust
+#[contractimpl]
+impl StarDropContract {
+    pub fn __constructor(env: Env, sac_address: Address, owner: Address) {
+        env.storage().instance().set(&symbol_short!("SAC_ADDR"), &sac_address);
+        env.storage().instance().set(&symbol_short!("OWNER"), &owner);
+    }
+
+    pub fn claim_airdrop(env: Env, receiver: Address) {
+        if env.storage().persistent().has(&receiver) {
+            panic!("receiver has already claimed")
+        }
+
+        receiver.require_auth();
+        let amount: i128 = 123456789;
+        env.storage().persistent().set(&receiver, &amount);
+
+        let token_client = token::StellarAssetClient::new(&env, &Self::sac(&env));
+        token_client.trust(&receiver);
+        token_client.mint(&receiver, &amount);
+    }
+
+    /// The owner authorizes a receiver it has checked. The receiver's trustline must exist.
+    pub fn authorize_receiver(env: Env, receiver: Address) {
+        let owner: Address = env.storage().instance().get(&symbol_short!("OWNER")).unwrap();
+        owner.require_auth();
+        token::StellarAssetClient::new(&env, &Self::sac(&env)).set_authorized(&receiver, &true);
+    }
+
+    pub fn set_sac_admin(env: Env, new_admin: Address) {
+        let owner: Address = env.storage().instance().get(&symbol_short!("OWNER")).unwrap();
+        owner.require_auth();
+        token::StellarAssetClient::new(&env, &Self::sac(&env)).set_admin(&new_admin);
+    }
+
+    fn sac(env: &Env) -> Address {
+        env.storage().instance().get(&symbol_short!("SAC_ADDR")).unwrap()
+    }
+}
+```
+
+A call to `set_sac_admin` signed by the owner makes `new_admin` the `Admin`; signed by any other account, it fails with `Error(Auth, InvalidAction)`. The SAC does not check `new_admin`: if the address is wrong, or the owner's key is lost, nobody can move the role again.
+
+## Airdrops of an asset that requires authorization {#authorization-required}
+
+If the issuer has set the [authorization required flag](/docs/tokens/control-asset-access#controlling-access-to-an-asset-with-flags), the SAC's `trust` creates the receiver's trustline unauthorized. The example's `claim_airdrop` then fails at `mint` with `Error(Contract, #11)`, "balance is deauthorized", and the whole call is undone, the new trustline included.
+
+The admin contract can authorize the trustline itself: the receiver calls the SAC's `trust`, the owner checks the receiver and calls `authorize_receiver`, and then `claim_airdrop` passes. This works on an asset with the authorization required flag and without the revocable flag. Freezing a holder later, with `set_authorized(holder, false)`, needs the revocable flag.
+
+Don't call `set_authorized(receiver, true)` inside a function that the receiver can call. Anyone could then authorize themselves, and a holder the issuer froze could undo the freeze.
+
+The issuer can also authorize the trustline with its own account, since its operations do not go through the SAC's `Admin`: once the receiver has called the SAC's `trust` in a transaction of its own, the issuer submits a `SetTrustLineFlags` operation that authorizes the receiver's trustline, and the example's `claim_airdrop` then passes.
 
 ## In the wild
 

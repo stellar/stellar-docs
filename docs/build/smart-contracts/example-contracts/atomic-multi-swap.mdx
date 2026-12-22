@@ -5,16 +5,232 @@ og:description: "Swap a pair of tokens between two groups of users that authoriz
 description: Swap a token pair among groups of authorized users.
 ---
 
-The [atomic swap batching example] swaps a pair of tokens between the two groups of users that authorized the `swap` operation from the [Atomic Swap] example.
-
-This contract basically batches the multiple swaps while following some simple rules to match the swap participants.
+The [atomic swap batching example] swaps a pair of tokens between the two groups of users that authorized the `swap` operation from the [Atomic Swap] example. The batching contract matches the users' offers by price and calls `swap` for each pair it matches.
 
 Each user authorizes a `swap` call and the token `transfer` under it. Nobody authorizes the `multi_swap` call that batches them, so the users' authorization trees start below the top-level call. The network accepts this because each signature is tied to the `swap` call and its arguments, not to the contract that makes the call. To test this kind of authorization, the example uses `env.mock_all_auths_allowing_non_root_auth()`.
 
-Follow the comments in the code for more information.
+This example assumes you are familiar with the [Atomic Swap] example and with the [Authorization](/docs/learn/fundamentals/contract-development/authorization) concepts.
 
 [open-in-github-codespaces]: https://github.com/codespaces/new?repo=stellar/soroban-examples&editor=web
-[atomic swap]: atomic-swap
-[atomic swap batching example]: https://github.com/stellar/soroban-examples/tree/v23.0.0/atomic_multiswap
+[atomic swap]: /docs/build/smart-contracts/example-contracts/atomic-swap
+[atomic swap batching example]: https://github.com/stellar/soroban-examples/tree/main/atomic_multiswap
 
 [![Open in Codespaces](https://github.com/codespaces/badge.svg)][open-in-github-codespaces]
+
+## Run the Example
+
+First go through the [Setup] process to get your development environment configured, then clone the `soroban-examples` repository:
+
+[setup]: /docs/build/smart-contracts/getting-started/setup
+
+```sh
+git clone https://github.com/stellar/soroban-examples
+cd soroban-examples
+```
+
+Or, skip the development environment setup and open this example in [GitHub Codespaces][open-in-github-codespaces].
+
+The batching contract imports the Wasm file of the Atomic Swap contract, so build that contract first. From the `soroban-examples` directory, build it, then run the tests in the `atomic_multiswap` directory:
+
+```sh
+cd atomic_swap
+stellar contract build
+cd ../atomic_multiswap
+cargo test
+```
+
+You should see the output:
+
+```text
+running 2 tests
+test test::test_multi_swap_with_duplicate_account ... ok
+test test::test_atomic_multi_swap ... ok
+```
+
+The code on this page comes from the `main` branch of `soroban-examples`.
+
+## Code
+
+```rust title="atomic_multiswap/src/lib.rs"
+//! This contract performs a batch of atomic token swaps between multiple
+//! parties and does a simple price matching.
+//! Parties don't need to know each other and also don't need to know their
+//! signatures are used in this contract; they sign the `AtomicSwap` contract
+//! invocation that guarantees that their token will be swapped with someone
+//! while following the price limit.
+//! This example demonstrates how authorized calls can be batched together.
+#![no_std]
+
+use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Vec};
+
+mod atomic_swap {
+    soroban_sdk::contractimport!(
+        file = "../atomic_swap/target/wasm32v1-none/release/soroban_atomic_swap_contract.wasm"
+    );
+}
+
+#[derive(Clone)]
+#[contracttype]
+pub struct SwapSpec {
+    pub address: Address,
+    pub amount: i128,
+    pub min_recv: i128,
+}
+
+#[contract]
+pub struct AtomicMultiSwapContract;
+
+#[contractimpl]
+impl AtomicMultiSwapContract {
+    // Swap token A for token B atomically between the parties that want to
+    // swap A->B and parties that want to swap B->A.
+    // All the parties should have authorized the `swap` via `swap_contract`,
+    // but they don't need to authorize `multi_swap` itself.
+    pub fn multi_swap(
+        env: Env,
+        swap_contract: Address,
+        token_a: Address,
+        token_b: Address,
+        swaps_a: Vec<SwapSpec>,
+        swaps_b: Vec<SwapSpec>,
+    ) {
+        let mut swaps_b = swaps_b;
+        let swap_client = atomic_swap::Client::new(&env, &swap_contract);
+        for acc_a in swaps_a.iter() {
+            for i in 0..swaps_b.len() {
+                let acc_b = swaps_b.get(i).unwrap();
+
+                if acc_a.amount >= acc_b.min_recv && acc_a.min_recv <= acc_b.amount {
+                    // As this is a simple 'batching' contract, there is no need
+                    // for all swaps to succeed, hence we handle the failures
+                    // gracefully to try and clear as many swaps as possible.
+                    if swap_client
+                        .try_swap(
+                            &acc_a.address,
+                            &acc_b.address,
+                            &token_a,
+                            &token_b,
+                            &acc_a.amount,
+                            &acc_a.min_recv,
+                            &acc_b.amount,
+                            &acc_b.min_recv,
+                        )
+                        .is_ok()
+                    {
+                        swaps_b.remove(i);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod test;
+```
+
+Ref: https://github.com/stellar/soroban-examples/tree/main/atomic_multiswap
+
+## How it Works
+
+The contract takes two lists of offers, one per direction of the swap, and calls the [Atomic Swap] contract's `swap` for each pair of offers it matches. Each offer, a `SwapSpec`, names the user's address, the amount of the token they sell, and the minimum they accept of the other token.
+
+Open the `atomic_multiswap/src/lib.rs` file or see the code above to follow along.
+
+### Matching the swaps
+
+For each offer in `swaps_a`, the contract looks for the first offer in `swaps_b` whose amounts meet both minimums, and calls `swap` for the pair. When the swap succeeds, the matched offer leaves `swaps_b` and the contract moves on to the next offer in `swaps_a`. The contract calls `try_swap`, which catches only the errors the host lets a contract recover from. A swap that fails a check of its own, such as a missing authorization, does not fail the batch, and the contract tries the next offer in `swaps_b`. Two failures still fail the whole call: running out of the transaction's budget, and reaching a ledger entry the transaction didn't declare. The second happens when a user's state changes after simulation, for example when they move their tokens away, and the contract then tries a pair the simulation didn't. Simulate again right before you submit.
+
+### Authorization {#authorization}
+
+`multi_swap` calls no `require_auth`. The checks run during the Atomic Swap contract's `swap` call, as two parts of one tree per user and per swap:
+
+1. `swap` calls `require_auth_for_args` for each party, with the token they sell, the token they buy, the amount they sell, and the minimum they accept.
+2. Inside `swap`, the token's `transfer` from the user to the swap contract checks the user again, under that `swap` call.
+
+So for each swap, each of its two users authorizes a tree whose root is `swap` on the swap contract, with one sub-invocation, `transfer(user, swap contract, amount)` on the token they sell. The tree starts at `swap`, one level below the top-level call `multi_swap`. An authorized tree does not have to start at the top-level call: the rules are in [Matching Authorized Invocation Trees](/docs/learn/fundamentals/contract-development/authorization#matching-authorized-invocation-trees).
+
+The arguments a user authorizes leave out the other party and that party's amounts, so the batching contract can pair the user with any offer that meets their minimum. Whatever the match, the user receives exactly their minimum, pays at most the amount they offered, and gets the rest back. A user with two offers in one batch authorizes each `swap` separately. A user's signed entry is not tied to `multi_swap` or to the account that submits the transaction: on testnet, a third account submitted `multi_swap` with the two users' entries, and in a second run submitted the entries from a `multi_swap` simulation on a direct call of `swap`, and both swaps went through. So treat a signed entry as a standing offer: until it expires, anyone who holds it can trade with the user at the user's minimum. Each entry works once. Used again on a direct `swap`, it fails with `Error(Auth, ExistingValue)`; used again through `multi_swap`, the failure is caught, so the transaction succeeds and swaps nothing. Check the tokens' `transfer` events to learn which swaps happened.
+
+### Simulating the batch {#simulation}
+
+A client that builds the `multi_swap` transaction simulates it to learn the authorization entries each user signs. In its default recording mode, simulation refuses each check whose tree does not start at the top-level call, and the `record_allow_nonroot` mode accepts it. `multi_swap` calls `swap` through `try_swap`, which catches that refusal, so a default simulation does not fail: on testnet, a simulation of a `multi_swap` that pairs two users, with `authMode` left out, returns no error and no authorization entry, and its diagnostic events hold the refusal, "encountered authorization not tied to the root contract invocation for an address"; with `record_allow_nonroot`, it returns one entry for each user. Without `record_allow_nonroot`, a client sees a successful simulation with nothing to sign.
+
+Set the `authMode` parameter of [`simulateTransaction`](/docs/data/apis/rpc/api-reference/methods/simulateTransaction) to `record_allow_nonroot`. When the transaction carries no authorization entries and `authMode` is left out, RPC simulates in the default `record` mode.
+
+### Tests
+
+Open the [`atomic_multiswap/src/test.rs`] file to follow along.
+
+[`atomic_multiswap/src/test.rs`]: https://github.com/stellar/soroban-examples/tree/main/atomic_multiswap/src/test.rs
+
+```rust title="atomic_multiswap/src/test.rs"
+#[test]
+fn test_atomic_multi_swap() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+    // ...
+    contract.multi_swap(
+        &swap_contract_id,
+        &token_a.address,
+        &token_b.address,
+        &Vec::from_array(&env, swaps_a.clone()),
+        &Vec::from_array(&env, swaps_b.clone()),
+    );
+    // ...
+    assert_eq_unordered!(
+        env.auths(),
+        std::vec![
+            (
+                swaps_a[0].address.clone(),
+                AuthorizedInvocation {
+                    function: AuthorizedFunction::Contract((
+                        swap_contract_id.clone(),
+                        symbol_short!("swap"),
+                        (
+                            token_a.address.clone(),
+                            token_b.address.clone(),
+                            2000_i128,
+                            290_i128
+                        )
+                            .into_val(&env),
+                    )),
+                    sub_invocations: std::vec![AuthorizedInvocation {
+                        function: AuthorizedFunction::Contract((
+                            token_a.address.clone(),
+                            symbol_short!("transfer"),
+                            (
+                                swaps_a[0].address.clone(),
+                                swap_contract_id.clone(),
+                                2000_i128,
+                            )
+                                .into_val(&env),
+                        )),
+                        sub_invocations: std::vec![]
+                    }]
+                }
+            ),
+            // ...
+        ]
+    );
+    // ...
+}
+```
+
+The test registers both contracts, gives three users token A and three users token B, and calls `multi_swap` with their six offers. It runs under `mock_all_auths_allowing_non_root_auth()`, because each user's check runs in `swap`, below the top-level call. The default `mock_all_auths()` records like default simulation and refuses a check of an address whose tree does not start at the top-level call; `mock_all_auths_allowing_non_root_auth()` is its counterpart that accepts it.
+
+`env.auths()` holds one tree per user that swapped, rooted at `swap`, as in the entry shown above. Four users swap: `swaps_a[0]`, `swaps_a[1]`, `swaps_b[1]` and `swaps_b[2]`. `swaps_a[2]` and `swaps_b[0]` find no match, authorize nothing, and keep their tokens. The second test, `test_multi_swap_with_duplicate_account`, gives one address two offers in `swaps_a` and another address two offers in `swaps_b`, and asserts a separate tree for each of the four offers.
+
+## Build the Contract
+
+To build the contract into a `.wasm` file, use the `stellar contract build` command in the `atomic_multiswap` directory, after the Atomic Swap contract is built.
+
+```sh
+stellar contract build
+```
+
+The `.wasm` file should be found in the `target` directory after building:
+
+```text
+target/wasm32v1-none/release/soroban_atomic_multiswap_contract.wasm
+```

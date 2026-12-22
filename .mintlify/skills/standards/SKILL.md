@@ -3,7 +3,7 @@ name: standards
 description: Stellar standards, ecosystem, and reference. Covers SEPs (Stellar Ecosystem Proposals), CAPs (Core Advancement Proposals), and a quick map for picking the right standard for wallets, anchors, payments, deposits/withdrawals, federation, deep links, and KYC. Also bundles ecosystem references (DeFi protocols, dev tools, wallets, infra, community projects), curated documentation links, and MCP servers (live tools such as Raven). Use when you need to know which SEP applies, or want a starting point for ecosystem integrations, official docs, or live MCP tooling.
 user-invocable: true
 argument-hint: "[standards or ecosystem lookup]"
-source: https://github.com/stellar/stellar-dev-skill/tree/92434af940354a671979c17f89471ee24432dfab/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/514f18d04a010129c3e9ca2b550360717f0f060d/skills
 ---
 
 # Standards, Ecosystem, and Resources
@@ -585,6 +585,14 @@ SDF-maintained platform for building SEP-compliant anchors.
 - **Docs**: https://developers.stellar.org/docs/learn/fundamentals/anchors
 - **GitHub**: https://github.com/stellar/java-stellar-anchor-sdk
 
+#### TroqPay
+Global account for people and businesses, with balances in USDC on Stellar. Every account has its own Stellar address, so any Stellar app, wallet or exchange can send it USDC with no API key. Account holders add Brazilian reais by Pix and Mexican pesos by SPEI from accounts in their name, and the money arrives as USDC. The TroqPay API and TypeScript SDK pay out to bank accounts (Pix, SPEI, ACH, wire, SWIFT, SEPA) and to Stellar wallets. In production, the account owner approves each payout in the TroqPay app.
+- **Website**: https://troqpay.com
+- **Docs**: https://docs.troqpay.com
+- **SDK**: https://github.com/troqpay/sdk (`npm install @troqpay/sdk`)
+- **Testnet**: sandbox on Stellar testnet, see https://docs.troqpay.com/guides/quickstart
+- **Use Case**: USDC on-ramp from BRL and MXN, USDC off-ramp to local bank accounts, supplier and team payouts
+
 ### Block Explorers
 
 #### StellarExpert
@@ -690,6 +698,7 @@ Notable teams shipping production-level code on Stellar. For a broader directory
 | **Ultra Stellar** | [ultrastellar.com](https://ultrastellar.com) | [lobstrco](https://github.com/lobstrco) | [@Lobstrco](https://x.com/Lobstrco) | LOBSTR wallet, StellarExpert |
 | **Trustless Work** | [trustlesswork.com](https://www.trustlesswork.com) | [Trustless-Work](https://github.com/Trustless-Work) | [@TrustlessWork](https://x.com/TrustlessWork) | Escrow-as-a-Service platform |
 | **Boundless** | [boundlessfi.xyz](https://www.boundlessfi.xyz) | [boundlessfi](https://github.com/boundlessfi) | [@boundless_fi](https://x.com/boundless_fi) | Hackathon, bounty, grant, and crowdfunding platform |
+| **TroqPay** | [troqpay.com](https://troqpay.com) | [troqpay](https://github.com/troqpay) | [@troqpay](https://x.com/troqpay) | Global account API and TypeScript SDK: USDC on Stellar, payouts to local bank accounts |
 
 ## Project Directories
 

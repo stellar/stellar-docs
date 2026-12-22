@@ -5,27 +5,53 @@ og:description: "Learn about how smart contracts work from development to deploy
 description: The process of developing, deploying, and maintaining smart contracts.
 ---
 
+A contract passes through four stages: you develop and test it on your own computer, deploy it to a network, the network executes it each time it is called, and you monitor and upgrade it while it runs. This page explains what happens at each stage and links the guides that show the steps.
+
 ## Development
 
 Contract development can be done on a local computer with as little as 4 necessary components: an IDE, a copy of the Rust toolchain, a copy of the Soroban SDK, and the [Stellar CLI](/docs/tools/cli).
 
-The SDK contains a full working copy of the host environment, as well as a "mock" version of the ledger for persistent storage of contract data. It is therefore possible (and encouraged) to edit, compile, test and debug contracts directly against this "local" copy of the host, entirely offline and without even accessing a test network.
+The SDK contains a full working copy of the host environment, as well as a "mock" version of the ledger for persistent storage of contract data. With the SDK's `testutils` feature, `cargo test` runs a contract against this local copy of the host, called the test host, entirely offline and without even accessing a test network. [Unit Tests](/docs/build/guides/testing/unit-tests) shows how to write such a test.
 
-To make the local development process even more convenient and fast, the contract being developed can (and should) be compiled as native code and linked directly to the local host, rather than compiled to Wasm and run in a local VM sandbox. Both configurations are possible, but the native configuration is fastest and provides the richest testing and debugging experience.
+To make the local development process even more convenient and fast, the contract being developed can (and should) be compiled as native code and linked directly to the local host, rather than compiled to Wasm and run in a local VM sandbox. Both configurations are possible, but the native configuration is fastest and provides the richest testing and debugging experience. A test chooses the configuration when it registers the contract with `env.register`: it passes the contract's type to run it natively, or the bytes of the built Wasm.
 
 To develop client applications locally, run [`stellar container start`](/docs/tools/cli/stellar-cli#stellar-container-start). It starts a local network in a container, with the RPC endpoint that applications use to interact with a contract. Again, you don't need to deploy contracts to any test or live network.
 
 ## Deployment
 
-Once a contract has been tested and debugged locally, it can be deployed. To do this it must be compiled to Wasm code and uploaded in a transaction sent to the intended deployment network. A separate host function then creates the contract instance, which refers to the uploaded Wasm by its hash.
+Once a contract has been tested and debugged locally, it can be deployed. To do this it must be compiled to Wasm code and uploaded in a transaction sent to the intended deployment network. A separate host function then creates the contract instance, which refers to the uploaded Wasm by its hash. The Stellar CLI sends the upload and the creation as separate transactions, and skips the upload when the Wasm is already on the ledger. A contract can also upload Wasm and create a contract from it within one invocation.
 
-The [Stellar CLI](/docs/tools/cli) has a `stellar contract build` command that invokes the Rust compiler with the correct settings for producing a Wasm bundle for deployment. The Soroban SDK requires it: a Wasm build that the Stellar CLI didn't start fails with an error.
+The upload stores the Wasm in a `CONTRACT_CODE` ledger entry keyed by the SHA-256 hash of the Wasm, and every contract created from that hash runs the same code entry. The creation writes a `CONTRACT_DATA` ledger entry, the contract instance, which names the Wasm hash and holds the contract's instance storage. It also gives the contract its address, which starts with `C`.
+
+The [Stellar CLI](/docs/tools/cli) has a `stellar contract build` command that invokes the Rust compiler with the correct settings for producing a Wasm bundle for deployment. The Soroban SDK requires it: a contract on soroban-sdk 30 builds to Wasm with `stellar contract build` from Stellar CLI 30.0.0 or later, and a plain `cargo build` for the Wasm target stops with `error: soroban-sdk requires stellar-cli v30.0.0+ to build a contract`. [Spec shaking](/docs/learn/fundamentals/contract-development/overview#spec-shaking) explains why.
 
 Before submitting to the network, developers should inspect the resulting Wasm binary emitted by the Rust compiler to ensure that it contains only the intended code and data, and is as small as possible. The Stellar CLI contains diagnostic commands to assist with this process.
 
-The Stellar CLI can also build and submit the transaction deploying a Wasm contract to the network. Deployment requires sufficient network credentials to sign a transaction performing the deployment and pay its fees. Contracts should be deployed to test networks and thoroughly tested there before being deployed to the live network.
+The Stellar CLI (`stellar contract deploy`) can also build and submit the transactions deploying a Wasm contract to the network. Deployment requires sufficient network credentials to sign a transaction performing the deployment and pay its fees. Contracts should be deployed to test networks and thoroughly tested there before being deployed to the live network.
+
+The steps are in [2. Deploy to Testnet](/docs/build/smart-contracts/getting-started/deploy-to-testnet) for the Stellar CLI, in [Upload and deploy a smart contract with code](/docs/build/guides/transactions/install-deploy-contract-with-code) for the JavaScript SDK, and in [Deploy a contract from installed Wasm bytecode using a deployer contract](/docs/build/guides/conventions/deploy-contract) for a contract that deploys other contracts.
+
+### The contract address
+
+The address of a contract that a deployer creates is derived from the network ID, the deployer's address, and a salt, so it is known before the deployment and differs from one network to the next. It doesn't depend on the Wasm: the same deployer and salt give the same address whatever code is deployed there, so check the code at an address before you trust it. The address of a Stellar Asset Contract is derived from the network ID and the asset instead. [Contract ID derivation](/docs/learn/fundamentals/contract-development/contract-interactions/stellar-transaction#contract-id-derivation) gives the exact formula and the commands that compute an address.
+
+A second deployment to an address that already holds a contract fails with `Error(Storage, ExistingValue)` and the diagnostic message "contract already exists". A contract that catches the failure with `try_invoke_contract`, or a test that uses a client's `try_` function, receives `Error(Context, InvalidAction)` instead, or `InvokeError::Abort` when the called function declares its own error type.
+
+### The constructor
+
+A contract can have a constructor, a function named `__constructor`, which runs when the contract is created, in the same deployment. The host calls it with the arguments the deployment passes: after `--` on `stellar contract deploy`, as the second argument of `deploy_contract` in a deployer contract, or as the second argument of `env.register` in a test. If the constructor fails, the creation fails and all of its changes are rolled back.
+
+The constructor runs only at creation. A call to `__constructor` after the deployment, from a transaction or from another contract, fails with `Error(Context, InvalidAction)` and the diagnostic message "can't invoke a reserved function directly". Like any other contract call, a constructor can't call back into a contract that is already running, so a constructor that calls the contract that deployed it is refused. Pass the value it needs as a constructor argument instead.
+
+### A separate `initialize` function
+
+A contract that sets its admin in a separate `initialize` function, called in a transaction after the deployment, can be initialized by anyone in between: whoever calls `initialize` first chooses the admin. Set the admin in the constructor instead, since the constructor runs inside the deployment and no other call can come first.
+
+Where an `initialize` function must stay, require the authorization of a deployer address fixed at build time, or deploy and initialize in one call from a deployer contract that requires its owner's authorization. Either way, a call without the required authorization fails with `Error(Auth, InvalidAction)`, so no third party can call first. Also make `initialize` fail when the admin is already set, so that nobody can call it a second time.
 
 <Note>
+
+[Verify a deployed contract](/docs/build/guides/conventions/verify-deployed-contract) shows how to publish a build attestation that links a contract's Wasm to the repository, commit, and workflow run that built it, and how anyone can check a deployed contract against it.
 
 [Verify your contract on StellarExpert](https://stellar.expert/explorer/public/contract/validation).
 
@@ -39,13 +65,17 @@ Once validated, StellarExpert displays a link to the exact GitHub commit so anyo
 
 Deployed contracts live on chain in two ledger entries: a `CONTRACT_CODE` entry holds the Wasm, and a `CONTRACT_DATA` entry holds the contract instance, which refers to the Wasm by its hash. Contracts are executed within a VM sandbox managed by a host environment inside stellar-core. Each transaction that leads to a contract execution is run in a separate host environment, and each contract called by such a transaction (either directly or indirectly from another contract) is executed in a separate guest Wasm VM contained within the transaction’s host environment.
 
-Execution is initiated in one of two ways: either by someone submitting a transaction to the network that carries the `InvokeContract` host function, or by some other contract invoking the "call" host function.
+A contract instance can instead refer to an executable reference: a persistent entry, owned by a contract, that holds a Wasm hash. The owner can be another contract or the instance's own contract, and the contract runs the Wasm that the entry points to. The owner controls the code of every contract that uses its entry: when it points the entry at other Wasm, they all run that Wasm. The instance, the code entry, and an executable reference entry each have a lifetime, and [State Archival](/docs/learn/fundamentals/contract-development/storage/state-archival) explains what happens when one runs out and how it is restored. Extending the lifetime of a contract's code also extends the executable reference entry its code goes through. Extending only its instance does not.
 
-In either case, the host is provided with the ID of a contract to invoke, the name of a function in the contract, and a vector of argument values to pass. The host then sets up a VM sandbox for the called contract, loads and instantiates its Wasm bytecode, and invokes the named function, passing the provided arguments.
+Execution is initiated in one of two ways: either by someone submitting a transaction to the network that carries the `InvokeContract` host function, or by some other contract invoking the `call` or `try_call` host function. The host also runs a contract's `__constructor` when the contract is created, and an account contract's `__check_auth` when it checks an authorization that the account must approve.
 
-Each contract execution continues until the contract either completes successfully or traps with an error condition. If execution completes successfully, all ledger entries modified during execution will be written back to the ledger atomically. If execution traps, all ledger entries that the contract modified will be discarded and the contract will have no effect on the ledger. If another contract called it with a `try_` function, that caller can handle the error and keep its own changes.
+In every case, the host is provided with the ID of a contract to invoke, the name of a function in the contract, and a vector of argument values to pass. The host then sets up a VM sandbox for the called contract, loads and instantiates its Wasm bytecode, and invokes the named function, passing the provided arguments.
 
-A variety of conditions in either the guest or host environments can cause a contract to trap. If a host function is called with invalid arguments, for example, the host will trap. Similarly if the contract performs an erroneous Wasm bytecode such as a division by zero or access to memory out of bounds, the Wasm VM will trap. Also if the contract uses more resources than its enclosing transaction has paid for, the contract will trap.
+Each contract execution continues until the contract either completes successfully or traps with an error condition. If execution completes successfully, all ledger entries modified during execution will be written back to the ledger atomically. If execution traps, the ledger entries modified by the trapping contract, and by every contract it called, are discarded. If nothing catches the trap, the transaction fails and none of its modifications are written. If another contract called the trapping contract with a `try_` function, that caller receives an error, keeps its own modifications, and the transaction can still succeed. Some failures can't be caught this way: when a call runs out of the transaction's CPU or memory budget, touches an entry outside the footprint, or hits an internal host error, the whole transaction fails.
+
+A variety of conditions in either the guest or host environments can cause a contract to trap. If a host function is called with invalid arguments, for example, the host will trap. Similarly if the contract performs an erroneous Wasm bytecode such as a division by zero or access to memory out of bounds, the Wasm VM will trap. Also if the contract uses more resources than its enclosing transaction has paid for, the contract will trap. [Debugging Contract Errors](/docs/learn/fundamentals/contract-development/errors-and-debugging/debugging-errors) lists the errors that appear at each stage of a transaction and how to fix them.
+
+No host function removes a contract instance: the instance stays on the ledger, subject to its lifetime, after its contract removes every entry it stored.
 
 ## Monitoring
 
@@ -53,4 +83,4 @@ Contracts can be monitored in two main ways: by observing events emitted during 
 
 ## Upgrading contracts
 
-See the [Upgrading Contracts page](/docs/build/guides/conventions/upgrading-contracts) for details on this.
+A contract replaces its own code by calling `update_current_contract` with `ContractExecutable::Wasm` and the hash of an uploaded Wasm. Its address and stored entries stay, the new code runs from the next invocation, and the new code's constructor does not run. If the invocation that calls it then fails, the contract keeps its old code. [Upgrading Wasm bytecode for a deployed contract](/docs/build/guides/conventions/upgrading-contracts) shows the steps.
