@@ -142,8 +142,8 @@ To the extent possible, anything that changes a page's URL needs a redirect. Red
 
 We keep custom code on this site as small as possible, and prefer Mintlify's built-in components and settings. When something seems to need custom code, work down this list and stop at the first rung that works:
 
-1. **Use what Mintlify provides**: a built-in component, a `docs.json` setting, or a frontmatter option.
-2. **Ask Mintlify**: file a request or report a bug, so the fix happens upstream.
+1. **Use what Mintlify provides**: a [built-in component](https://www.mintlify.com/docs/components), a [`docs.json`](https://www.mintlify.com/docs/organize/settings-reference) setting, or a [frontmatter](https://www.mintlify.com/docs/organize/pages#page-metadata) option.
+2. **Ask Mintlify**: [file a request](https://github.com/orgs/mintlify/discussions/categories/feature-requests) or [report a bug](https://github.com/orgs/mintlify/discussions/categories/bugs-feedback), so the fix happens upstream.
 3. **Write a snippet component**: a `.jsx` file in `snippets/`. Don't add npm packages.
 4. **Site-wide CSS or JavaScript**: only with prior discussion. Every `.css` and `.js` file in the repo loads on _every_ page, so a stray script is a site-wide change. List any `.js` or `.css` file that isn't meant for the site (repo tooling, for example) in `.mintignore`.
 
