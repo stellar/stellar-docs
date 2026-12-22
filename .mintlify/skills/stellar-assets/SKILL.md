@@ -1,9 +1,9 @@
 ---
-name: assets
+name: stellar-assets
 description: Stellar Assets (classic) + trustlines + Stellar Asset Contract (SAC) bridge to smart contracts. Covers asset issuance, distribution, authorization flags, clawback, regulated assets, trustline management, and the SAC interop layer that exposes classic assets as SEP-41 contract tokens. Use when tokenizing real-world assets, issuing stablecoins, managing trustlines, or bridging classic assets to smart contracts.
 user-invocable: true
 argument-hint: "[asset task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/92434af940354a671979c17f89471ee24432dfab/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
 ---
 
 # Stellar Assets, Trustlines, and SAC
@@ -18,10 +18,10 @@ Stellar's native token mechanism: classic asset issuance, trustlines, and the St
 - Building regulated-asset flows (compliance, KYC, freeze)
 
 ## Related skills
-- Custom token contracts (when classic isn't enough) → `/.well-known/agent-skills/smart-contracts/skill.md`
-- UI flows for trustline creation and asset display → `/.well-known/agent-skills/dapp/skill.md`
-- Looking up balances and trustline state → `/.well-known/agent-skills/data/skill.md`
-- Token-related SEPs (SEP-41, SEP-7, etc.) → `/.well-known/agent-skills/standards/skill.md`
+- Custom token contracts (when classic isn't enough) → `/.well-known/agent-skills/stellar-smart-contracts/skill.md`
+- UI flows for trustline creation and asset display → `/.well-known/agent-skills/stellar-dapp/skill.md`
+- Looking up balances and trustline state → `/.well-known/agent-skills/stellar-data/skill.md`
+- Token-related SEPs (SEP-41, SEP-7, etc.) → `/.well-known/agent-skills/stellar-standards/skill.md`
 
 ---
 
@@ -422,7 +422,7 @@ as `&to` (as above), never `&to.into()`, which fails to compile (E0283).
 > forwards `mint`, `clawback`, `set_authorized`, and `set_admin` to the SAC,
 > with a cross-chain bridge holding only the minter role. See
 > [setting a custom SAC admin](https://developers.stellar.org/docs/build/guides/tokens/custom-sac-admin)
-> for the pattern and `/.well-known/agent-skills/cross-chain/skill.md#layerzero-v2-on-stellar--omnichain-messaging-oft-and-usdt0` for that deployment.
+> for the pattern and `/.well-known/agent-skills/stellar-cross-chain/skill.md#layerzero-v2-on-stellar--omnichain-messaging-oft-and-usdt0` for that deployment.
 >
 > One hard prerequisite: **lock the issuer account completely.** Payments
 > from a classic issuer are minting, so an unlocked issuer can mint outside
@@ -513,7 +513,7 @@ image = "https://example.com/token-logo.png"
 
 ### SEP-0008 (Regulated Assets)
 
-Use [SEP-0008](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0008.md) when the issuer must approve each transaction, not just each trustline. The issuer sets `AUTH_REQUIRED` and `AUTH_REVOCABLE`, publishes `regulated`, `approval_server` and `approval_criteria` in `[[CURRENCIES]]`, and runs an approval server that signs compliant transactions. Wallets POST each signed transaction to it and handle `success`, `revised`, `pending`, `action_required` and `rejected`. Setup, transaction shape and the full wallet flow: [Regulated Assets (SEP-0008)](#regulated-assets-sep-0008). For permissioned contract tokens, see SEP-0057 (T-REX, Draft) in [`/.well-known/agent-skills/standards/skill.md`](/.well-known/agent-skills/standards/skill.md).
+Use [SEP-0008](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0008.md) when the issuer must approve each transaction, not just each trustline. The issuer sets `AUTH_REQUIRED` and `AUTH_REVOCABLE`, publishes `regulated`, `approval_server` and `approval_criteria` in `[[CURRENCIES]]`, and runs an approval server that signs compliant transactions. Wallets POST each signed transaction to it and handle `success`, `revised`, `pending`, `action_required` and `rejected`. Setup, transaction shape and the full wallet flow: [Regulated Assets (SEP-0008)](#regulated-assets-sep-0008). For permissioned contract tokens, see SEP-0057 (T-REX, Draft) in [`/.well-known/agent-skills/stellar-standards/skill.md`](/.well-known/agent-skills/stellar-standards/skill.md).
 
 ### SEP-0010 (Web Authentication)
 
@@ -614,4 +614,4 @@ Build and sign the transaction, then POST it as `tx` (base64 envelope XDR, JSON 
 
 The approval server signs but never submits; the wallet submits. The Go reference server that SEP-0008 links was removed from `stellar/go-stellar-sdk` in October 2025, so plan to build your own.
 
-SEP-0008 works on classic assets and trustline flags. For permissioned contract tokens see SEP-0057 (T-REX, Draft) in [`/.well-known/agent-skills/standards/skill.md`](/.well-known/agent-skills/standards/skill.md).
+SEP-0008 works on classic assets and trustline flags. For permissioned contract tokens see SEP-0057 (T-REX, Draft) in [`/.well-known/agent-skills/stellar-standards/skill.md`](/.well-known/agent-skills/stellar-standards/skill.md).

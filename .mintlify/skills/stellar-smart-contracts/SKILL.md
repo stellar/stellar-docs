@@ -1,9 +1,9 @@
 ---
-name: smart-contracts
+name: stellar-smart-contracts
 description: Stellar smart contract development (Rust, soroban-sdk). Entry point with project setup, contract anatomy, and build/deploy workflow, routing to three companion files in this directory — development.md (storage/TTL, authorization, cross-contract calls, tokens, events, errors, upgrades, fees, troubleshooting), testing.md (unit, fuzz, property, fork, mutation, integration), and security.md (vulnerability classes, checklists, tooling, audits). Use when writing, testing, reviewing, securing, debugging, or shipping Stellar smart contracts, including anything the user calls "Soroban" — Soroban contracts, soroban-sdk, Soroban auth/storage/TTL errors, SEP-41 tokens, or SAC integration from contract code.
 user-invocable: true
 argument-hint: "[contract task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/92434af940354a671979c17f89471ee24432dfab/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
 ---
 
 # Stellar Smart Contracts
@@ -26,11 +26,12 @@ This file covers setup and the core workflow. The deep dives are included below 
 - Debugging a contract-specific error (auth, storage, archival, resource limits)
 
 ## Related skills
-- Asset issuance, trustlines, and SAC deployment → `/.well-known/agent-skills/assets/skill.md`
-- Frontend/wallets that call your contract → `/.well-known/agent-skills/dapp/skill.md`
-- Chain data queries (RPC/Horizon) → `/.well-known/agent-skills/data/skill.md`
-- ZK verification (BLS12-381, Groth16, Circom/Noir/RISC Zero) → `/.well-known/agent-skills/zk-proofs/skill.md`
-- SEP/CAP standards and ecosystem links → `/.well-known/agent-skills/standards/skill.md`
+- Asset issuance, trustlines, and SAC deployment → `/.well-known/agent-skills/stellar-assets/skill.md`
+- Frontend/wallets that call your contract → `/.well-known/agent-skills/stellar-dapp/skill.md`
+- Chain data queries (RPC/Horizon) → `/.well-known/agent-skills/stellar-data/skill.md`
+- ZK verification (BLS12-381, Groth16, Circom/Noir/RISC Zero) → `/.well-known/agent-skills/stellar-zk-proofs/skill.md`
+- Post-quantum ML-DSA signers in `__check_auth` (CAP-87) → `/.well-known/agent-skills/stellar-post-quantum/skill.md`
+- SEP/CAP standards and ecosystem links → `/.well-known/agent-skills/stellar-standards/skill.md`
 
 ## Versions
 
@@ -602,7 +603,7 @@ What to internalize:
 
   The SAC emits these same shapes with one addition: the SEP-0011 asset string (`CODE:ISSUER` or `native`) as a trailing topic.
 
-Custom token implementations, asset issuance, and SAC deployment: `/.well-known/agent-skills/assets/skill.md`. Interface spec: [SEP-41](https://stellar.org/protocol/sep-41), [token interface docs](https://developers.stellar.org/docs/tokens/token-interface).
+Custom token implementations, asset issuance, and SAC deployment: `/.well-known/agent-skills/stellar-assets/skill.md`. Interface spec: [SEP-41](https://stellar.org/protocol/sep-41), [token interface docs](https://developers.stellar.org/docs/tokens/token-interface).
 
 ## Upgradeability
 
@@ -740,7 +741,7 @@ Rows are keyed by the text the CLI or the compiler actually prints — search th
 
 Inside a workspace you can skip the path entirely: `stellar contract deploy` with neither `--wasm` nor `--wasm-hash` builds the project and uses its own output.
 
-Client-side issues (wallet detection, trustlines, transaction building from JS) are covered in `/.well-known/agent-skills/dapp/skill.md` and `/.well-known/agent-skills/data/skill.md`.
+Client-side issues (wallet detection, trustlines, transaction building from JS) are covered in `/.well-known/agent-skills/stellar-dapp/skill.md` and `/.well-known/agent-skills/stellar-data/skill.md`.
 
 ---
 

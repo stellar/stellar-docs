@@ -1,9 +1,9 @@
 ---
-name: cross-chain
+name: stellar-cross-chain
 description: Cross-chain interoperability for Stellar. Entry point with a rail-selection decision table and shared pitfalls, routing to three companion files — cctp.md (Circle CCTP V2, native USDC burn-and-mint between Stellar and EVM/Solana chains, domain 27, the CctpForwarder requirement for Stellar recipients), axelar.md (Axelar GMP for Soroban contracts calling contracts on other chains, and the Interchain Token Service for multichain tokens), and layerzero.md (LayerZero V2 OApp messaging with configurable DVN security, OFT omnichain tokens, and USDT0 — native USDT on Stellar). Also covers NEAR Intents (intent-based cross-chain swaps into XLM or Stellar USDC) at the routing level. Use when bridging USDC or USDT to or from Stellar, sending messages between a Stellar contract and another blockchain, making a token exist on multiple chains, or adding cross-chain swaps to an app.
 user-invocable: true
 argument-hint: "[cross-chain task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/92434af940354a671979c17f89471ee24432dfab/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
 ---
 
 # Cross-Chain on Stellar
@@ -31,11 +31,11 @@ Rules of thumb: if the asset is USDC and both ends are CCTP chains, CCTP is the 
 
 ## Related skills
 
-- Trustlines, SAC deployment, asset anatomy → `/.well-known/agent-skills/assets/skill.md`
-- Writing the Stellar smart contracts that send/receive messages → `/.well-known/agent-skills/smart-contracts/skill.md`
-- Frontend transaction building, Varial signing, RPC submission → `/.well-known/agent-skills/dapp/skill.md`
-- Watching for the destination-side mint or contract events → `/.well-known/agent-skills/data/skill.md`
-- Paying AI agents (x402/MPP) rather than bridging → `/.well-known/agent-skills/agentic-payments/skill.md`
+- Trustlines, SAC deployment, asset anatomy → `/.well-known/agent-skills/stellar-assets/skill.md`
+- Writing the Stellar smart contracts that send/receive messages → `/.well-known/agent-skills/stellar-smart-contracts/skill.md`
+- Frontend transaction building, Varial signing, RPC submission → `/.well-known/agent-skills/stellar-dapp/skill.md`
+- Watching for the destination-side mint or contract events → `/.well-known/agent-skills/stellar-data/skill.md`
+- Paying AI agents (x402/MPP) rather than bridging → `/.well-known/agent-skills/stellar-agentic-payments/skill.md`
 
 ## Pitfalls shared by every rail
 
@@ -43,7 +43,7 @@ These bite regardless of which rail you pick. Each companion file adds rail-spec
 
 1. **Address formats do not translate.** Stellar addresses are `strkey` strings (`G…` accounts, `C…` contracts, `M…` muxed); EVM uses 20-byte hex; Solana uses base58. Every rail defines its own encoding for foreign addresses (CCTP: raw 32-byte payloads; Axelar: strings + bytes payloads). Never paste an address from one chain into a field meant for another — encode it the way the rail specifies, and validate with the SDK (`StrKey.isValidEd25519PublicKey` / `isValidContract`) before encoding.
 2. **Decimals differ.** Classic Stellar assets and their SACs use 7 decimals, but other Stellar token contracts (ITS-deployed tokens included) declare their own — call `decimals()` instead of assuming. USDC is 6 on every supported chain except Stellar (which uses 7); EVM tokens are commonly 18; CCTP messages are always 6-decimal. Convert at every boundary and test with amounts that exercise the last digit (see the worked decimal examples in [cctp.md](#usdc-precision-7-decimals-vs-6)). LayerZero OFTs add a second layer: an OFT declares `shared_decimals` (6 for USDT0) alongside the token's local decimals, and **silently drops the remainder below that precision on send** — quote with `quote_oft` and trust its `OFTReceipt`, not your input amount (see [layerzero.md](#decimals-7-local-6-shared)).
-3. **Classic Stellar recipients need a trustline first.** A `G…` account cannot receive an issued asset (USDC included) without a trustline to that asset. Bridged funds destined for an account without one will not land. Check and provision before starting the transfer — see `/.well-known/agent-skills/assets/skill.md`.
+3. **Classic Stellar recipients need a trustline first.** A `G…` account cannot receive an issued asset (USDC included) without a trustline to that asset. Bridged funds destined for an account without one will not land. Check and provision before starting the transfer — see `/.well-known/agent-skills/stellar-assets/skill.md`.
 4. **Cross-chain is asynchronous.** Every rail has a wait: CCTP waits for finality plus Circle's attestation (seconds to ~15 minutes depending on chain and finality threshold), Axelar waits for validator confirmation, intents wait for a market maker. Build UIs and agents around polling a status, never around "submit and assume".
 5. **Testnet first, always.** Do the full round-trip on testnet before touching mainnet — cross-chain mistakes are frequently unrecoverable by design (burns are final, and some misencodings permanently strand funds). Two rails cannot be rehearsed that way: NEAR Intents is filled by real market makers, and **USDT0 publishes no testnet deployment** even though LayerZero's testnet endpoint exists. For both, the rehearsal path is read-only quotes (`quote_oft` and `quote_send` for USDT0, dry quotes for intents) followed by a dust-sized real transfer. LayerZero also has a testnet endpoint (EID `40600`) you can point your own OApp or OFT at, but confirm one testnet send actually delivers before you rely on it — see the [status notes](#limitations-and-status-notes).
 
@@ -196,7 +196,7 @@ const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase })
   )
   .setTimeout(60)
   .build();
-// then: simulate, sign, submit (see /.well-known/agent-skills/dapp/skill.md)
+// then: simulate, sign, submit (see /.well-known/agent-skills/stellar-dapp/skill.md)
 ```
 
 On `finalityThreshold`: outbound-from-Stellar transfers always execute at **Standard** — Stellar finality is already effectively instant, so there is nothing for Fast to accelerate. Iris reports `finalityThresholdExecuted: 2000` even when you request `1000`, with no fast fee charged.
@@ -576,7 +576,7 @@ OFT is LayerZero's token standard, the analogue of Axelar's ITS. The Stellar con
 - `oft` — the deployable contract, with the `pausable`, `oft_fee`, and `rate_limiter` extensions bolted on.
 - `sac-manager` — the piece that makes an **existing classic Stellar asset** work as a MintBurn OFT. It becomes the SAC's admin and forwards `mint`, `clawback`, `set_authorized`, and `set_admin` under role gates (`MINTER_ROLE`, `CLAWBACK_ROLE`, `BLACKLISTER_ROLE`, `ADMIN_MANAGER_ROLE`). This is exactly the USDT0 arrangement.
 
-One hard prerequisite from the SAC-manager design: **the issuer account must be locked** (master key weight `0` and no other signers that can meet its thresholds). Payments from a classic issuer are minting, so an unlocked issuer can bypass the role model entirely and the trust story collapses. Lock it *after* `set_admin` hands the SAC to the manager, never before: the issuer is the SAC's first admin, and only it can authorize that first handover. USDT0's issuer is locked. Verify that before you trust any contract-administered classic asset — see `/.well-known/agent-skills/assets/skill.md`.
+One hard prerequisite from the SAC-manager design: **the issuer account must be locked** (master key weight `0` and no other signers that can meet its thresholds). Payments from a classic issuer are minting, so an unlocked issuer can bypass the role model entirely and the trust story collapses. Lock it *after* `set_admin` hands the SAC to the manager, never before: the issuer is the SAC's first admin, and only it can authorize that first handover. USDT0's issuer is locked. Verify that before you trust any contract-administered classic asset — see `/.well-known/agent-skills/stellar-assets/skill.md`.
 
 ## Choosing between Axelar GMP and LayerZero OApp
 

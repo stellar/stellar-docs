@@ -1,9 +1,9 @@
 ---
-name: dapp
+name: stellar-dapp
 description: Stellar dApp / frontend development. Covers the JavaScript stellar-sdk (browser + Node.js), Varial wallet, Stellar Wallets Kit (multi-wallet), WalletConnect and WalletConnect Pay, Wallet Standard, smart accounts with passkeys, transaction building / signing / submission, smart contract invocation from the client, simulation, and error handling. Use when building a React/Next.js/Node.js app that talks to Stellar — classic operations or smart contracts. Blux is also an option.
 user-invocable: true
 argument-hint: "[dapp task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/92434af940354a671979c17f89471ee24432dfab/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
 ---
 
 # Stellar dApp / Frontend
@@ -18,11 +18,12 @@ Client-side development with `@stellar/stellar-sdk`, wallet connection, signing,
 - Handling network passphrases (Mainnet / Testnet / local)
 
 ## Related skills
-- Writing the contract being invoked → `/.well-known/agent-skills/smart-contracts/skill.md`
-- Issuing assets and managing trustlines → `/.well-known/agent-skills/assets/skill.md`
-- Querying chain state via RPC / Horizon → `/.well-known/agent-skills/data/skill.md`
-- Building paid APIs or agent payment clients → `/.well-known/agent-skills/agentic-payments/skill.md`
-- SEPs the wallet/anchor flows depend on → `/.well-known/agent-skills/standards/skill.md`
+- Writing the contract being invoked → `/.well-known/agent-skills/stellar-smart-contracts/skill.md`
+- Issuing assets and managing trustlines → `/.well-known/agent-skills/stellar-assets/skill.md`
+- Querying chain state via RPC / Horizon → `/.well-known/agent-skills/stellar-data/skill.md`
+- Building paid APIs or agent payment clients → `/.well-known/agent-skills/stellar-agentic-payments/skill.md`
+- SEPs the wallet/anchor flows depend on → `/.well-known/agent-skills/stellar-standards/skill.md`
+- Post-quantum ML-DSA signers for smart accounts and passkey wallets → `/.well-known/agent-skills/stellar-post-quantum/skill.md`
 
 ---
 
@@ -62,7 +63,7 @@ npx jsr add @creit-tech/stellar-wallets-kit
 
 ## SDK Initialization
 
-> For the full API reference (RPC methods, Horizon endpoints, migration guide), see the [data skill](/.well-known/agent-skills/data/skill.md).
+> For the full API reference (RPC methods, Horizon endpoints, migration guide), see the [stellar-data skill](/.well-known/agent-skills/stellar-data/skill.md).
 
 ### Basic Setup
 ```typescript
