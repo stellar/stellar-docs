@@ -67,47 +67,55 @@ Submissions using the `/transactions_async` endpoint return an immediate respons
 <CodeGroup>
 
 ```js JavaScript
-let server = new StellarSdk.Horizon.Server(
+import * as StellarSdk from "@stellar/stellar-sdk";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const server = new StellarSdk.Horizon.Server(
   "https://horizon-testnet.stellar.org",
 );
-let contractId = "CA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAXE";
-let contract = new StellarSdk.Contract(contractId);
+const rpc = new StellarSdk.rpc.Server("https://soroban-testnet.stellar.org");
+const sourceKeypair = StellarSdk.Keypair.fromSecret(
+  process.env.SOURCE_SECRET_KEY,
+);
+const account = await server.loadAccount(sourceKeypair.publicKey());
+const contract = new StellarSdk.Contract(
+  "CA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAXE",
+);
 
-// Bid what recent transactions paid, capped at what you're willing to spend.
-// BASE_FEE is the network minimum and gets outbid when the network is busy.
 const { fee_charged } = await server.feeStats();
-const MAX_FEE = 100_000; // stroops per operation (0.01 XLM): pick your own cap
+const MAX_FEE = 100_000; // stroops per operation
 const fee = String(Math.min(Number(fee_charged.p90), MAX_FEE));
 
-let transaction = new StellarSdk.TransactionBuilder(account, { fee })
-  .setNetworkPassphrase(StellarSdk.Networks.TESTNET)
-  .setTimeout(30) // valid for the next 30s
-  // Add an operation to call increment() on the contract
+const unsigned = new StellarSdk.TransactionBuilder(account, {
+  fee,
+  networkPassphrase: StellarSdk.Networks.TESTNET,
+})
+  .setTimeout(30)
   .addOperation(contract.call("increment"))
   .build();
-
-// Sign this transaction with the secret key
-// NOTE: signing is transaction is network specific. Test network transactions
-// won't work in the public network. To switch networks, use the Network object
-// as explained above (look for StellarSdk.Network).
-let sourceKeypair = StellarSdk.Keypair.fromSecret(sourceSecretKey);
+const transaction = await rpc.prepareTransaction(unsigned);
 transaction.sign(sourceKeypair);
 
-server.submitAsyncTransaction(transaction).then((result) => {
-  console.log("hash:", result.hash);
-  console.log("status:", result.tx_status);
-  console.log("errorResultXdr:", result.error_result_xdr);
-});
-
-// Add a small sleep duration before polling the transaction.
-time.sleep(5 * time.Second);
-server
-  .transactions()
-  .transaction(result.hash)
-  .call()
-  .then((txResult) => {
+const result = await server.submitAsyncTransaction(transaction);
+console.log(
+  "Submission:",
+  result.tx_status,
+  result.hash,
+  result.error_result_xdr,
+);
+if (result.tx_status === "PENDING" || result.tx_status === "DUPLICATE") {
+  await sleep(5_000);
+  try {
+    const txResult = await server
+      .transactions()
+      .transaction(result.hash)
+      .call();
     console.log("Transaction status:", txResult);
-  });
+  } catch (error) {
+    if ((error.response?.status ?? error.status) !== 404) throw error;
+    console.log("Transaction not found yet. Poll again later.");
+  }
+}
 ```
 
 ```python Python
@@ -443,13 +451,13 @@ Example implementation:
 ```js JavaScript
 import { Horizon } from "@stellar/stellar-sdk";
 
-let server = Horizon.Server("https://horizon-testnet.stellar.org");
+const server = new Horizon.Server("https://horizon-testnet.stellar.org");
 
 function submitTransaction(tx, timeout) {
-  if (!tx.timeBounds || tx.timeBounds.maxTime === 0) {
+  const expiration = Number(tx.timeBounds?.maxTime); // Unix seconds
+  if (!Number.isFinite(expiration) || expiration <= 0) {
     throw new Error("Always set a reasonable timebound!");
   }
-  const expiration = parseInt(tx.timeBounds.maxTime);
 
   return server.submitTransaction(tx).catch(function (error) {
     if (isNonRetryErrorCase(error)) {
@@ -458,8 +466,8 @@ function submitTransaction(tx, timeout) {
     }
 
     // the tx no longer has a chance of making it into a ledger
-    if (Date.now() >= expiration) {
-      return new Error("The transaction timed out.");
+    if (Math.floor(Date.now() / 1000) >= expiration) {
+      throw new Error("The transaction timed out.");
     }
 
     timeout = timeout || 1; // start the (linear) back-off process
@@ -603,8 +611,9 @@ These errors typically occur when you have an outdated view of an account. This 
 // suppose `account` is an outdated `AccountResponse` object
 let tx = sdk.TransactionBuilder(account, ...)/* etc */.build();
 server.submitTransaction(tx).catch(function (error) {
-  if (error.response && error.status == 400 && error.extras &&
-      error.extras.result_codes.transaction == sdk.TX_BAD_SEQ) {
+  const status = error.response?.status ?? error.status;
+  const extras = error.response?.data?.extras ?? error.extras;
+  if (status === 400 && extras?.result_codes?.transaction === "tx_bad_seq") {
     return server.loadAccount(account.accountId())
       .then(function (response) {
         let tx = sdk.TransactionBuilder(response, ...)/* etc */.build()
