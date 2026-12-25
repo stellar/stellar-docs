@@ -25,14 +25,14 @@ Full transaction signing is the simpler approach where the same account acts as 
 - You want the simplest integration path
 - Single-party authorization is sufficient
 
-### How it works
+### How it works {#how-it-works}
 
 1. **Client** builds a transaction with an `invokeHostFunction` operation
 2. **Client** simulates the transaction to get resource requirements and footprint
 3. **Client** signs the entire transaction envelope with the source account's keypair
 4. **Client** submits the signed transaction to the network
 
-When the transaction source account is the same as the address being authorized, the signature on the transaction itself implicitly authorizes the invocation—no separate auth entry signature is needed. This is called "source account authorization" and uses the `sorobanCredentialsSourceAccount` credential type.
+When the source account of the operation (the transaction source account, unless the operation sets its own) is the same as the address being authorized, the signature on the transaction itself implicitly authorizes the invocation—no separate auth entry signature is needed. This is called "source account authorization" and uses the `sorobanCredentialsSourceAccount` credential type.
 
 ### Code example
 
@@ -207,7 +207,7 @@ func invokeWithFullSigning(
         ),
       },
     },
-  })
+  }, protocol.AuthModeRecord)
   if err != nil {
     return none, err
   }
@@ -229,7 +229,7 @@ func invokeWithFullSigning(
 // The Go SDK has no prepareTransaction, so this helper simulates the
 // transaction, then builds it again with the simulated resources, resource
 // fee, and authorization entries.
-func prepareTransaction(ctx context.Context, params txnbuild.TransactionParams) (*txnbuild.Transaction, error) {
+func prepareTransaction(ctx context.Context, params txnbuild.TransactionParams, authMode string) (*txnbuild.Transaction, error) {
   tx, err := txnbuild.NewTransaction(params)
   if err != nil {
     return nil, err
@@ -238,7 +238,7 @@ func prepareTransaction(ctx context.Context, params txnbuild.TransactionParams) 
   if err != nil {
     return nil, err
   }
-  sim, err := server.SimulateTransaction(ctx, protocol.SimulateTransactionRequest{Transaction: envelope})
+  sim, err := server.SimulateTransaction(ctx, protocol.SimulateTransactionRequest{Transaction: envelope, AuthMode: authMode})
   if err != nil {
     return nil, err
   }
@@ -377,7 +377,7 @@ For transaction signing, `prepareTransaction` handles simulation internally. Sin
 - **Authorization**: Implicit via transaction signature (for source account credentials)
 - **Limitation**: Cannot be used with C-accounts (contract accounts)
 
-## Method 2: Auth-entry signing
+## Method 2: Auth-entry signing {#method-2-auth-entry-signing}
 
 Auth-entry signing decouples authorization from transaction submission. The authorizer signs only the specific contract invocation (an "auth entry"), while a **separate account** acts as the transaction source, paying fees and consuming its own sequence number. This method works for either G-account or C-account clients.
 
@@ -396,11 +396,11 @@ To choose which account acts as the transaction source and pays the fees, see [C
 1. **Client** builds the transaction using `AssembledTransaction`
 2. **Client** simulates (Recording Mode) to get the authorization tree
 3. **Client** signs the auth entries using `signAuthEntries`
-4. **Client** optionally re-simulates (Enforcing Mode) to validate their signatures
+4. **Client** re-simulates (Enforcing Mode) to validate their signatures. This step is optional in this flow because the fee-payer re-simulates in step 8. A client that submits the transaction itself must re-simulate if a C-account or a multisig G-account signed.
 5. **Client** sends the transaction XDR to the fee-payer
-6. **Fee-payer** parses the XDR and rebuilds with its own G-account as source
-7. **Fee-payer** performs security verifications 🚨 to ensure the incoming transaction does not contain any malicious code.
-8. **Fee-payer** simulates (Enforcing Mode) to catch errors before paying fees
+6. **Fee-payer** parses the XDR and checks what it is about to sign and pay for 🚨 ([What the fee-payer checks before signing](#fee-payer-checks)).
+7. **Fee-payer** rebuilds with its own G-account as source
+8. **Fee-payer** re-simulates (Enforcing Mode) to get accurate resource estimates and catch errors before paying fees
 9. **Fee-payer** signs the transaction envelope and submits
 
 ### Simulation modes: Recording vs Enforcing
@@ -409,14 +409,14 @@ Transaction simulation has two modes that are critical to understand:
 
 | Mode | When used | What it does |
 | --- | --- | --- |
-| **Recording Mode** | First simulation, before signing | Returns the auth entries that need signatures. Skips `require_auth` validation. |
+| **Recording Mode** | First simulation, before signing | Returns the auth entries that need signatures. Runs each `require_auth` call, but doesn't check signatures or run `__check_auth`. |
 | **Enforcing Mode** | Second simulation, after signing | Validates signatures and executes `__check_auth`. Returns accurate resource estimates. |
 
 <Warning>
 
 **Enforcing Mode simulation is required for submission**
 
-The first simulation (Recording Mode) **does not execute** the `require_auth` checks — it only records which auth entries are needed. This means the resource estimates from the first simulation are **incomplete**.
+The first simulation (Recording Mode) runs the `require_auth` calls but **does not check** signatures: it only records which auth entries are needed. This means the resource estimates from the first simulation are **incomplete**. For a G-account, Recording Mode adds the cost of one Ed25519 signature check, so the estimate is too low for a multisig account that signs with more than one key. For a C-account, it never runs `__check_auth`, so the estimate leaves out the signature verification and anything else the account's `__check_auth` does.
 
 The **fee-payer** must simulate in Enforcing Mode, and the **client** is strongly recommended to simulate as well to ensure fees and auth checks are correct when the contract enforces signatures:
 
@@ -428,20 +428,20 @@ The **fee-payer** must simulate in Enforcing Mode, and the **client** is strongl
 Running Enforcing Mode simulation provides two critical benefits:
 
 - **Validates signatures and execution** — Catches auth errors and contract failures before submission. Failed simulations cost nothing; failed submissions cost real fees.
-- **Returns accurate resource estimates** — Recording Mode underestimates fees because it skips auth validation.
+- **Returns accurate resource estimates** — Recording Mode underestimates CPU instructions and can miss storage entries because it skips auth validation. A transaction authorized by a C-account or a multisig G-account usually fails with the Recording Mode resources, even when every signature is valid. It fails with `INVOKE_HOST_FUNCTION_RESOURCE_LIMIT_EXCEEDED` when the signature checks use more instructions than the transaction declared, or with `INVOKE_HOST_FUNCTION_TRAPPED` when `__check_auth` reads or writes a storage entry that the recorded footprint doesn't allow.
 
 See [Transaction Simulation - Authorization](../../../learn/fundamentals/contract-development/contract-interactions/transaction-simulation#authorization) for more details.
 
 </Warning>
 
-### Auth entry structure
+### Auth entry structure {#auth-entry-structure}
 
 An auth entry signature authorizes a specific invocation tree and includes:
 
 - **Address**: The account authorizing the invocation
 - **Signature expiration ledger**: When the signature becomes invalid (ledger-based, not timestamp)
 - **Nonce**: A unique value for replay protection
-- **Signature**: Signs the SHA-256 hash of the `ENVELOPE_TYPE_SOROBAN_AUTHORIZATION` preimage
+- **Signature**: Signs the SHA-256 hash of the authorization preimage. For `SOROBAN_CREDENTIALS_ADDRESS` credentials, this is the `ENVELOPE_TYPE_SOROBAN_AUTHORIZATION` preimage. For `SOROBAN_CREDENTIALS_ADDRESS_V2` and delegated credentials, it is the `ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS` preimage, which also contains the address. Simulation through the JavaScript and Python SDKs requests `SOROBAN_CREDENTIALS_ADDRESS_V2` credentials by default ([Simulate from another source account](#simulate-from-another-source-account)).
 
 <Note>
 
@@ -449,9 +449,24 @@ An auth entry signature authorizes a specific invocation tree and includes:
 
 Auth entry signatures expire based on ledger numbers, not timestamps. A typical offset is between 12 and 60 ledgers (approximately 1-5 minutes). The signature is valid until and including the `signatureExpirationLedger`, but invalid at `signatureExpirationLedger + 1`.
 
+An entry used after its expiration ledger fails with `Error(Auth, InvalidInput)`, "signature has expired". The expiration ledger can be at most the network's [maximum TTL](/docs/learn/fundamentals/contract-development/storage/state-archival#maximum-ttl) ahead of the ledger that uses the entry, counting that ledger; a later one fails with `Error(Auth, InvalidInput)`, "signature expiration is too late". [`require_auth` implementation details](/docs/learn/fundamentals/contract-development/authorization#require_auth-implementation-details) lists the expiration check.
+
 Keep expiration windows as small as viable – shorter windows are safer and result in lower transaction costs.
 
 </Note>
+
+### Simulate from another source account {#simulate-from-another-source-account}
+
+When the address being authorized is also the source account of the operation (the transaction source account, unless the operation sets its own), simulation returns an entry with source-account credentials: it holds only the invocation tree, with no address, nonce or signature, and there is nothing for the client to sign separately. For the client to sign an auth entry that a fee-payer submits, simulate the transaction with another account as its source. The JavaScript SDK's `AssembledTransaction.build` without a `publicKey`, as in Step 1 below, simulates from the placeholder account `GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF`, and simulation then returns an entry with the client's address and a nonce.
+
+The kind of address credentials in that entry depends on the request:
+
+| Simulation called through | Credentials returned | Preimage the signature covers |
+| --- | --- | --- |
+| RPC's `simulateTransaction` with `useUpgradedAuth` omitted or `false`; the Go SDK, unless you set `UseUpgradedAuth`; the Stellar CLI | `SOROBAN_CREDENTIALS_ADDRESS` | `ENVELOPE_TYPE_SOROBAN_AUTHORIZATION` |
+| RPC's `simulateTransaction` with `useUpgradedAuth: true`; the JavaScript, Python, and Java SDKs, which set it by default | `SOROBAN_CREDENTIALS_ADDRESS_V2` | `ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS` |
+
+Each kind is accepted only over its own preimage. A signature over the other one fails in an Enforcing Mode simulation with `Error(Auth, InvalidAction)`, and, for a Stellar account signer on testnet, on the network with "failed ED25519 verification". The JavaScript SDK's `signAuthEntries` and `authorizeEntry` sign the preimage that matches the entry: run on testnet, the JavaScript client code below received `SOROBAN_CREDENTIALS_ADDRESS_V2` credentials and its transaction succeeded. If you build the preimage yourself, check the credential kind first. The full XDR of both kinds is in [Authorization Data](/docs/learn/fundamentals/contract-development/contract-interactions/stellar-transaction#authorization-data).
 
 ### Code example: Using `AssembledTransaction`
 
@@ -495,8 +510,8 @@ async function buildSignedAuthEntries(
   });
 
   // Check simulation result (Recording Mode)
-  if (Api.isSimulationError(tx.simulation)) {
-    throw new Error(`Simulation failed: ${tx.simulation.error}`);
+  if (!tx.simulation || Api.isSimulationError(tx.simulation)) {
+    throw new Error(`Simulation failed: ${tx.simulation?.error}`);
   }
 
   // Check who needs to sign
@@ -515,8 +530,8 @@ async function buildSignedAuthEntries(
 
   // Re-simulate to validate signatures (📌 Enforcing Mode)
   await tx.simulate();
-  if (Api.isSimulationError(tx.simulation)) {
-    throw new Error(`Signature validation failed: ${tx.simulation.error}`);
+  if (!tx.simulation || Api.isSimulationError(tx.simulation)) {
+    throw new Error(`Signature validation failed: ${tx.simulation?.error}`);
   }
 
   // Verify all signatures collected
@@ -854,14 +869,30 @@ public final class ClientAuthEntries {
 
 In Python, re-simulate with `prepare()`, not `simulate()`. `simulate()` builds the transaction again from scratch, without the signed auth entries. The Go SDK has no `AssembledTransaction` or auth-entry signer, so the Go version simulates by hand and signs with its own `authorizeEntry` helper. In Java, `simulate()` also builds the transaction again from scratch, so the Java version re-simulates the signed transaction with `simulateTransaction`. Java's `ContractClient.invoke` also needs a source account that exists on the network, so the Java version passes the fee-payer's address.
 
+#### What the fee-payer checks before signing {#fee-payer-checks}
+
+The fee-payer's signature on the transaction authorizes whatever the transaction lets its source account authorize, and the fee-payer pays the resource fee its own simulation sets. The code of Step 2 refuses a transaction that:
+
+- holds anything other than one call to a contract function the fee-payer pays for, listed in `SPONSORED_CALLS`;
+- sets its own operation source account: the rebuilt operation runs with the fee-payer as its source;
+- carries an entry with source-account credentials: the fee-payer's signature on the envelope would authorize that entry for the fee-payer's account, for example a `transfer` of the fee-payer's own XLM;
+- carries an entry for the fee-payer's own address, which the fee-payer never signs.
+
+The fee-payer's simulation must run in Enforcing Mode. With an empty `auth` list, `simulateTransaction` defaults to Recording Mode, and assembling the transaction then adds the entries it recorded, including one that authorizes the call for the fee-payer's own account. After the simulation, the code refuses a resource fee above its limit.
+
+These checks don't limit how often a client calls. Each valid call costs the fee-payer a fee, and so does a transaction that passes simulation and then fails on the network. Authenticate your clients, and set a limit for each one.
+
 #### Step 2: Fee-payer rebuilds and submits
 
 This code is tested with `@stellar/stellar-sdk` v17. For the v17 XDR changes, see the [XDR migration guide](https://stellar.github.io/js-stellar-sdk/migration/xdr-migration/).
+
+The fee-payer rebuilds with an inclusion fee only. In the JavaScript SDK, `TransactionBuilder.build()` adds the Soroban data's resource fee to the `fee` it is given, and `clientTx.fee` already holds the client's resource fee: rebuilt with `fee: clientTx.fee`, a testnet transaction bid the resource fee twice, the second time as inclusion fee.
 
 <CodeGroup>
 
 ```typescript JavaScript
 import {
+  Address,
   Keypair,
   Networks,
   Operation,
@@ -876,6 +907,63 @@ const networkPassphrase = Networks.TESTNET;
 
 const server = new Server(rpcUrl);
 const feePayerKeypair = Keypair.fromSecret("S...");
+
+// The calls this fee-payer pays for (contract ID, function names), and the most
+// it pays in resource fees for one call, in stroops: set both for your service
+const SPONSORED_CALLS = new Map([["C...", ["transfer"]]]);
+const MAX_RESOURCE_FEE = 1_000_000n; // 0.1 XLM
+
+function checkClientTransaction(
+  clientTx: Transaction,
+): Operation.InvokeHostFunction {
+  const [op] = clientTx.operations;
+  if (clientTx.operations.length !== 1 || op.type !== "invokeHostFunction") {
+    throw new Error("Expected one invokeHostFunction operation");
+  }
+  const invokeOp = op as Operation.InvokeHostFunction;
+
+  // The rebuilt operation runs with the fee-payer as its source
+  if (invokeOp.source !== undefined) {
+    throw new Error("The operation must not set its own source account");
+  }
+
+  // Only the contract functions this service pays for
+  if (invokeOp.func.type !== "hostFunctionTypeInvokeContract") {
+    throw new Error("Only contract calls are sponsored");
+  }
+  const call = invokeOp.func.invokeContract;
+  const contractId = Address.fromScAddress(call.contractAddress).toString();
+  const functionName = call.functionName.toString();
+  if (!SPONSORED_CALLS.get(contractId)?.includes(functionName)) {
+    throw new Error(`Not sponsored: ${contractId} ${functionName}`);
+  }
+
+  for (const entry of invokeOp.auth ?? []) {
+    const credentials = entry.credentials;
+    let address: xdr.ScAddress;
+    switch (credentials.type) {
+      case "sorobanCredentialsAddress":
+        address = credentials.address.address;
+        break;
+      case "sorobanCredentialsAddressV2":
+        address = credentials.addressV2.address;
+        break;
+      case "sorobanCredentialsAddressWithDelegates":
+        address = credentials.addressWithDelegates.addressCredentials.address;
+        break;
+      default:
+        // Source-account credentials: the fee-payer's signature on the
+        // envelope would authorize this entry for the fee-payer's account
+        throw new Error(`Credentials not accepted: ${credentials.type}`);
+    }
+    if (
+      Address.fromScAddress(address).toString() === feePayerKeypair.publicKey()
+    ) {
+      throw new Error("An entry names the fee-payer's account");
+    }
+  }
+  return invokeOp;
+}
 
 async function submitWithSignedAuth(
   transactionXdr: string,
@@ -893,9 +981,9 @@ async function submitWithSignedAuth(
   }
 
   const sorobanData = txExt.value;
-  const invokeOp = clientTx.operations[0] as Operation.InvokeHostFunction;
 
-  // 🚨 SECURITY: Verify the transaction/operation source is not the fee-payer's account, and that the auth entries do not reference the fee-payer's account
+  // 🚨 SECURITY: refuse anything this fee-payer should not sign or pay for
+  const invokeOp = checkClientTransaction(clientTx);
 
   // Rebuild transaction with fee-payer as source
   const feePayerAccount = await server.getAccount(feePayerKeypair.publicKey());
@@ -916,15 +1004,26 @@ async function submitWithSignedAuth(
       Operation.invokeHostFunction({
         func: invokeOp.func,
         auth: invokeOp.auth || [],
-        source: invokeOp.source,
       }),
     )
     .build();
 
   // 📌 Simulate before submitting to catch errors without paying fees (Enforcing Mode)
-  const simResult = await server.simulateTransaction(rebuiltTx);
+  // 🚨 SECURITY: ask for Enforcing Mode. With an empty auth list the default is
+  // Recording Mode, and assembleTransaction would then add the fee-payer's own
+  // authorization to the transaction.
+  const simResult = await server.simulateTransaction(
+    rebuiltTx,
+    undefined,
+    "enforce",
+  );
   if (Api.isSimulationError(simResult)) {
     throw new Error(`Fee-payer simulation failed: ${simResult.error}`);
+  }
+  if (BigInt(simResult.minResourceFee) > MAX_RESOURCE_FEE) {
+    throw new Error(
+      `Resource fee ${simResult.minResourceFee} is above the limit`,
+    );
   }
 
   const assembledTx = assembleTransaction(rebuiltTx, simResult).build();
@@ -937,15 +1036,17 @@ async function submitWithSignedAuth(
 
 ```python Python
 from stellar_sdk import (
+    Address,
     Keypair,
     Network,
     SorobanServer,
+    Transaction,
     TransactionBuilder,
     TransactionEnvelope,
     xdr,
 )
 from stellar_sdk.operation import InvokeHostFunction
-from stellar_sdk.soroban_rpc import SendTransactionResponse
+from stellar_sdk.soroban_rpc import AuthMode, SendTransactionResponse
 
 rpc_url = "https://soroban-testnet.stellar.org"
 network_passphrase = Network.TESTNET_NETWORK_PASSPHRASE
@@ -953,9 +1054,51 @@ network_passphrase = Network.TESTNET_NETWORK_PASSPHRASE
 server = SorobanServer(rpc_url)
 fee_payer_keypair = Keypair.from_secret("S...")
 
+# The calls this fee-payer pays for (contract ID, function names), and the most
+# it pays in resource fees for one call, in stroops: set both for your service
+SPONSORED_CALLS = {"C...": ["transfer"]}
+MAX_RESOURCE_FEE = 1_000_000
+
+
+def check_client_transaction(client_tx: Transaction) -> InvokeHostFunction:
+    if len(client_tx.operations) != 1 or not isinstance(
+        client_tx.operations[0], InvokeHostFunction
+    ):
+        raise ValueError("Expected one InvokeHostFunction operation")
+    invoke_op = client_tx.operations[0]
+
+    # The rebuilt operation runs with the fee-payer as its source
+    if invoke_op.source is not None:
+        raise ValueError("The operation must not set its own source account")
+
+    # Only the contract functions this service pays for
+    call = invoke_op.host_function.invoke_contract
+    if call is None:
+        raise ValueError("Only contract calls are sponsored")
+    contract_id = Address.from_xdr_sc_address(call.contract_address).address
+    function_name = call.function_name.sc_symbol.decode()
+    if function_name not in SPONSORED_CALLS.get(contract_id, []):
+        raise ValueError(f"Not sponsored: {contract_id} {function_name}")
+
+    for entry in invoke_op.auth:
+        credentials = entry.credentials
+        if credentials.address is not None:
+            address = credentials.address.address
+        elif credentials.address_v2 is not None:
+            address = credentials.address_v2.address
+        elif credentials.address_with_delegates is not None:
+            address = credentials.address_with_delegates.address_credentials.address
+        else:
+            # Source-account credentials: the fee-payer's signature on the
+            # envelope would authorize this entry for the fee-payer's account
+            raise ValueError(f"Credentials not accepted: {credentials.type.name}")
+        if Address.from_xdr_sc_address(address).address == fee_payer_keypair.public_key:
+            raise ValueError("An entry names the fee-payer's account")
+    return invoke_op
+
 
 def submit_with_signed_auth(transaction_xdr: str) -> SendTransactionResponse:
-    # Parse client's transaction to extract operation and Soroban data
+    # Parse the client's transaction
     tx_envelope = xdr.TransactionEnvelope.from_xdr(transaction_xdr)
     if tx_envelope.type != xdr.EnvelopeType.ENVELOPE_TYPE_TX:
         raise ValueError("Expected a v1 transaction envelope")
@@ -963,16 +1106,9 @@ def submit_with_signed_auth(transaction_xdr: str) -> SendTransactionResponse:
     client_tx = TransactionEnvelope.from_xdr_object(
         tx_envelope, network_passphrase
     ).transaction
-    soroban_data = client_tx.soroban_data
-    if soroban_data is None:
-        raise ValueError("Missing Soroban data")
 
-    invoke_op = client_tx.operations[0]
-    if not isinstance(invoke_op, InvokeHostFunction):
-        raise ValueError("Expected an InvokeHostFunction operation")
-
-    # 🚨 SECURITY: Verify the transaction/operation source is not the fee-payer's
-    # account, and that the auth entries do not reference the fee-payer's account
+    # 🚨 SECURITY: refuse anything this fee-payer should not sign or pay for
+    invoke_op = check_client_transaction(client_tx)
 
     # Rebuild transaction with fee-payer as source
     fee_payer_account = server.load_account(fee_payer_keypair.public_key)
@@ -988,23 +1124,24 @@ def submit_with_signed_auth(transaction_xdr: str) -> SendTransactionResponse:
             network_passphrase=network_passphrase,
             base_fee=fee,
         )
-        .set_soroban_data(soroban_data)
         .set_timeout(30)
         .append_operation(
             InvokeHostFunction(
                 host_function=invoke_op.host_function,
                 auth=invoke_op.auth or [],
-                source=invoke_op.source,
             )
         )
         .build()
     )
 
     # 📌 Simulate before submitting to catch errors without paying fees
-    # (Enforcing Mode)
-    sim_result = server.simulate_transaction(rebuilt_tx)
+    # 🚨 SECURITY: always ask for Enforcing Mode. With an empty auth list, the
+    # default is Recording Mode, which would add the fee-payer's authorization.
+    sim_result = server.simulate_transaction(rebuilt_tx, auth_mode=AuthMode.ENFORCE)
     if sim_result.error:
         raise RuntimeError(f"Fee-payer simulation failed: {sim_result.error}")
+    if sim_result.min_resource_fee > MAX_RESOURCE_FEE:
+        raise RuntimeError(f"Resource fee {sim_result.min_resource_fee} is above the limit")
 
     # Apply the simulation's footprint and resource fee
     assembled_tx = server.prepare_transaction(rebuilt_tx, sim_result)
@@ -1022,6 +1159,7 @@ import (
   "context"
   "errors"
   "fmt"
+  "slices"
 
   "github.com/stellar/go-stellar-sdk/keypair"
   "github.com/stellar/go-stellar-sdk/network"
@@ -1038,13 +1176,72 @@ const networkPassphrase = network.TestNetworkPassphrase
 var server = client.NewClient(rpcURL, nil)
 var feePayerKeypair = keypair.MustParseFull("S...")
 
+// The calls this fee-payer pays for (contract ID, function names), and the most
+// it pays in resource fees for one call, in stroops: set both for your service
+var sponsoredCalls = map[string][]string{"C...": {"transfer"}}
+
+const maxResourceFee = 1_000_000
+
+func checkClientTransaction(clientTx *txnbuild.Transaction) (*txnbuild.InvokeHostFunction, error) {
+  operations := clientTx.Operations()
+  if len(operations) != 1 {
+    return nil, errors.New("expected one operation")
+  }
+  invokeOp, ok := operations[0].(*txnbuild.InvokeHostFunction)
+  if !ok {
+    return nil, errors.New("expected an InvokeHostFunction operation")
+  }
+
+  // The rebuilt operation runs with the fee-payer as its source
+  if invokeOp.SourceAccount != "" {
+    return nil, errors.New("the operation must not set its own source account")
+  }
+
+  // Only the contract functions this service pays for
+  if invokeOp.HostFunction.Type != xdr.HostFunctionTypeHostFunctionTypeInvokeContract {
+    return nil, errors.New("only contract calls are sponsored")
+  }
+  call := invokeOp.HostFunction.InvokeContract
+  contractID, err := call.ContractAddress.String()
+  if err != nil {
+    return nil, err
+  }
+  if !slices.Contains(sponsoredCalls[contractID], string(call.FunctionName)) {
+    return nil, fmt.Errorf("not sponsored: %s %s", contractID, call.FunctionName)
+  }
+
+  for _, entry := range invokeOp.Auth {
+    var address xdr.ScAddress
+    switch entry.Credentials.Type {
+    case xdr.SorobanCredentialsTypeSorobanCredentialsAddress:
+      address = entry.Credentials.Address.Address
+    case xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2:
+      address = entry.Credentials.AddressV2.Address
+    case xdr.SorobanCredentialsTypeSorobanCredentialsAddressWithDelegates:
+      address = entry.Credentials.AddressWithDelegates.AddressCredentials.Address
+    default:
+      // Source-account credentials: the fee-payer's signature on the envelope
+      // would authorize this entry for the fee-payer's account
+      return nil, fmt.Errorf("credentials not accepted: %s", entry.Credentials.Type)
+    }
+    name, err := address.String()
+    if err != nil {
+      return nil, err
+    }
+    if name == feePayerKeypair.Address() {
+      return nil, errors.New("an entry names the fee-payer's account")
+    }
+  }
+  return invokeOp, nil
+}
+
 func submitWithSignedAuth(
   ctx context.Context,
   transactionXDR string,
 ) (protocol.SendTransactionResponse, error) {
   var none protocol.SendTransactionResponse
 
-  // Parse client's transaction to extract operation and Soroban data
+  // Parse client's transaction to extract the operation
   parsed, err := txnbuild.TransactionFromXDR(transactionXDR)
   if err != nil {
     return none, err
@@ -1053,21 +1250,12 @@ func submitWithSignedAuth(
   if !ok {
     return none, errors.New("expected a v1 transaction envelope")
   }
-  operations := clientTx.Operations()
-  if len(operations) != 1 {
-    return none, errors.New("expected one operation")
-  }
-  invokeOp, ok := operations[0].(*txnbuild.InvokeHostFunction)
-  if !ok {
-    return none, errors.New("expected an InvokeHostFunction operation")
-  }
-  // The parsed operation carries the transaction's Soroban data in Ext
-  if invokeOp.Ext.SorobanData == nil {
-    return none, errors.New("missing Soroban data")
-  }
 
-  // 🚨 SECURITY: Verify the transaction/operation source is not the fee-payer's
-  // account, and that the auth entries do not reference the fee-payer's account
+  // 🚨 SECURITY: refuse anything this fee-payer should not sign or pay for
+  invokeOp, err := checkClientTransaction(clientTx)
+  if err != nil {
+    return none, err
+  }
 
   // Rebuild transaction with fee-payer as source
   feePayerAccount, err := server.LoadAccount(ctx, feePayerKeypair.Address())
@@ -1087,6 +1275,8 @@ func submitWithSignedAuth(
   // 📌 prepareTransaction simulates before submitting to catch errors without
   // paying fees (Enforcing Mode), then applies the simulation's footprint and
   // resource fee. It keeps the client's signed auth entries.
+  // 🚨 SECURITY: always ask for Enforcing Mode. With an empty auth list, the
+  // default is Recording Mode, which would add the fee-payer's authorization.
   assembledTx, err := prepareTransaction(ctx, txnbuild.TransactionParams{
     SourceAccount:        feePayerAccount,
     IncrementSequenceNum: true,
@@ -1094,15 +1284,17 @@ func submitWithSignedAuth(
     Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(30)},
     Operations: []txnbuild.Operation{
       &txnbuild.InvokeHostFunction{
-        HostFunction:  invokeOp.HostFunction,
-        Auth:          invokeOp.Auth,
-        SourceAccount: invokeOp.SourceAccount,
-        Ext:           invokeOp.Ext,
+        HostFunction: invokeOp.HostFunction,
+        Auth:         invokeOp.Auth,
       },
     },
-  })
+  }, protocol.AuthModeEnforce)
   if err != nil {
     return none, err
+  }
+
+  if assembledTx.ToXDR().V1.Tx.Ext.SorobanData.ResourceFee > maxResourceFee {
+    return none, errors.New("the resource fee is above the limit")
   }
 
   // Fee-payer signs and submits
@@ -1119,7 +1311,11 @@ func submitWithSignedAuth(
 ```
 
 ```java Java
+import java.util.List;
+import java.util.Map;
+
 import org.stellar.sdk.AbstractTransaction;
+import org.stellar.sdk.Address;
 import org.stellar.sdk.KeyPair;
 import org.stellar.sdk.Network;
 import org.stellar.sdk.SorobanServer;
@@ -1127,9 +1323,13 @@ import org.stellar.sdk.Transaction;
 import org.stellar.sdk.TransactionBuilder;
 import org.stellar.sdk.TransactionBuilderAccount;
 import org.stellar.sdk.operations.InvokeHostFunctionOperation;
+import org.stellar.sdk.requests.sorobanrpc.SimulateTransactionRequest;
 import org.stellar.sdk.responses.sorobanrpc.SendTransactionResponse;
 import org.stellar.sdk.responses.sorobanrpc.SimulateTransactionResponse;
-import org.stellar.sdk.xdr.SorobanTransactionData;
+import org.stellar.sdk.xdr.InvokeContractArgs;
+import org.stellar.sdk.xdr.SCAddress;
+import org.stellar.sdk.xdr.SorobanAuthorizationEntry;
+import org.stellar.sdk.xdr.SorobanCredentials;
 
 public final class FeePayer {
   private static final String rpcUrl = "https://soroban-testnet.stellar.org";
@@ -1138,26 +1338,69 @@ public final class FeePayer {
   private static final SorobanServer server = new SorobanServer(rpcUrl);
   private static final KeyPair feePayerKeypair = KeyPair.fromSecretSeed("S...");
 
+  // The calls this fee-payer pays for (contract ID, function names), and the most
+  // it pays in resource fees for one call, in stroops: set both for your service
+  private static final Map<String, List<String>> SPONSORED_CALLS = Map.of("C...", List.of("transfer"));
+  private static final long MAX_RESOURCE_FEE = 1_000_000L;
+
+  static InvokeHostFunctionOperation checkClientTransaction(Transaction clientTx) {
+    if (clientTx.getOperations().length != 1
+        || !(clientTx.getOperations()[0] instanceof InvokeHostFunctionOperation)) {
+      throw new IllegalArgumentException("Expected one InvokeHostFunction operation");
+    }
+    InvokeHostFunctionOperation invokeOp = (InvokeHostFunctionOperation) clientTx.getOperations()[0];
+
+    // The rebuilt operation runs with the fee-payer as its source
+    if (invokeOp.getSourceAccount() != null) {
+      throw new IllegalArgumentException("The operation must not set its own source account");
+    }
+
+    // Only the contract functions this service pays for
+    InvokeContractArgs call = invokeOp.getHostFunction().getInvokeContract();
+    if (call == null) {
+      throw new IllegalArgumentException("Only contract calls are sponsored");
+    }
+    String contractId = Address.fromSCAddress(call.getContractAddress()).toString();
+    String functionName = call.getFunctionName().getSCSymbol().toString();
+    if (!SPONSORED_CALLS.getOrDefault(contractId, List.of()).contains(functionName)) {
+      throw new IllegalArgumentException("Not sponsored: " + contractId + " " + functionName);
+    }
+
+    for (SorobanAuthorizationEntry entry : invokeOp.getAuth()) {
+      SorobanCredentials credentials = entry.getCredentials();
+      SCAddress address;
+      switch (credentials.getDiscriminant()) {
+        case SOROBAN_CREDENTIALS_ADDRESS:
+          address = credentials.getAddress().getAddress();
+          break;
+        case SOROBAN_CREDENTIALS_ADDRESS_V2:
+          address = credentials.getAddressV2().getAddress();
+          break;
+        case SOROBAN_CREDENTIALS_ADDRESS_WITH_DELEGATES:
+          address = credentials.getAddressWithDelegates().getAddressCredentials().getAddress();
+          break;
+        default:
+          // Source-account credentials: the fee-payer's signature on the envelope
+          // would authorize this entry for the fee-payer's account
+          throw new IllegalArgumentException("Credentials not accepted: " + credentials.getDiscriminant());
+      }
+      if (Address.fromSCAddress(address).toString().equals(feePayerKeypair.getAccountId())) {
+        throw new IllegalArgumentException("An entry names the fee-payer's account");
+      }
+    }
+    return invokeOp;
+  }
+
   static SendTransactionResponse submitWithSignedAuth(String transactionXdr) {
-    // Parse client's transaction to extract operation and Soroban data
+    // Parse client's transaction to extract the operation
     AbstractTransaction parsed = AbstractTransaction.fromEnvelopeXdr(transactionXdr, network);
     if (!(parsed instanceof Transaction)) {
       throw new IllegalArgumentException("Expected a v1 transaction envelope");
     }
     Transaction clientTx = (Transaction) parsed;
 
-    SorobanTransactionData sorobanData = clientTx.getSorobanData();
-    if (sorobanData == null) {
-      throw new IllegalArgumentException("Missing Soroban data");
-    }
-
-    if (!(clientTx.getOperations()[0] instanceof InvokeHostFunctionOperation)) {
-      throw new IllegalArgumentException("Expected an InvokeHostFunction operation");
-    }
-    InvokeHostFunctionOperation invokeOp = (InvokeHostFunctionOperation) clientTx.getOperations()[0];
-
-    // 🚨 SECURITY: Verify the transaction/operation source is not the fee-payer's
-    // account, and that the auth entries do not reference the fee-payer's account
+    // 🚨 SECURITY: refuse anything this fee-payer should not sign or pay for
+    InvokeHostFunctionOperation invokeOp = checkClientTransaction(clientTx);
 
     // Rebuild transaction with fee-payer as source
     TransactionBuilderAccount feePayerAccount = server.getAccount(feePayerKeypair.getAccountId());
@@ -1169,20 +1412,26 @@ public final class FeePayer {
 
     Transaction rebuiltTx = new TransactionBuilder(feePayerAccount, network)
       .setBaseFee(fee)
-      .setSorobanData(sorobanData)
       .setTimeout(30)
       .addOperation(
         InvokeHostFunctionOperation.builder()
           .hostFunction(invokeOp.getHostFunction())
           .auth(invokeOp.getAuth())
-          .sourceAccount(invokeOp.getSourceAccount())
           .build())
       .build();
 
     // 📌 Simulate before submitting to catch errors without paying fees (Enforcing Mode)
-    SimulateTransactionResponse simResult = server.simulateTransaction(rebuiltTx);
+    // 🚨 SECURITY: always ask for Enforcing Mode. With an empty auth list, the
+    // default is Recording Mode, which would add the fee-payer's authorization.
+    SimulateTransactionResponse simResult =
+        server.simulateTransaction(rebuiltTx, null, SimulateTransactionRequest.AuthMode.ENFORCE);
     if (simResult.getError() != null) {
       throw new IllegalStateException("Fee-payer simulation failed: " + simResult.getError());
+    }
+
+    if (simResult.getMinResourceFee() > MAX_RESOURCE_FEE) {
+      throw new IllegalStateException(
+          "Resource fee " + simResult.getMinResourceFee() + " is above the limit");
     }
 
     // Apply the simulation's footprint and resource fee
@@ -1197,6 +1446,17 @@ public final class FeePayer {
 
 </CodeGroup>
 
+`sendTransaction` returns right away, with a status such as `PENDING`, before the transaction is in a ledger. [Submit a transaction to Stellar RPC](/docs/build/guides/transactions/submit-transaction-wait) shows how to wait for the result.
+
+### Withdraw a signed entry {#withdraw-a-signed-entry}
+
+A signed entry can be used by anyone who holds it until it expires, so a short expiration is the main protection. To withdraw an entry sooner, the signer uses its nonce first: they sign another entry with the same nonce, for a call that checks their authorization and changes nothing, such as a token `transfer` of 0 to themselves. The withdrawn entry then fails with `Error(Auth, ExistingValue)`, "nonce already exists for address".
+
+- This is a race. If the first entry is submitted before yours, it takes effect.
+- Your transaction must succeed. A failed transaction doesn't use up the nonce, so check its result.
+- The new entry needs address credentials, since source-account credentials have no nonce. Simulate it [from another source account](#simulate-from-another-source-account), and set its nonce before signing.
+- Give the new entry an expiration ledger no earlier than the withdrawn entry's. The host can forget a nonce after that ledger, and an entry that is still valid would then pass again.
+
 ### Key characteristics {#key-characteristics-1}
 
 - **Sequence number**: Consumed from the fee-payer account
@@ -1205,7 +1465,7 @@ public final class FeePayer {
 - **Flexibility**: Works with both G-accounts and C-accounts (contract accounts)
 - **Use case**: Sponsored transactions, relayed transactions, smart wallets, multi-party authorization, fine-grained authorization control
 
-### C-account (smart wallet) authorization
+### C-account (smart wallet) authorization {#c-account-smart-wallet-authorization}
 
 C-accounts (contract accounts starting with `C`) cannot sign transaction envelopes—they can **only** authorize via auth entries. This is because C-accounts don't have traditional keypairs; their authorization logic is defined by the contract code itself (e.g., a smart wallet contract that verifies passkey signatures).
 
@@ -1298,9 +1558,9 @@ signedTransaction.sign(keypair);
 
 </CodeGroup>
 
-**Using Varial for C-accounts (browser/wallet)**
+**Using Varial for G-accounts (browser/wallet)**
 
-Wallet interfaces like [Varial](../freighter/sign-auth-entries) provide `signAuthEntry` for C-accounts (smart wallets) where the signing logic is defined by the contract.
+[Varial](/docs/build/guides/freighter/sign-auth-entries)'s `signAuthEntry` signs the SHA-256 hash of the preimage with the key of the G-account that is selected in the wallet. If the preimage contains an address, Varial refuses to sign for any address other than the selected account, so it can't sign such an entry for a C-account (smart wallet).
 
 ```typescript
 import varialSdk from "@stellar/varial-sdk";
@@ -1374,11 +1634,12 @@ A common pattern in payment protocols is for a fee-payer to submit transactions 
 
 1. **Client** builds a transaction and simulates it (Recording Mode)
 2. **Client** signs the auth entries (authorizing the payment)
-3. **Client** optionally re-simulates (Enforcing Mode) to validate signatures
+3. **Client** re-simulates (Enforcing Mode) to validate signatures. This step is optional in this flow because the fee-payer re-simulates in step 7.
 4. **Client** sends the signed auth entries to the fee-payer service
-5. **Fee-payer** rebuilds the transaction with its own G-account as source
-6. **Fee-payer** re-simulates (Enforcing Mode) to get accurate resource estimates and validate signatures
-7. **Fee-payer** signs the transaction envelope and submits
+5. **Fee-payer** checks what it is about to sign and pay for ([What the fee-payer checks before signing](#fee-payer-checks))
+6. **Fee-payer** rebuilds the transaction with its own G-account as source
+7. **Fee-payer** re-simulates (Enforcing Mode) to get accurate resource estimates and validate signatures
+8. **Fee-payer** signs the transaction envelope and submits
 
 This allows the fee-payer to sponsor fees while the client retains exclusive control over authorizing their funds.
 
@@ -1392,7 +1653,7 @@ More info on fee bump transactions can be found in the [Fee-bump transactions](.
 
 - **Using Horizon URLs**: Soroban signing requires Soroban RPC, not Horizon. Refer to [Soroban RPC Providers](../../../data/apis/rpc/providers) for the correct URL to use.
 - **Forgetting to assemble**: Fee-payer flows must `assembleTransaction` after simulation to apply footprint + resource fees.
-- **Missing auth on rebuilt ops**: When rebuilding, include `sorobanData` in the `invokeHostFunction` operation.
+- **Missing auth on rebuilt ops**: When rebuilding, include the signed `auth` entries in the `invokeHostFunction` operation. The `sorobanData` belongs to the transaction, so set it on the transaction builder (the Go SDK takes it in the operation's `Ext` field).
 - **Wrong signer**: C-accounts cannot sign envelopes, only auth entries.
 - **Stale auth expiration**: Keep `signatureExpirationLedger` short and aligned with expected submission time.
 
