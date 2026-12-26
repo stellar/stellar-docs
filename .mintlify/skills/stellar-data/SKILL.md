@@ -3,7 +3,7 @@ name: stellar-data
 description: Querying Stellar chain data via Stellar RPC (preferred) and Horizon (legacy). Covers RPC JSON-RPC methods, Horizon REST endpoints, streaming, pagination, historical queries, Hubble/Galexie for deep history, and the RPC/Horizon migration story. Use when reading balances, transactions, operations, ledgers, contract events, or building any indexer/analytics workflow.
 user-invocable: true
 argument-hint: "[data task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/d6062d6b9c151625dbe1d8adfca863cf76939b64/skills
 ---
 
 # Stellar Data: RPC + Horizon
@@ -217,10 +217,10 @@ const account = await rpc.getAccount(publicKey);
 ### Transaction Submission
 
 ```typescript
-// Horizon (for classic transactions)
+// Horizon (legacy apps)
 const result = await horizonServer.submitTransaction(tx);
 
-// RPC (for smart contract transactions)
+// RPC (preferred; classic and smart contract transactions)
 const response = await rpc.sendTransaction(tx); // branch on response.status (see Send Transaction)
 const result = await rpc.pollTransaction(response.hash);
 ```
@@ -278,7 +278,7 @@ LIMIT 100
 ### Galexie
 
 Self-hosted data pipeline for processing Stellar ledger data:
-- https://github.com/stellar/galexie
+- https://github.com/stellar/stellar-galexie
 
 ### Data Lake
 

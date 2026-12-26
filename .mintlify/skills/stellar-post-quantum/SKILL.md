@@ -3,7 +3,7 @@ name: stellar-post-quantum
 description: Post-quantum (quantum-resistant) signatures on Stellar. Entry point with the Quantum Preparedness Plan status (what works for C contract accounts today, what waits for G classic accounts), the CAP-87 ML-DSA host functions, and the pitfalls that make an ML-DSA signer bypassable, routing to contract-accounts.md (ML-DSA signers on OpenZeppelin smart accounts and in a custom __check_auth, tests, upgrading a deployed account, Crossmint, Nido, Manatee) and client-signing.md (key generation, signing auth entries, re-simulation, key custody, context strings). Use when making a Stellar wallet, smart account, exchange, custodian or issuer quantum-safe, adding ML-DSA (FIPS 204, Dilithium) signers, calling ml_dsa_65_verify or verify_sig_ml_dsa_*, or asking whether Stellar or G addresses are quantum safe, about Protocol 30 (CAP-87), or about the Stage 2 upgrade for classic accounts.
 user-invocable: true
 argument-hint: "[post-quantum task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/d6062d6b9c151625dbe1d8adfca863cf76939b64/skills
 ---
 
 # Post-Quantum Signatures on Stellar

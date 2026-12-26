@@ -3,7 +3,7 @@ name: stellar-agentic-payments
 description: Agentic and machine-to-machine payments on Stellar. Covers x402 (HTTP 402 paid APIs through a facilitator, fee-sponsored clients; the guide configures OZ Channels) and MPP (Machine Payments Protocol) in both Charge mode (per-request SAC) and Session mode (channel-backed off-chain commits, high-frequency; formerly called Channel mode). Defaults to USDC (SEP-41 SAC) on `stellar:testnet`/`stellar:pubnet` (CAIP-2). Use when selling a paid API to AI agents, building an x402 client, or designing a payment-channel architecture for high-frequency agent traffic.
 user-invocable: true
 argument-hint: "[payment task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/d6062d6b9c151625dbe1d8adfca863cf76939b64/skills
 ---
 
 # Agentic Payments: x402 + MPP
@@ -459,7 +459,7 @@ First complete the [shared testnet setup in SKILL.md](#testnet-setup-shared) —
 
 ### Optional: setup.js to automate the shared setup
 
-Drop this in your project and run once. It generates keys, friendbots, and adds USDC trustlines (the shared setup steps 1–3), then writes a starter `.env` so you only need to do the two manual web steps afterward.
+Drop this in your project and run once. It generates keys, friendbots, and adds USDC trustlines (the shared setup steps 1–3), then writes a starter `.env` so you only need to do the two manual web steps afterward. If a `.env` already exists, the final write fails and leaves it unchanged, and the new keys are lost. Move that file aside before you run the script.
 
 ```js
 // setup.js
@@ -493,7 +493,7 @@ await Promise.all([addTrustline(recipient), addTrustline(payer)]);
 await fs.writeFile(".env", `STELLAR_RECIPIENT=${recipient.publicKey()}
 STELLAR_SECRET_KEY=${payer.secret()}
 OZ_API_KEY=
-`);
+`, { flag: "wx" }); // fail instead of overwriting an existing .env
 
 console.log(`Fund payer with USDC: https://faucet.circle.com  →  ${payer.publicKey()}`);
 console.log(`Get OZ key:          https://channels.openzeppelin.com/testnet/gen  →  paste into OZ_API_KEY`);
