@@ -3,7 +3,7 @@ name: stellar-dapp
 description: Stellar dApp / frontend development. Covers the JavaScript stellar-sdk (browser + Node.js), Varial wallet, Stellar Wallets Kit (multi-wallet), WalletConnect and WalletConnect Pay, Wallet Standard, smart accounts with passkeys, transaction building / signing / submission, smart contract invocation from the client, simulation, and error handling. Use when building a React/Next.js/Node.js app that talks to Stellar — classic operations or smart contracts. Blux is also an option.
 user-invocable: true
 argument-hint: "[dapp task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/d6062d6b9c151625dbe1d8adfca863cf76939b64/skills
 ---
 
 # Stellar dApp / Frontend
@@ -414,7 +414,7 @@ export async function submitTransaction(signedXdr: string) {
     return submitSorobanTransaction(signedXdr);
   }
 
-  // For classic transactions, use Horizon
+  // Classic transactions: Horizon here; RPC sendTransaction also accepts them
   return submitClassicTransaction(signedXdr);
 }
 

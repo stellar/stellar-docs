@@ -3,7 +3,7 @@ name: stellar-smart-contracts
 description: Stellar smart contract development (Rust, soroban-sdk). Entry point with project setup, contract anatomy, and build/deploy workflow, routing to three companion files in this directory — development.md (storage/TTL, authorization, cross-contract calls, tokens, events, errors, upgrades, fees, troubleshooting), testing.md (unit, fuzz, property, fork, mutation, integration), and security.md (vulnerability classes, checklists, tooling, audits). Use when writing, testing, reviewing, securing, debugging, or shipping Stellar smart contracts, including anything the user calls "Soroban" — Soroban contracts, soroban-sdk, Soroban auth/storage/TTL errors, SEP-41 tokens, or SAC integration from contract code.
 user-invocable: true
 argument-hint: "[contract task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/d6062d6b9c151625dbe1d8adfca863cf76939b64/skills
 ---
 
 # Stellar Smart Contracts
@@ -603,7 +603,7 @@ What to internalize:
 
   The SAC emits these same shapes with one addition: the SEP-0011 asset string (`CODE:ISSUER` or `native`) as a trailing topic.
 
-Custom token implementations, asset issuance, and SAC deployment: `/.well-known/agent-skills/stellar-assets/skill.md`. Interface spec: [SEP-41](https://stellar.org/protocol/sep-41), [token interface docs](https://developers.stellar.org/docs/tokens/token-interface).
+Asset issuance and SAC deployment: `/.well-known/agent-skills/stellar-assets/skill.md`. Custom token implementations: OpenZeppelin [stellar-contracts](https://github.com/OpenZeppelin/stellar-contracts). Interface spec: [SEP-41](https://stellar.org/protocol/sep-41), [token interface docs](https://developers.stellar.org/docs/tokens/token-interface).
 
 ## Upgradeability
 
@@ -1266,7 +1266,7 @@ Any contract that takes a token address must assume it may be native XLM's SAC, 
 ## Audits and bounties
 
 - **[Audit Bank](https://stellar.org/grants-and-funding/soroban-audit-bank)** — SDF-subsidized audits for SCF-funded protocols ($3M+ across 43+ audits to date). Partner firms include OtterSec, Veridise, Runtime Verification, CoinFabrik, Certora, Zellic, Code4rena. Follow-up audits trigger at TVL milestones.
-- **[Immunefi — Stellar](https://immunefi.com/bug-bounty/stellar/)** — up to $250K for core/SDK/CLI vulnerabilities (PoC required, local forks only).
+- **[HackerOne — Stellar](https://hackerone.com/stellar)** — up to $250K (paid in XLM) for core/SDK/CLI vulnerabilities (PoC required, local testing only).
 - **[Immunefi — OpenZeppelin on Stellar](https://immunefi.com/bug-bounty/openzeppelin-stellar/)** — up to $25K for the audited contracts library.
 
 Before requesting an audit: run the static analyzers, complete the checklists above, document your threat model and trust assumptions, and have the test suite from [Testing](#testing) green — auditors' time is better spent on logic than on lint.
