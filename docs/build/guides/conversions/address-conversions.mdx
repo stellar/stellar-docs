@@ -3,7 +3,7 @@ title: Convert an address to other types
 description: Convert an address to other types
 ---
 
-The `Address` is an opaque type that represents either a 'default' externally owned account on the Stellar network, or a contract (that may also provide logic for custom externally owned accounts, see [authorization docs](../../../learn/fundamentals/contract-development/authorization#account-abstraction) for details). For the smart contracts it normally doesn't matter which kind of `Address` is used. However, in some contexts it's useful to convert `Address` to/from different data types, such as string or XDR. The conversions have distinctly different purpose depending on whether they happen in the smart contract itself, or in the client code.
+The `Address` is an opaque type that represents either a Stellar account, or a contract (that may also act as a contract account with its own authentication logic, see [authorization docs](/docs/learn/fundamentals/contract-development/authorization#account-abstraction) for details). For the smart contracts it normally doesn't matter which kind of `Address` is used. However, in some contexts it's useful to convert `Address` to/from different data types, such as string, XDR, or its [raw 32 bytes](#raw-32-byte-form). The conversions have distinctly different purpose depending on whether they happen in the smart contract itself, or in the client code.
 
 ## String conversions
 
@@ -238,7 +238,7 @@ Smart contracts don't need to explicitly interact with the XDR types, as all the
 
 Note, that XDR conversions are an advanced feature and are not necessary for most Stellar smart contracts.
 
-Deserializing XDR bytes back into a contract type can fail in two ways. If the bytes hold valid XDR for a value of a different type, the conversion returns an error that the contract can handle. If the bytes are not valid XDR for any value at all, the conversion panics, and the SDK offers no in-contract recovery for that case. Contracts that receive XDR bytes from untrusted sources, such as a custom authentication scheme, should handle the error case and validate the input before relying on it: prefer typed arguments such as `Address` where possible, or verify the byte format in the client that submits the transaction.
+Deserializing XDR bytes back into a contract type can fail in two ways. If the bytes hold valid XDR for a value of a different type, the conversion returns an error that the contract can handle. If the bytes are not valid XDR for any value at all, or hold the address of a claimable balance or a liquidity pool, which a contract cannot hold as a value, the conversion panics, and the SDK offers no in-contract recovery for that case. Contracts that receive XDR bytes from untrusted sources, such as a custom authentication scheme, should handle the error case and validate the input before relying on it: prefer typed arguments such as `Address` where possible, or verify the byte format in the client that submits the transaction.
 
 ```rust
 use soroban_sdk::{
@@ -254,3 +254,171 @@ pub fn address_from_xdr_bytes(env: Env, bytes: Bytes) -> Result<Address, Convers
     Address::from_xdr(&env, &bytes)
 }
 ```
+
+## Raw 32-byte form {#raw-32-byte-form}
+
+An account address holds a 32-byte Ed25519 public key, and a contract address holds a 32-byte hash, the contract's ID. The 32 bytes do not say which kind of address they come from: the same bytes read as an account's key and as a contract's hash give two different addresses.
+
+### Raw 32-Byte Form in Smart Contracts
+
+`Address::to_payload` returns the 32 bytes of an address in an `AddressPayload`, an enum whose variant names the kind: `AccountIdPublicKeyEd25519` for an account and `ContractIdHash` for a contract, each holding a `BytesN<32>`. `Address::from_payload` builds the address back from an `AddressPayload`. Both functions exist only when the SDK's `hazmat-address` feature is on: add `"hazmat-address"` to the `features` list of `soroban-sdk` in the contract's `Cargo.toml`.
+
+`to_payload` returns an `Option`, which is `None` for an address of a type that your version of the SDK does not know, such as a type a later protocol adds.
+
+<Warning>
+
+For an account, the 32 bytes are the account's master key, which may or may not be a signer of the account, depending on how the account is configured. Do not verify an Ed25519 signature against this key as a way to authenticate the account. To check that an address approved a call, call `require_auth` on the `Address`.
+
+</Warning>
+
+A contract that stores an address in its raw form should store the kind with the bytes, so that it can build the same address again: an enum with one variant per kind does that.
+
+```rust
+// Needs the soroban-sdk feature "hazmat-address".
+use soroban_sdk::{address_payload::AddressPayload, contracttype, Address, BytesN, Env};
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RawAddress {
+    Account(BytesN<32>),
+    Contract(BytesN<32>),
+}
+
+pub fn address_to_raw(address: &Address) -> Option<RawAddress> {
+    match address.to_payload()? {
+        AddressPayload::AccountIdPublicKeyEd25519(key) => Some(RawAddress::Account(key)),
+        AddressPayload::ContractIdHash(hash) => Some(RawAddress::Contract(hash)),
+    }
+}
+
+pub fn raw_to_address(env: &Env, raw: RawAddress) -> Address {
+    let payload = match raw {
+        RawAddress::Account(key) => AddressPayload::AccountIdPublicKeyEd25519(key),
+        RawAddress::Contract(hash) => AddressPayload::ContractIdHash(hash),
+    };
+    Address::from_payload(env, payload)
+}
+```
+
+When a contract receives only the 32 bytes, from a client or from another chain, nothing in them says which kind they are: the function that receives them has to know it, for example because it takes only an account's key. Bytes that come from another chain may also be an address of that chain in a 32-byte format, which is not a Stellar key or hash. In client code, [Bytes to Address](/docs/build/guides/conversions/bytes-conversions#bytes-to-address) builds an account or a contract address from 32 bytes; in a contract, build it with `Address::from_payload`, as above.
+
+### Raw 32-Byte Form in Client SDKs
+
+A contract ID written in hex is the contract's 32-byte hash, the same bytes its `C...` address encodes. Each SDK builds a contract address or an account address from the 32 bytes, and returns the 32 bytes of an address:
+
+- JavaScript: `Address.contract` and `Address.account` build the address, and `toBuffer` returns the bytes as a `Uint8Array`. Wrap it in `Buffer.from` before converting it to hex: a `Uint8Array`'s own `toString` prints the bytes as a list of numbers.
+- Python: `Address.from_raw_contract` and `Address.from_raw_account` build the address, and the `key` attribute holds the bytes.
+- Go: `strkey.Encode` builds the address from a version byte and the bytes, and `strkey.Decode` returns the bytes for the version byte you expect.
+- Java: `Address.fromContract` and `Address.fromAccount` build the address, and `getBytes` returns the bytes.
+
+<CodeGroup>
+
+```js JavaScript
+const StellarSdk = require("@stellar/stellar-sdk");
+
+// A contract ID in hex: the contract's 32-byte hash
+const contractId =
+  "25b4fcd859aec2fa6348438c489b3c3c10c98b6d21be4fd3cb30cb68953ef977";
+// Convert the contract ID to a contract address (C...)
+const contract = StellarSdk.Address.contract(Buffer.from(contractId, "hex"));
+contract.toString(); // "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA"
+
+// Convert a contract address back to its 32-byte hash, in hex
+const parsed = StellarSdk.Address.fromString(
+  "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA",
+);
+Buffer.from(parsed.toBuffer()).toString("hex"); // "25b4fcd8..."
+```
+
+```python Python
+from stellar_sdk import Address
+
+# A contract ID in hex: the contract's 32-byte hash
+contract_id = "25b4fcd859aec2fa6348438c489b3c3c10c98b6d21be4fd3cb30cb68953ef977"
+# Convert the contract ID to a contract address (C...)
+contract = Address.from_raw_contract(bytes.fromhex(contract_id))
+contract.address  # "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA"
+
+# Convert a contract address back to its 32-byte hash, in hex
+parsed = Address("CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA")
+parsed.key.hex()  # "25b4fcd8..."
+```
+
+```go Go
+package main
+
+import (
+  "encoding/hex"
+  "fmt"
+  "log"
+
+  "github.com/stellar/go-stellar-sdk/strkey"
+)
+
+func main() {
+  // A contract ID in hex: the contract's 32-byte hash
+  contractID := "25b4fcd859aec2fa6348438c489b3c3c10c98b6d21be4fd3cb30cb68953ef977"
+  rawBytes, err := hex.DecodeString(contractID)
+  if err != nil {
+    log.Fatal(err)
+  }
+  // Convert the contract ID to a contract address (C...)
+  contractAddress, err := strkey.Encode(strkey.VersionByteContract, rawBytes)
+  if err != nil {
+    log.Fatal(err)
+  }
+  fmt.Println(contractAddress) // CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA
+
+  // Convert a contract address back to its 32-byte hash, in hex
+  // (returns an error if the string is not a valid contract address)
+  hash, err := strkey.Decode(strkey.VersionByteContract, contractAddress)
+  if err != nil {
+    log.Fatal(err)
+  }
+  fmt.Println(hex.EncodeToString(hash)) // 25b4fcd8...
+}
+```
+
+```java Java
+import java.util.HexFormat;
+
+import org.stellar.sdk.Address;
+
+public class RawAddress {
+  public static void main(String[] args) {
+    // A contract ID in hex: the contract's 32-byte hash
+    String contractId = "25b4fcd859aec2fa6348438c489b3c3c10c98b6d21be4fd3cb30cb68953ef977";
+    // Convert the contract ID to a contract address (C...)
+    Address contract = Address.fromContract(HexFormat.of().parseHex(contractId));
+    System.out.println(contract); // CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA
+
+    // Convert a contract address back to its 32-byte hash, in hex
+    Address parsed = new Address("CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA");
+    System.out.println(HexFormat.of().formatHex(parsed.getBytes())); // 25b4fcd8...
+  }
+}
+```
+
+</CodeGroup>
+
+On the command line, `stellar strkey decode` prints the kind and the 32 bytes in hex, and `stellar strkey encode` builds the address from them. Neither command needs a Stellar network or an RPC server.
+
+```bash
+stellar strkey decode CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA
+```
+
+```json
+{
+  "contract": "25b4fcd859aec2fa6348438c489b3c3c10c98b6d21be4fd3cb30cb68953ef977"
+}
+```
+
+```bash
+stellar strkey encode '{"contract":"25b4fcd859aec2fa6348438c489b3c3c10c98b6d21be4fd3cb30cb68953ef977"}'
+```
+
+```
+CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA
+```
+
+For an account, `stellar strkey decode` prints the key under `public_key_ed25519`.

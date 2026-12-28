@@ -40,7 +40,7 @@ First, ensure the receiver has a trustline established for the asset they will r
 
 ```js JavaScript
 import {
-  Horizon,
+  rpc,
   Asset,
   Keypair,
   TransactionBuilder,
@@ -54,16 +54,37 @@ const USDC_ASSET = new Asset("USDC", USDC_ISSUER); // USDC asset on Stellar Test
 const RECEIVER_SECRET = "S..."; // Receiver's secret key
 
 const SENDER_SECRET = "S..."; // Sender's secret key
-const horizonServer = new Horizon.Server("https://horizon-testnet.stellar.org");
+const rpcServer = new rpc.Server("https://soroban-testnet.stellar.org");
 
 // Bid what recent transactions paid, capped at what you're willing to spend.
-const { fee_charged } = await horizonServer.feeStats();
+const { inclusionFee } = await rpcServer.getFeeStats();
 const MAX_FEE = 100_000; // stroops per operation (0.01 XLM): pick your own cap
-const fee = String(Math.min(Number(fee_charged.p90), MAX_FEE));
+const fee = String(Math.min(Number(inclusionFee.p90), MAX_FEE));
+
+// Send a signed transaction, then wait until it is in a ledger
+async function submitTransaction(transaction) {
+  const sendResponse = await rpcServer.sendTransaction(transaction);
+  if (sendResponse.status !== "PENDING") {
+    throw new Error(
+      `Failed to send transaction, status: ${sendResponse.status}`,
+    );
+  }
+
+  // pollTransaction checks 30 times, 1 second apart
+  const result = await rpcServer.pollTransaction(sendResponse.hash);
+  if (result.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+    // NOT_FOUND after the last check means the status is unknown, not failed
+    throw new Error(`Status unknown, look up ${sendResponse.hash} again later`);
+  }
+  if (result.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
+    throw new Error(`Transaction failed, status: ${result.status}`);
+  }
+  return result;
+}
 
 // Create a USDC trustline for the receiver
 const receiverKP = Keypair.fromSecret(RECEIVER_SECRET);
-let account = await horizonServer.loadAccount(receiverKP.publicKey());
+let account = await rpcServer.getAccount(receiverKP.publicKey());
 let transaction = new TransactionBuilder(account, {
   fee,
   networkPassphrase: Networks.TESTNET,
@@ -79,12 +100,13 @@ let transaction = new TransactionBuilder(account, {
   .build();
 
 transaction.sign(receiverKP);
-let resp = await horizonServer.submitTransaction(transaction);
-console.log("resp", resp);
+let result = await submitTransaction(transaction);
+console.log("Trustline created in ledger", result.ledger);
 ```
 
 ```python Python
-from stellar_sdk import Asset, Keypair, Network, Server, TransactionBuilder
+from stellar_sdk import Asset, Keypair, Network, SorobanServer, TransactionBuilder
+from stellar_sdk.soroban_rpc import GetTransactionStatus, SendTransactionStatus
 
 # USDC issuer on Stellar Testnet
 USDC_ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
@@ -92,16 +114,34 @@ USDC_ASSET = Asset("USDC", USDC_ISSUER)  # USDC asset on Stellar Testnet
 RECEIVER_SECRET = "S..."  # Receiver's secret key
 
 SENDER_SECRET = "S..."  # Sender's secret key
-horizon_server = Server("https://horizon-testnet.stellar.org")
+rpc_server = SorobanServer("https://soroban-testnet.stellar.org")
 
 # Bid what recent transactions paid, capped at what you're willing to spend.
-fee_charged = horizon_server.fee_stats().call()["fee_charged"]
 MAX_FEE = 100_000  # stroops per operation (0.01 XLM): pick your own cap
-fee = min(int(fee_charged["p90"]), MAX_FEE)
+fee = min(rpc_server.get_fee_stats().inclusion_fee.p90, MAX_FEE)
+
+
+# Send a signed transaction, then wait until it is in a ledger
+def submit_transaction(transaction):
+    send_response = rpc_server.send_transaction(transaction)
+    if send_response.status != SendTransactionStatus.PENDING:
+        raise RuntimeError(
+            f"Failed to send transaction, status: {send_response.status.value}"
+        )
+
+    # poll_transaction checks 30 times, 1 second apart
+    result = rpc_server.poll_transaction(send_response.hash)
+    if result.status == GetTransactionStatus.NOT_FOUND:
+        # NOT_FOUND after the last check means the status is unknown, not failed
+        raise RuntimeError(f"Status unknown, look up {send_response.hash} again later")
+    if result.status != GetTransactionStatus.SUCCESS:
+        raise RuntimeError(f"Transaction failed, status: {result.status.value}")
+    return result
+
 
 # Create a USDC trustline for the receiver
 receiver_kp = Keypair.from_secret(RECEIVER_SECRET)
-account = horizon_server.load_account(receiver_kp.public_key)
+account = rpc_server.load_account(receiver_kp.public_key)
 transaction = (
     TransactionBuilder(
         source_account=account,
@@ -115,19 +155,22 @@ transaction = (
 )
 
 transaction.sign(receiver_kp)
-resp = horizon_server.submit_transaction(transaction)
-print("resp", resp)
+result = submit_transaction(transaction)
+print("Trustline created in ledger", result.ledger)
 ```
 
 ```go Go
 package main
 
 import (
+  "context"
   "log"
+  "time"
 
-  "github.com/stellar/go-stellar-sdk/clients/horizonclient"
+  "github.com/stellar/go-stellar-sdk/clients/rpcclient"
   "github.com/stellar/go-stellar-sdk/keypair"
   "github.com/stellar/go-stellar-sdk/network"
+  protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
   "github.com/stellar/go-stellar-sdk/txnbuild"
 )
 
@@ -136,21 +179,23 @@ const receiverSecret = "S..."                                                  /
 const senderSecret = "S..."                                                    // Sender's secret key
 
 var usdcAsset = txnbuild.CreditAsset{Code: "USDC", Issuer: usdcIssuer} // USDC asset on Stellar Testnet
-var horizonServer = horizonclient.DefaultTestNetClient
+var rpcClient = rpcclient.NewClient("https://soroban-testnet.stellar.org", nil)
 
 func main() {
+  ctx := context.Background()
+
   // Bid what recent transactions paid, capped at what you're willing to spend.
-  feeStats, err := horizonServer.FeeStats()
+  feeStats, err := rpcClient.GetFeeStats(ctx)
   check(err)
   const maxFee = 100_000 // stroops per operation (0.01 XLM): pick your own cap
-  fee := min(feeStats.FeeCharged.P90, maxFee)
+  fee := min(int64(feeStats.InclusionFee.P90), maxFee)
 
   // Create a USDC trustline for the receiver
   receiverKP := keypair.MustParseFull(receiverSecret)
-  account, err := horizonServer.AccountDetail(horizonclient.AccountRequest{AccountID: receiverKP.Address()})
+  account, err := rpcClient.LoadAccount(ctx, receiverKP.Address())
   check(err)
   transaction, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
-    SourceAccount:        &account,
+    SourceAccount:        account,
     IncrementSequenceNum: true,
     BaseFee:              fee,
     Memo:                 txnbuild.MemoText("Trusting USDC"),
@@ -166,12 +211,36 @@ func main() {
 
   transaction, err = transaction.Sign(network.TestNetworkPassphrase, receiverKP)
   check(err)
-  resp, err := horizonServer.SubmitTransaction(transaction)
-  check(err)
-  log.Printf("resp %+v", resp)
+  resp := submitTransaction(ctx, transaction)
+  log.Printf("Trustline created in ledger %d", resp.Ledger)
 
   // The next step defines sendPathPayment.
-  sendPathPayment(fee, receiverKP)
+  sendPathPayment(ctx, fee, receiverKP)
+}
+
+// submitTransaction sends a signed transaction, then waits until it is in a ledger.
+func submitTransaction(ctx context.Context, transaction *txnbuild.Transaction) protocol.GetTransactionResponse {
+  txB64, err := transaction.Base64()
+  check(err)
+  sendResp, err := rpcClient.SendTransaction(ctx, protocol.SendTransactionRequest{Transaction: txB64})
+  check(err)
+  if sendResp.Status != "PENDING" {
+    log.Fatalf("failed to send transaction, status: %s", sendResp.Status)
+  }
+
+  // PollTransaction has no attempt limit, so stop it after 30 seconds
+  pollCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+  defer cancel()
+  resp, err := rpcClient.PollTransaction(pollCtx, sendResp.Hash)
+  if err != nil && pollCtx.Err() != nil {
+    // Not in a ledger when polling stops means the status is unknown, not failed
+    log.Fatalf("status unknown, look up %s again later", sendResp.Hash)
+  }
+  check(err)
+  if resp.Status != protocol.TransactionStatusSuccess {
+    log.Fatalf("transaction failed, status: %s", resp.Status)
+  }
+  return resp
 }
 
 func check(err error) {
@@ -193,13 +262,16 @@ import org.stellar.sdk.ChangeTrustAsset;
 import org.stellar.sdk.KeyPair;
 import org.stellar.sdk.Memo;
 import org.stellar.sdk.Network;
-import org.stellar.sdk.Server;
+import org.stellar.sdk.SorobanServer;
 import org.stellar.sdk.Transaction;
 import org.stellar.sdk.TransactionBuilder;
 import org.stellar.sdk.TransactionBuilderAccount;
 import org.stellar.sdk.operations.ChangeTrustOperation;
 import org.stellar.sdk.operations.PathPaymentStrictReceiveOperation;
-import org.stellar.sdk.responses.TransactionResponse;
+import org.stellar.sdk.responses.sorobanrpc.GetTransactionResponse;
+import org.stellar.sdk.responses.sorobanrpc.GetTransactionResponse.GetTransactionStatus;
+import org.stellar.sdk.responses.sorobanrpc.SendTransactionResponse;
+import org.stellar.sdk.responses.sorobanrpc.SendTransactionResponse.SendTransactionStatus;
 
 public final class PathPayments {
   private static final String USDC_ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"; // USDC issuer on Stellar Testnet
@@ -207,16 +279,16 @@ public final class PathPayments {
   private static final String RECEIVER_SECRET = "S..."; // Receiver's secret key
 
   private static final String SENDER_SECRET = "S..."; // Sender's secret key
-  private static final Server horizonServer = new Server("https://horizon-testnet.stellar.org");
+  private static final SorobanServer rpcServer = new SorobanServer("https://soroban-testnet.stellar.org");
 
-  public static void main(String[] args) {
+  public static void main(String[] args) throws InterruptedException {
     // Bid what recent transactions paid, capped at what you're willing to spend.
     long maxFee = 100_000L; // stroops per operation (0.01 XLM): pick your own cap
-    long fee = Math.min(horizonServer.feeStats().execute().getFeeCharged().getP90(), maxFee);
+    long fee = Math.min(rpcServer.getFeeStats().getInclusionFee().getP90(), maxFee);
 
     // Create a USDC trustline for the receiver
     KeyPair receiverKP = KeyPair.fromSecretSeed(RECEIVER_SECRET);
-    TransactionBuilderAccount account = horizonServer.loadAccount(receiverKP.getAccountId());
+    TransactionBuilderAccount account = rpcServer.getAccount(receiverKP.getAccountId());
     Transaction transaction = new TransactionBuilder(account, Network.TESTNET)
       .setBaseFee(fee)
       .addOperation(
@@ -229,11 +301,31 @@ public final class PathPayments {
       .build();
 
     transaction.sign(receiverKP);
-    TransactionResponse resp = horizonServer.submitTransaction(transaction);
-    System.out.println("resp " + resp);
+    GetTransactionResponse resp = submitTransaction(transaction);
+    System.out.println("Trustline created in ledger " + resp.getLedger());
 
     // The next step defines sendPathPayment.
     sendPathPayment(fee, receiverKP);
+  }
+
+  // Send a signed transaction, then wait until it is in a ledger
+  private static GetTransactionResponse submitTransaction(Transaction transaction)
+      throws InterruptedException {
+    SendTransactionResponse sendResp = rpcServer.sendTransaction(transaction);
+    if (sendResp.getStatus() != SendTransactionStatus.PENDING) {
+      throw new IllegalStateException("Failed to send transaction, status: " + sendResp.getStatus());
+    }
+
+    // pollTransaction checks 30 times, 1 second apart
+    GetTransactionResponse resp = rpcServer.pollTransaction(sendResp.getHash());
+    if (resp.getStatus() == GetTransactionStatus.NOT_FOUND) {
+      // NOT_FOUND after the last check means the status is unknown, not failed
+      throw new IllegalStateException("Status unknown, look up " + sendResp.getHash() + " again later");
+    }
+    if (resp.getStatus() != GetTransactionStatus.SUCCESS) {
+      throw new IllegalStateException("Transaction failed, status: " + resp.getStatus());
+    }
+    return resp;
   }
 }
 ```
@@ -245,9 +337,9 @@ Now let's send a path payment from the sender to the receiver, converting XLM to
 <CodeGroup>
 
 ```js JavaScript
-// Use path payment to send XLM from the receiver to the sender, who receives USDC
-let senderKP = Keypair.fromSecret(SENDER_SECRET);
-account = await horizonServer.loadAccount(senderKP.publicKey());
+// Use path payment to send XLM from the sender to the receiver, who receives USDC
+const senderKP = Keypair.fromSecret(SENDER_SECRET);
+account = await rpcServer.getAccount(senderKP.publicKey());
 transaction = new TransactionBuilder(account, {
   fee,
   networkPassphrase: Networks.TESTNET,
@@ -266,14 +358,14 @@ transaction = new TransactionBuilder(account, {
   .build();
 
 transaction.sign(senderKP);
-resp = await horizonServer.submitTransaction(transaction);
-console.log("resp", resp);
+result = await submitTransaction(transaction);
+console.log("Path payment sent in ledger", result.ledger);
 ```
 
 ```python Python
-# Use path payment to send XLM from the receiver to the sender, who receives USDC
+# Use path payment to send XLM from the sender to the receiver, who receives USDC
 sender_kp = Keypair.from_secret(SENDER_SECRET)
-account = horizon_server.load_account(sender_kp.public_key)
+account = rpc_server.load_account(sender_kp.public_key)
 transaction = (
     TransactionBuilder(
         source_account=account,
@@ -294,18 +386,18 @@ transaction = (
 )
 
 transaction.sign(sender_kp)
-resp = horizon_server.submit_transaction(transaction)
-print("resp", resp)
+result = submit_transaction(transaction)
+print("Path payment sent in ledger", result.ledger)
 ```
 
 ```go Go
 // Use path payment to send XLM from the sender to the receiver, who receives USDC
-func sendPathPayment(fee int64, receiverKP *keypair.Full) {
+func sendPathPayment(ctx context.Context, fee int64, receiverKP *keypair.Full) {
   senderKP := keypair.MustParseFull(senderSecret)
-  account, err := horizonServer.AccountDetail(horizonclient.AccountRequest{AccountID: senderKP.Address()})
+  account, err := rpcClient.LoadAccount(ctx, senderKP.Address())
   check(err)
   transaction, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
-    SourceAccount:        &account,
+    SourceAccount:        account,
     IncrementSequenceNum: true,
     BaseFee:              fee,
     Memo:                 txnbuild.MemoText("XLM to USDC"),
@@ -325,18 +417,17 @@ func sendPathPayment(fee int64, receiverKP *keypair.Full) {
 
   transaction, err = transaction.Sign(network.TestNetworkPassphrase, senderKP)
   check(err)
-  resp, err := horizonServer.SubmitTransaction(transaction)
-  check(err)
-  log.Printf("resp %+v", resp)
+  resp := submitTransaction(ctx, transaction)
+  log.Printf("Path payment sent in ledger %d", resp.Ledger)
 }
 ```
 
 ```java Java
 // Add this method to the PathPayments class from the previous step.
 // Use path payment to send XLM from the sender to the receiver, who receives USDC
-private static void sendPathPayment(long fee, KeyPair receiverKP) {
+private static void sendPathPayment(long fee, KeyPair receiverKP) throws InterruptedException {
   KeyPair senderKP = KeyPair.fromSecretSeed(SENDER_SECRET);
-  TransactionBuilderAccount account = horizonServer.loadAccount(senderKP.getAccountId());
+  TransactionBuilderAccount account = rpcServer.getAccount(senderKP.getAccountId());
   Transaction transaction = new TransactionBuilder(account, Network.TESTNET)
     .setBaseFee(fee)
     .addOperation(
@@ -353,8 +444,8 @@ private static void sendPathPayment(long fee, KeyPair receiverKP) {
     .build();
 
   transaction.sign(senderKP);
-  TransactionResponse resp = horizonServer.submitTransaction(transaction);
-  System.out.println("resp " + resp);
+  GetTransactionResponse resp = submitTransaction(transaction);
+  System.out.println("Path payment sent in ledger " + resp.getLedger());
 }
 ```
 
