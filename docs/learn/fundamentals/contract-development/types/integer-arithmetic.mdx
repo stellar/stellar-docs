@@ -1,0 +1,345 @@
+---
+title: Integer Arithmetic
+description: What overflow, division by zero, rounding and shifts do in a Stellar smart contract, and how to compute amounts with i128 and U256.
+---
+
+A contract computes with Rust's integer types and with the SDK's 256-bit `U256` and `I256`. In a contract built with `overflow-checks = true`, an arithmetic operator, or a method such as `pow`, whose result does not fit its type fails the call, and a cast with `as` does not. To compute with amounts, multiply before you divide, on a `U256` product where the product can pass `i128::MAX`, and choose the direction each division rounds. The primitive integer types are listed on [Built-In Types](/docs/learn/fundamentals/contract-development/types/built-in-types).
+
+The error texts and CPU figures on this page come from the SDK's test host, calling a contract built by `stellar contract build` with `overflow-checks = true`.
+
+## Overflow {#overflow}
+
+With `overflow-checks = true` in the release profile, Rust's arithmetic operators, and methods such as `pow`, panic when a result does not fit its type, and the panic fails the call. A cast with `as` does not fail: `-1i128 as u64` returns 18,446,744,073,709,551,615 and `300u32 as u8` returns 44, so use `try_from` or `try_into` to convert between integer types. `stellar contract build` (stellar-cli 30.0.1) reads the profile it builds with, `[profile.release]` unless you pass `--profile`, in the workspace's `Cargo.toml`. It refuses to build unless that profile sets `overflow-checks = true`, or leaves the key out and inherits `true` from the profile it names in `inherits`:
+
+```text wrap
+❌ error: invalid Cargo.toml configuration: `overflow-checks` is not enabled for profile `release`. To prevent silent integer overflow, add `overflow-checks = true` to [profile.release] in your Cargo.toml.
+```
+
+The CLI reads only the profile tables of that file. A `[profile.release.package.<crate>]` table in the same file, a `.cargo/config.toml` or the environment variable `CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS` can still set `overflow-checks = false`: the build then completes and the contract's arithmetic wraps. Set the key in the profile you build with and nowhere else.
+
+`U256` and `I256` arithmetic is checked by the host, so an overflow fails the call whatever the build profile.
+
+### What the caller sees {#caller-errors}
+
+A generated client's `try_` method returns `Err(Ok(Error(Context, InvalidAction)))` for each of these failures, run on the test host: an `i128` and a `U256` overflow, an `i128` and a `U256` division by zero, and a `u128` shift by 128 bits. The host's own error is in the plain call's panic, and its text in the diagnostic events:
+
+| Failure | The plain call's error | The diagnostic event's text |
+| --- | --- | --- |
+| `i128` multiplication past `i128::MAX` | `HostError: Error(WasmVm, InvalidAction)` | `VM call trapped: UnreachableCodeReached` |
+| `U256::mul` past `U256::MAX` | `HostError: Error(Object, ArithDomain)` | `overflow has occurred` |
+| `i128` division by 0 | `HostError: Error(WasmVm, InvalidAction)` | `VM call trapped: UnreachableCodeReached` |
+| `U256::div` by 0 | `HostError: Error(Object, ArithDomain)` | `overflow has occurred` |
+
+## Checked, wrapping and saturating methods {#checked-methods}
+
+Rust's integer types have four families of methods that do not panic on overflow:
+
+| Methods | When the result does not fit |
+| --- | --- |
+| `checked_add` and the other `checked_` methods | Return `None` |
+| `wrapping_add` and the other `wrapping_` methods | Wrap around at the type's bound |
+| `saturating_add` and the other `saturating_` methods | Stop at the type's bound |
+| `overflowing_add` and the other `overflowing_` methods | Return the wrapped result with a `bool` that is `true` when the operation overflowed |
+
+`U256` and `I256` have `checked_add`, `checked_sub`, `checked_mul`, `checked_pow`, `checked_div`, `checked_rem_euclid`, `checked_shl` and `checked_shr`. Each returns `None` where the plain method fails the call; `checked_div` and `checked_rem_euclid` return `None` for a divisor of 0.
+
+Where a caller should get the contract's own error in place of a failed call, call the `checked_` method and turn `None` into that error, since a `checked_` method returns `None` where the operator panics.
+
+```rust
+use soroban_sdk::contracterror;
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum VaultError {
+    Overflow = 1,
+    InvalidAmount = 2,
+}
+
+fn add_to_total(total: i128, amount: i128) -> Result<i128, VaultError> {
+    total.checked_add(amount).ok_or(VaultError::Overflow)
+}
+```
+
+Called from a contract function, a total that would pass `i128::MAX` comes back to the caller's `try_` call as the contract's own error:
+
+```text wrap
+test test::add_to_total_overflow ... try_add(i128::MAX, 1) returned Err(Ok(Overflow))
+```
+
+## Division and rounding {#division}
+
+Integer division rounds toward zero: for values of zero or more it rounds down, and the remainder is dropped. Dividing by zero fails the call: `i128` division by zero traps the contract, and `U256::div` by 0 fails in the host ([What the caller sees](#caller-errors)). `i128::MIN / -1` fails the call in the same way, because the quotient does not fit an `i128`; `checked_div` returns `None` for it and for a divisor of 0.
+
+### Two shares of one amount {#shares}
+
+Two shares that are each computed by a division can add up to less than the amount. With an amount of 99,999 and a fee of 30 basis points, `99_999 * 30 / 10_000` is 299 and `99_999 * 9_970 / 10_000` is 99,699: one unit of the amount is in neither share.
+
+Compute one share by division and the other by subtracting it from the amount, so that the shares always add up to the amount.
+
+```rust
+/// Splits `amount` into a fee of `fee_bps` basis points and the rest.
+fn split_fee(amount: i128, fee_bps: i128) -> (i128, i128) {
+    let fee = amount * fee_bps / 10_000;
+    (fee, amount - fee)
+}
+```
+
+This version rounds the fee down, so a small amount pays no fee: at 30 basis points, any amount up to 333. To charge at least one unit, compute the fee with `mul_div` and `Rounding::Ceil` from [Multiply, then divide](#multiply-then-divide). The function checks neither argument, so first check that `amount` is positive and that `fee_bps` is between 0 and 10,000.
+
+Both shares by division, then `split_fee` on the same amount:
+
+```text wrap
+test test::split_fee_shares_add_up ... both shares by division: 299 + 99699 = 99998
+split(99999, 30) returned (299, 99700), sum 99999
+```
+
+### Rounding up {#rounding-up}
+
+To round a quotient of values zero or more up, add 1 when the division leaves a remainder. On a `U256`, `rem_euclid` returns the remainder; the `mul_div_wide` function in [Multiply, then divide](#multiply-then-divide) adds 1 this way for `Rounding::Ceil`.
+
+Choose the rounding direction of each calculation, and name it in the function's arguments or its name. Round down what the contract pays out or credits, and round up what it charges or takes in, so that a unit lost to rounding stays in the contract and a caller can't gain one by repeating a call.
+
+## Multiply, then divide {#multiply-then-divide}
+
+Multiply before you divide. Dividing first drops the remainder of the first division: with `x` = 1, `y` = 2 and `d` = 2, `x * y / d` is 1 and `x / d * y` is 0.
+
+The product of two `i128` amounts can pass `i128::MAX` when the result fits. With `x` = 10^20, `y` = 5 × 10^21 and `d` = 3 × 10^21, the product is 5 × 10^41. Written in `i128`, `x * y / d` fails the call; with a `U256` product, it returns 166,666,666,666,666,666,666:
+
+```text wrap
+test test::worked_numbers ... x = 100000000000000000000, y = 5000000000000000000000, d = 3000000000000000000000
+x * y as U256 = 500000000000000000000000000000000000000000
+i128::MAX     = 170141183460469231731687303715884105727
+x * y fits i128: false
+try_mul_div_i128(x, y, d) returned Err(Ok(Error(Context, InvalidAction)))
+mul_div_u256(x, y, d) returned 166666666666666666666
+```
+
+The product of two values from 0 to `i128::MAX` is below 2^254, so it always fits a `U256`. The quotient can still be above `i128::MAX`: narrow it back to `i128` and return an error when it does not fit.
+
+```rust
+use soroban_sdk::{contracterror, Env, U256};
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum MathError {
+    DivisionByZero = 1,
+    ResultTooLarge = 2,
+    NegativeInput = 3,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Rounding {
+    Floor,
+    Ceil,
+}
+
+/// Widens an amount to `U256`.
+pub fn widen(env: &Env, x: i128) -> Result<U256, MathError> {
+    let x = u128::try_from(x).map_err(|_| MathError::NegativeInput)?;
+    Ok(U256::from_u128(env, x))
+}
+
+/// `x * y / denominator`, rounded down or up, on a `U256` product.
+pub fn mul_div(
+    env: &Env,
+    x: i128,
+    y: i128,
+    denominator: i128,
+    rounding: Rounding,
+) -> Result<i128, MathError> {
+    mul_div_wide(
+        env,
+        &widen(env, x)?,
+        &widen(env, y)?,
+        &widen(env, denominator)?,
+        rounding,
+    )
+}
+
+/// Multiply, divide, add one when rounding up leaves a remainder, then narrow to `i128`.
+fn mul_div_wide(
+    env: &Env,
+    x: &U256,
+    y: &U256,
+    denominator: &U256,
+    rounding: Rounding,
+) -> Result<i128, MathError> {
+    let zero = U256::from_u32(env, 0);
+    if *denominator == zero {
+        return Err(MathError::DivisionByZero);
+    }
+    let product = x.mul(y);
+    let mut result = product.div(denominator);
+    if rounding == Rounding::Ceil && product.rem_euclid(denominator) != zero {
+        result = result.add(&U256::from_u32(env, 1));
+    }
+    let result = result.to_u128().ok_or(MathError::ResultTooLarge)?;
+    i128::try_from(result).map_err(|_| MathError::ResultTooLarge)
+}
+```
+
+`mul_div_wide` is private. It multiplies two `U256` values with the plain `mul`, which fails the call if the product passes `U256::MAX`. That can't happen here: only `mul_div` calls it, with values widened from non-negative `i128` amounts.
+
+## Shifts {#shifts}
+
+A plain shift by the type's width or more fails the call, and a shift within range drops the bits it moves out with no error:
+
+| Shift | Result |
+| --- | --- |
+| `U256::shl` or `I256::shl` by 256 or more | Fails the call with the overflow error, `Error(Object, ArithDomain)`, `overflow has occurred` |
+| `U256::checked_shl` by 256 or more | Returns `None` |
+| `U256::checked_shl` within range | Drops the bits moved past bit 255: `checked_shl` of `U256::MAX` by 4 returns `U256::MAX - 15`, and of 2^255 by 1 returns 0 |
+| `u128 << 128`, a primitive shift by the type's width | Fails the call; the `try_` method returns `Err(Ok(Error(Context, InvalidAction)))` |
+| `u128 << 1` on 2^127 | Returns 0 |
+
+Check the shift amount before a shift that takes it from a caller, or call `checked_shl`, because a plain shift by the width or more fails the call.
+
+## Amounts {#amounts}
+
+Keep an amount in `i128` in storage and in the contract's interface, and widen it to `U256` only inside a calculation whose product can pass `i128::MAX`, because `U256` arithmetic costs more CPU instructions. One multiply-then-divide with a `U256` product costs about two to six times the CPU instructions of the same calculation in `i128`, depending on the size of the values, above the cost of a call to an empty function with the same arguments. The ratio is about two for amounts and rates of 18 decimals, and about four for amounts and rates of 7 decimals. These functions, which the measured contract holds among others, were measured on the SDK's test host, soroban-sdk 30.0.0, as the `cpu_instruction_cost()` of `env.cost_estimate().budget()` after one call to each, with `x` = 10^9, `y` = 3 × 10^9 and `d` = 7:
+
+```rust
+pub fn noop(_x: i128, _y: i128, _d: i128) -> i128 {
+    0
+}
+
+pub fn mul_div_i128(x: i128, y: i128, d: i128) -> i128 {
+    x * y / d
+}
+
+pub fn mul_div_u256(env: Env, x: i128, y: i128, d: i128) -> i128 {
+    let w = |v: i128| U256::from_u128(&env, u128::try_from(v).unwrap());
+    let result = w(x).mul(&w(y)).div(&w(d));
+    i128::try_from(result.to_u128().unwrap()).unwrap()
+}
+```
+
+The multiply-then-divide costs 6,850 CPU instructions above the empty call in `i128` and 26,057 with a `U256` product, a ratio of 3.80 for these small values:
+
+```text wrap
+test test::mul_div_cpu_cost ... x = 1000000000, y = 3000000000, d = 7
+noop:         350736 CPU instructions
+mul_div_i128: 357586 CPU instructions
+mul_div_u256: 376793 CPU instructions
+above noop: mul_div_i128 6850, mul_div_u256 26057
+```
+
+With `x`, `y` and `d` of 10^18, the same functions cost 12,694 and 26,057 above the empty call, a ratio of 2.05. These counts are test-host figures for this code, which is the bare calculation: the `mul_div` of [Multiply, then divide](#multiply-then-divide) also compares the denominator with zero and, with `Rounding::Ceil`, takes the remainder, so it costs more. The counts depend on the code measured, on the rest of the contract it is built into, and on the cost parameters, which the network can update through consensus; [Fees, Resource Limits, and Metering](/docs/learn/fundamentals/fees-resource-limits-metering) covers how CPU instructions are charged.
+
+An amount is an `i128`, so a contract function receives zero and negative amounts as well as positive ones. The Stellar Asset Contract refuses an amount below zero in `transfer`, `approve`, `mint` and its other functions that move or allow an amount, with `Error(Contract, #8)`, `negative amount is not allowed`; for a `transfer` of -5, the `try_` call returns `Err(Ok(Error(Contract, #8)))`, and the plain call panics with `HostError: Error(Contract, #8)` and the message in its diagnostic event.
+
+A `transfer` of 0 to a contract address succeeds on the Stellar Asset Contract: it checks only for a negative amount, still requires the sender's authorization, and publishes a `transfer` event with an amount of 0. A `transfer` of 0 XLM to an account that does not exist fails with `Error(Contract, #6)` ([Native XLM](/docs/tokens/stellar-asset-contract#native-xlm)).
+
+Whether a contract refuses an amount of zero depends on its role:
+
+| Contract | An amount of zero | What follows from the other choice |
+| --- | --- | --- |
+| A token contract, in the functions of the [token interface](/docs/tokens/token-interface) | Accept it, as the Stellar Asset Contract does, and refuse only a negative amount | A token that refuses zero returns an error to every caller that sends it zero, such as a payout whose share rounded down to 0. A caller that calls without `try_` then fails, and every transfer it made before in the call is rolled back. [SEP-41](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/ecosystem/sep-0041.md#L85-L86) removes an allowance with an `approve` of 0. |
+| A contract that moves value: a deposit, a charge, a payout, a vault | Refuse it at the top of the function, with the contract's own error | A call with 0 changes no balance and still runs: it publishes events, the token's `transfer` of 0 among them, and can create storage entries, such as the caller's entry in the contract and the contract's balance entry in the token, whose rent the call pays. A 0 that reaches a division as the divisor fails the call ([Division and rounding](#division)). |
+
+In a contract that moves value, refuse an amount that is zero or negative at the top of each function that takes one, before using it, with the contract's own error; in a token contract, refuse only a negative amount. A negative amount turns a deposit into a withdrawal in the contract's own arithmetic, and the Stellar Asset Contract's check catches only the negative case, and only when the contract passes the amount on to it.
+
+```rust
+fn require_positive(amount: i128) -> Result<(), VaultError> {
+    if amount <= 0 {
+        return Err(VaultError::InvalidAmount);
+    }
+    Ok(())
+}
+```
+
+A `deposit` function that calls it first, called with 0, -5 and 1:
+
+```text wrap
+test test::zero_or_negative_amount_refused ... try_deposit(0) returned Err(Ok(InvalidAmount))
+try_deposit(-5) returned Err(Ok(InvalidAmount))
+deposit(1) returned 1
+```
+
+How an asset's amount is scaled to its integer value, and how many decimal places it has, is on [Assets, Amount precision](/docs/learn/fundamentals/stellar-data-structures/assets#amount-precision).
+
+## Scaled integers {#scaled-integers}
+
+Store a fraction, such as a price or a rate, as an integer with a fixed scale, and compute with it in the order this page gives. To compute a quantity times a price, multiply the two, then divide by the scale once, after the multiplication, and round in the direction you chose. This function charges a cost, so it rounds up, with the `mul_div` of [Multiply, then divide](#multiply-then-divide):
+
+```rust
+/// A price is stored as an integer scaled by 10^18.
+pub const PRICE_SCALE: i128 = 1_000_000_000_000_000_000;
+
+fn cost_of(env: &Env, quantity: i128, price: i128) -> Result<i128, MathError> {
+    mul_div(env, quantity, price, PRICE_SCALE, Rounding::Ceil)
+}
+```
+
+A quantity of 3 at a price of 0.5 costs 2 with `Rounding::Ceil`, and 1 with `Rounding::Floor`:
+
+```text wrap
+test test::cost_of_rounds_up ... cost(3, 0.5 at a scale of 10^18) returned 2
+mul_div(3, 0.5, 10^18, Rounding::Floor) returned 1
+cost(4, 0.5 at a scale of 10^18) returned 2
+```
+
+An `i128` scaled by 10^18 holds whole numbers up to 170,141,183,460,469,231,731, about 1.7 × 10^20.
+
+## How to test it {#test}
+
+Register the contract from the Wasm that `stellar contract build` produced, so that the call runs with the release profile's overflow checks, and assert that the `try_` call returns an error:
+
+```rust
+extern crate std;
+
+use super::BehaviourClient;
+use soroban_sdk::Env;
+use std::println;
+
+// Change the path and the file name to match your workspace and crate.
+const WASM: &[u8] =
+    include_bytes!("../../../target/wasm32v1-none/release/behaviour.wasm");
+
+fn setup() -> (Env, BehaviourClient<'static>) {
+    let env = Env::default();
+    let id = env.register(WASM, ());
+    let client = BehaviourClient::new(&env, &id);
+    (env, client)
+}
+
+#[test]
+fn i128_mul_overflow_fails_call() {
+    let (_env, client) = setup();
+    let r = client.try_i128_mul(&i128::MAX, &2);
+    println!("try_i128_mul(i128::MAX, 2) returned {r:?}");
+    assert!(r.is_err());
+}
+```
+
+Run `stellar contract build` first, and again after each change, since the test loads the built file.
+
+The test calls this contract, whose `i128_mul` returns `a * b`:
+
+```rust
+use soroban_sdk::{contract, contractimpl};
+
+#[contract]
+pub struct Behaviour;
+
+#[contractimpl]
+impl Behaviour {
+    pub fn i128_mul(a: i128, b: i128) -> i128 {
+        a * b
+    }
+}
+```
+
+The test prints:
+
+```text wrap
+test test::i128_mul_overflow_fails_call ... try_i128_mul(i128::MAX, 2) returned Err(Ok(Error(Context, InvalidAction)))
+```
+
+## Related pages {#related}
+
+- [Built-In Types](/docs/learn/fundamentals/contract-development/types/built-in-types): the primitive integer types a contract can take and return.
+- [Contract Rust Dialect](/docs/learn/fundamentals/contract-development/rust-dialect): how contract Rust differs from ordinary Rust.
+- [Debugging Contract Errors](/docs/learn/fundamentals/contract-development/errors-and-debugging/debugging-errors): how to read a host error and its diagnostic events.

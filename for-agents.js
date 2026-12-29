@@ -33,7 +33,7 @@
       raven: { snippets: ['codex mcp add stellar-raven --url "' + RAVEN_MCP_URL + '"\ncodex mcp login stellar-raven  # opens your browser'] },
       docsMcp: { snippets: ['codex mcp add stellar-docs --url "' + DOCS_MCP_URL + '"'] },
       skills: {
-        install: { note: "Codex reads skills from ~/.codex/skills/.", snippets: ["git clone " + SKILL_REPO_URL + " ~/.codex/skills/stellar-dev-skill"] },
+        install: { note: "Codex reads skills from ~/.agents/skills/.", snippets: ["git clone " + SKILL_REPO_URL + " ~/.agents/skills/stellar-dev-skill"] },
         tryWithoutInstalling: browseSkillsInstead
       }
     },

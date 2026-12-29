@@ -140,9 +140,9 @@ Since the release of the Unified Asset Events ([CAP-67](https://github.com/stell
 
 To monitor these payments, the method '[getEvents](../../../data/apis/rpc/api-reference/methods/getEvents)' of the Stellar RPC is used to stream events emitted by the Stellar Asset Contract. A filter can be used to specify the target asset (SAC contract ID) and accounts.
 
-**From a G address**
+**To a G address**
 
-When the receiver is a normal G address, the value portion of the event is just the amount received.
+When the receiver is a normal G address, the value portion of the event is just the amount received. This holds for a call to the asset contract's `transfer` and for a classic payment in a transaction with no memo. When a classic payment to an account that is not muxed is in a transaction whose memo is not `MEMO_NONE`, the event carries the memo as `to_muxed_id`, in an object like the one under the next heading: a `u64` for an ID memo, a `string` for a text memo, and `bytes` for a hash or return memo.
 
 ```json
 {
@@ -166,9 +166,9 @@ When the receiver is a normal G address, the value portion of the event is just 
 }
 ```
 
-**From a Contract Account**
+**To a muxed address**
 
-When the transaction is sent using a muxed account, the value portion of the event is broken down into an object containing the amount and the unique ID encoded in the address.
+When the payment is sent to a muxed address, the value portion of the event is broken down into an object containing the amount and the unique ID encoded in the address.
 
 ```json
 {
@@ -221,9 +221,23 @@ The same applies when the receiving party provides a W address. See [Sending to 
 
 ## Sending payments to Contract Accounts (G to C)
 
+A classic payment operation can't send to a contract address: its destination is an account. A contract receives XLM or an issued asset through a call to the asset's [Stellar Asset Contract](/docs/tokens/stellar-asset-contract), `transfer(from, to, amount)`. A transaction that calls a contract holds no other operation, so the transfer goes in a transaction of its own.
+
+### Before you send {#before-you-send}
+
+- **The asset's contract must be deployed.** Contracts can't use a Stellar asset until its Stellar Asset Contract is deployed, and anyone can deploy it to its reserved address.
+- **Amounts to an account stay within 64 bits.** `transfer` takes an `i128`, but a trustline balance is a 64-bit integer: a transfer of more than `i64::MAX` from an account fails with `Error(Contract, #12)`, and so does one to an account from a contract that holds the amount. From a contract that holds less, the transfer fails first, with `Error(Contract, #10)`.
+- **A muxed destination reaches the event.** `to` takes a plain or a muxed address, and the muxed ID reaches the `transfer` event as `to_muxed_id`, as in the event under "To a muxed address" above.
+
+### What the receiving contract gets {#what-the-receiving-contract-gets}
+
+The Stellar Asset Contract runs no code in the contract that receives the tokens, and the token interface defines no call to the receiver. The contract's balance is held in the asset's contract, and only the receiving contract can authorize moving it: through a function of its own that calls `transfer` with its own address as `from`, or, for a contract account, through its `__check_auth` when an authorization entry names it. The asset's admin can also claw back a balance of an asset that has clawback enabled. Before you send to a contract you did not write, check that it has such a function or is a contract account: tokens sent to a contract with neither stay there.
+
 ### Sending a ‘transfer’ via Stellar RPC {#sending-a-transfer-via-stellar-rpc}
 
 This approach is simpler but requires the use of an RPC and involves a slightly different transaction workflow than a traditional native operation. For a detailed code example, see the section ‘_Sending Payments through the SAC \-\> Using the Stellar RPC_’ of [this repository's examples](https://github.com/fazzatti/c-address-payment-examples#sending-payments-through-the-sac).
+
+The steps are those of any contract call ([Invoke a contract function in a transaction using SDKs](/docs/build/guides/transactions/invoke-contract-tx-sdk)).
 
 **Assembling the operation and transaction**
 
@@ -243,11 +257,83 @@ This process is fully handled by the SDK in a very simple step by using the ‘_
 
 When the same account is used as the ‘sender’ of the funds and also the ‘source’ of the transaction, the signing step will be exactly the same. Once the updated transaction object is returned from the previous step, you just sign it with the source/sender account and it will be ready.
 
-When the ‘source’ account of the transaction differs from the ‘sender’ account, an additional signed entry will be necessary to authorize the ‘transfer’ invocation explicitly. Refer to the [Soroban Authorization Framework documentation](../../../learn/fundamentals/contract-development/authorization#soroban-authorization-framework) for further details.
+When the ‘source’ account of the transaction differs from the ‘sender’ account, an additional signed entry will be necessary to authorize the ‘transfer’ invocation explicitly. Refer to the [Soroban Authorization Framework documentation](/docs/learn/fundamentals/contract-development/authorization#soroban-authorization-framework) for further details. [Signing Soroban contract invocations](/docs/build/guides/transactions/signing-soroban-invocations#method-2-auth-entry-signing) shows how.
 
 **Sending the Transaction for processing**
 
-When a transaction is submitted for processing through the Stellar RPC, differently from the Horizon API, it will resolve immediately confirming its submission but not the processing. It is necessary to poll the transaction status for the next moment until you get a confirmation that it was successfully processed or a status update on a potential failure.
+When a transaction is submitted for processing through the Stellar RPC, differently from the Horizon API, it will resolve immediately confirming its submission but not the processing. It is necessary to poll the transaction status for the next moment until you get a confirmation that it was successfully processed or a status update on a potential failure. [Submit a transaction to Stellar RPC](/docs/build/guides/transactions/submit-transaction-wait) covers each status `sendTransaction` and polling return.
+
+The example below sends 1 XLM from a `G…` account to a contract address.
+
+```js JavaScript
+import {
+  Address,
+  Asset,
+  Keypair,
+  Networks,
+  Operation,
+  TransactionBuilder,
+  nativeToScVal,
+  rpc,
+} from "@stellar/stellar-sdk";
+
+const server = new rpc.Server("https://soroban-testnet.stellar.org");
+const networkPassphrase = Networks.TESTNET;
+const sender = Keypair.fromSecret(process.env.SENDER_SECRET);
+const destination = process.env.DESTINATION; // a C... address
+
+// The asset's contract. For an issued asset, use new Asset(code, issuer);
+// its contract must be deployed before anyone can call it.
+const asset = Asset.native();
+const assetContract = asset.contractId(networkPassphrase);
+
+// 1. Build: one operation that calls transfer(from, to, amount).
+const account = await server.getAccount(sender.publicKey());
+
+// Bid what recent transactions paid, capped at what you're willing to spend.
+// prepareTransaction adds the resource fee on top of this inclusion fee.
+const { sorobanInclusionFee } = await server.getFeeStats();
+const MAX_FEE = 100_000; // stroops per operation (0.01 XLM): pick your own cap
+const fee = String(Math.min(Number(sorobanInclusionFee.p90), MAX_FEE));
+
+const tx = new TransactionBuilder(account, { fee, networkPassphrase })
+  .addOperation(
+    Operation.invokeContractFunction({
+      contract: assetContract,
+      function: "transfer",
+      args: [
+        new Address(sender.publicKey()).toScVal(), // from
+        new Address(destination).toScVal(), // to: a C... address
+        nativeToScVal(10_000_000n, { type: "i128" }), // amount in stroops: 1 XLM
+      ],
+    }),
+  )
+  .setTimeout(30)
+  .build();
+
+// 2. Simulate and attach the footprint, resources, resource fee and
+//    authorization entries.
+const prepared = await server.prepareTransaction(tx);
+
+// 3. Sign. The sender is the source account, so this signature also
+//    authorizes the transfer.
+prepared.sign(sender);
+
+// 4. Send, then wait for the result.
+const sent = await server.sendTransaction(prepared);
+if (sent.status !== "PENDING")
+  throw new Error(`sendTransaction: ${sent.status}`);
+const result = await server.pollTransaction(sent.hash);
+if (result.status !== "SUCCESS")
+  throw new Error(`transaction ${sent.hash}: ${result.status}`);
+console.log("status:", result.status);
+```
+
+On testnet, the transfer to a contract succeeded, simulation returned one authorization entry with source-account credentials, and the asset contract then reported the contract's balance as 10,000,000 stroops.
+
+```text
+status: SUCCESS
+```
 
 ### Sending a ‘transfer’ via Horizon API {#sending-a-transfer-via-horizon-api}
 
@@ -271,6 +357,19 @@ For the **Soroban Data** on the other hand, the process can be a bit harder to e
 The amount of resources consumed shouldn't vary much with the exception of some edge cases such as the transaction involving archived entries or a custom authorization for a smart wallet as the sender. See this process of manually assembling the Soroban Data in [the function ’getSorobanData’](https://github.com/fazzatti/c-address-payment-examples/blob/main/src/core/get-sorobandata.ts) of the demo.
 
 Once the **Soroban Data** is assembled, it is included in the **Transaction Builder.**
+
+A guess that is too low still costs a fee: the transaction fails and is charged. On testnet, the same transfer declared with 1,000 instructions, where simulation measured 264,269, was accepted, then failed when applied with `resource_limit_exceeded`, and was charged 5,763 stroops of its 11,185-stroop fee.
+
+```text
+--- resource limit too low ---
+simulated instructions: 264269 declared instructions: 1000
+sendTransaction status: PENDING hash: 40cc609f6ab6b24d4910898538d01ea52ed741d7931fc53879740694fd963e0d
+final status: FAILED
+result (XDR base64): AAAAAAAAFoP/////AAAAAQAAAAAAAAAY/////QAAAAA=
+fee charged: 5763 of a fee of 11185
+...
+{"fee_charged":"5763","result":{"tx_failed":[{"op_inner":{"invoke_host_function":"resource_limit_exceeded"}}]},"ext":"v0"}
+```
 
 **Signing**
 

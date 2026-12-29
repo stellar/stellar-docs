@@ -1,0 +1,277 @@
+---
+title: "Fit your contract in the resource limits"
+sidebarTitle: "Resource limits"
+description: "The per-transaction limits a Stellar smart contract call must fit, how unit tests enforce them, and what to change when a call exceeds one."
+---
+
+import AsOf from "/snippets/network-settings/as-of.mdx";
+import TransactionLimits from "/snippets/network-settings/transaction-limits.mdx";
+import Sizes from "/snippets/network-settings/sizes.mdx";
+
+A Stellar smart contract transaction is metered against separate per-transaction limits: CPU instructions, memory, ledger entries (the records that hold contract storage) read and written, bytes read from disk and written, transaction size, and the size of its events and return value. A call over any one of them fails, however little of the others it uses. Unit tests check most of these limits by default, against a copy of mainnet's values. Register the contract from its compiled Wasm: one registered as a Rust type uses far less CPU and memory in a test than on the network.
+
+<Info>
+
+**Checked against Protocol 30, soroban-sdk 30.0.0, soroban-env-host 30.0.1 and stellar-cli 30.0.1, on 2026-12-03.**
+
+A validator vote can change any limit on this page. [Mainnet's resource limits](#limits-table) says when they were read and gives the command that prints the live values. The unit-test error texts were produced by the SDK's test host under these versions; the network error texts come from stellar-core and Stellar RPC on testnet.
+
+</Info>
+
+## Metering and the resource fee {#metering}
+
+The resource fee is charged on CPU instructions, entries read from disk, entries written, bytes read from disk and written, transaction size, events and return value, and rent. Memory is capped and never charged. Live contract entries are read from memory. Accounts, trustlines, and persistent or instance entries whose [lifetime](/docs/learn/fundamentals/contract-development/storage/state-archival) has ended are read from disk. A read from memory costs no per-entry fee, and it still counts toward the limit of 400 entries a transaction may touch. The fees page explains [what the resource fee is made of](/docs/learn/fundamentals/fees-resource-limits-metering#resource-fee).
+
+A transaction declares the resources it will use and the resource fee it pays before it runs. Simulation computes both: it runs the call against the network's current state without submitting it. The values a transaction declares are then its own limits when it runs, separate from the network's, and a call that uses more than its transaction declared fails ([Resources](/docs/learn/fundamentals/contract-development/contract-interactions/transaction-simulation#resources)). No function of the Soroban host, which runs every contract, reports the budget left. A loop can't stop itself when the budget runs low, so bound each loop by the size of its input and reject an input that is too large.
+
+Each ledger also caps the total of all its transactions, at 580,000,000 instructions and 2,000 entries read from disk on mainnet among other limits.
+
+## Mainnet's resource limits {#limits-table}
+
+The two tables below give mainnet's network settings; [Resource Limits & Fees](/docs/networks/resource-limits-fees) has the per-ledger limits and the entry lifetimes too, and says where to read the current values. Testnet's settings have the same value in every row.
+
+<AsOf />
+
+<TransactionLimits />
+
+<Sizes />
+
+The resource fee charges for every per-transaction limit except two: memory, and footprint entries, where only the disk reads and the writes are charged. The size caps are not resources, and nothing is charged for them.
+
+Contract call depth has a limit that is not a network setting. It is a constant of the host, and no vote on network settings changes it: 99 contracts in a transaction (reproduced on the test host, not run on a network), and 100 in a unit test.
+
+The CLI reads the live values. In stellar-cli 30.0.1 the `mainnet` network has no default RPC address, so pass one from the [list of RPC providers](/docs/data/apis/rpc/providers) with `--rpc-url`:
+
+```bash
+stellar network settings --internal --output json-formatted \
+  --rpc-url "$MAINNET_RPC_URL" \
+  --network-passphrase "Public Global Stellar Network ; September 2015"
+```
+
+Run with no network named, `stellar network settings` prints testnet's settings, and its output does not say which network they belong to. Stellar Lab's [Network Limits](https://lab.stellar.org/network-limits) page shows the live settings of each network. Entry lifetimes are network settings too, and the minimum lifetimes differ between testnet and mainnet; the [state archival page](/docs/learn/fundamentals/contract-development/storage/state-archival) explains lifetimes.
+
+## Resource limits in unit tests {#tests}
+
+Since soroban-sdk 25, `Env::default()` meters each top-level contract call in a test against a snapshot of mainnet's per-transaction limits built into the SDK. In soroban-sdk 30.0.0 the snapshot is dated 2026-07-10, and its eleven values equal mainnet's settings read on 2026-12-03. A test's `env.invoke_contract` and each method of a generated client count as a top-level call.
+
+The test host stops a call in two ways. CPU instructions and memory are checked while the call runs, and the call fails with `Error(Budget, ExceededLimit)` at the charge that would cross the limit. The entry, byte and event limits are checked when the top-level call returns, and the failure names each limit exceeded:
+
+```text wrap
+Invocation exceeded the transaction resource limits, it's likely going to fail when executed in a real network. The following limits are exceeded:
+write bytes: 135216 > 132096
+See diagnostic events for invocation trace.
+...
+```
+
+A call over the memory limit names it when the memory is held by the host, as for a `Bytes` value the contract grows:
+
+```text wrap
+Invocation exceeded the transaction resource limits, it's likely going to fail when executed in a real network. The following limits are exceeded:
+memory bytes: 42109612 > 41943040
+See diagnostic events for invocation trace.
+...
+```
+
+When a contract's own linear memory crosses the limit, as in the chain of calls under [call depth](#call-depth), the only text is `HostError: Error(Budget, ExceededLimit)`. A call over the instruction limit prints both, here `instructions: 400001873 > 400000000`.
+
+The test host checks neither transaction size nor the return value's share of the 16,384-byte limit on events and return value. stellar-core, the software validators run, adds the return value and fails a call over the limit after the transaction is included and its fee paid: on testnet, a call returning 17,000 bytes failed with "return value pushes events size above network config maximum" and was charged its inclusion fee and the non-refundable part of its resource fee. So a call can pass its unit test and fail on the network: a unit test passes a call whose event is 11,116 bytes and whose return value is 6,008 bytes, 17,124 bytes in all.
+
+`env.cost_estimate().disable_resource_limits()` turns the limits off for a test, CPU and memory included. The call `budget().reset_default()`, which the SDK's documentation shows as an example, lowers the test's CPU limit to 100,000,000 instructions, a quarter of mainnet's, for every later call in that test.
+
+The snapshot is copied into each SDK release by hand, and the host's metering changes between protocols: from Protocol 28, the Wasm linear memory of a call is returned to the budget when the call returns. Keep the SDK at the release for the network's current protocol, so that your tests meter as the network's host does. A release can still lag a validator vote: soroban-sdk 30.0.0 prices fees at the rates from before the vote of 2026-10-22, so compare its limits with the [settings command's output](#limits-table). For writing and running unit tests in general, see the [unit tests guide](/docs/build/guides/testing/unit-tests).
+
+### Reading what a call used {#cost-estimate}
+
+`env.cost_estimate().resources()` returns what the last top-level call used, and `.fee()` an estimate of its fee; the next call replaces both. `.budget()` breaks CPU and memory down by the host's cost types.
+
+```rust
+#[test]
+fn resources_of_one_call() {
+    let env = Env::default();
+    let cases = cases_from_wasm(&env, "default");
+    cases.write(&0, &3, &100);
+    let r = env.cost_estimate().resources();
+    println!("After write(0, 3, 100):");
+    println!("resources() = {r:#?}");
+    println!("fee() = {:#?}", env.cost_estimate().fee());
+    println!("budget() =\n{}", env.cost_estimate().budget());
+    assert_eq!(r.write_entries, 3);
+
+    cases.read(&0, &3);
+    let r2 = env.cost_estimate().resources();
+    println!("After a second call, read(0, 3):");
+    println!("resources() = {r2:#?}");
+    assert_eq!(r2.write_entries, 0);
+}
+```
+
+```text
+test test::resources_of_one_call ... After write(0, 3, 100):
+resources() = InvocationResources {
+    instructions: 364512,
+    mem_bytes: 1216479,
+    disk_read_entries: 0,
+    memory_read_entries: 5,
+    write_entries: 3,
+    disk_read_bytes: 0,
+    write_bytes: 516,
+    contract_events_size_bytes: 0,
+...
+```
+
+`fee()` prices the call at the SDK's snapshot of fee rates: its rates for instructions, ledger entries, bytes and events are about twice mainnet's since [SLP-0007](https://github.com/stellar/stellar-protocol/blob/ced008c3727005ca4a775f430fe6fe346c30f58f/limits/slp-0007.md), which validators approved and which went live on mainnet at ledger 65,080,525 on 2026-10-22, halved them, and its rent rate is the SDK's own, set above the network's on purpose, so its figure can overestimate the fee.
+
+Register a contract from its compiled Wasm when you measure, as the helper `cases_from_wasm` in the test above does with `env.register` and the Wasm's bytes. A contract registered natively runs as Rust without the Wasm virtual machine, and its figures leave out every cost of the VM: the call `write(0, 3, 100)`, which writes three 100-byte entries, used 364,512 instructions from the Wasm and 32,474 natively.
+
+## Patterns that hit a limit {#limit-patterns}
+
+Each pattern below fails at one or more of the limits in [the tables above](#limits-table). The rows are written for a vault that takes deposits of a token. The tests run the same storage, event or call pattern in a test contract; only the Stellar Asset Contract payout of the first row is tested on a vault.
+
+| Pattern | Limit it hits, and the redesign | What the test shows |
+| --- | --- | --- |
+| A vault pays a reward to every depositor in one loop, writing one balance each | 200 written entries; on the test host, 400 footprint entries first. When each payment is a Stellar Asset Contract transfer, its transfer event meets the 16,384 bytes of events first: with the test host's diagnostics budget lifted, a vault that pays out by Stellar Asset Contract transfer passed with 66 depositors and 69 entries written, and failed at 67<br/>**Redesign:** Each depositor claims their own reward, or the payout runs in pages | 199 writes pass; 200 fail with `total footprint ledger entries: 402 > 400`; 201 fail with `total footprint ledger entries: 404 > 400` and `write ledger entries: 201 > 200` |
+| A vault sums every depositor's balance in one call | 400 footprint entries<br/>**Redesign:** Keep a running total updated on each deposit and withdrawal | 398 entries read pass; 399 fail with `total footprint ledger entries: 401 > 400` |
+| A vault reads balances nobody touched for months | 200 disk-read entries and 200 written entries; 200,000 disk-read bytes and 132,096 written bytes<br/>**Redesign:** Extend the lifetime of entries the vault reads together, or read them in pages | 201 expired entries fail with `disk read ledger entries: 201 > 200` and `write ledger entries: 201 > 200`; the same entries read while live pass with 0 disk reads |
+| A vault emits one event listing every depositor | 16,384 bytes of events and return value<br/>**Redesign:** An event with the change only, or each depositor's event emitted by their own transaction; the limit is on the total of a transaction's events | 44 bytes per account address; 369 pass, 370 fail with `contract events size bytes: 16396 > 16384` |
+| A vault function returns the whole depositor list to a transaction | 16,384 bytes of events and return value<br/>**Redesign:** Return the list in pages | A test passes a call whose event and return value total 17,124 bytes; on testnet, a call with an 11,000-byte event and a 6,000-byte return value passed simulation and failed after inclusion with `return value pushes events size above network config maximum` |
+| A vault keeps every depositor in one list or map value | 65,536 bytes per entry<br/>**Redesign:** One entry per depositor, keyed by address | A 66,000-byte value fails with `size: 66072 > 65536` |
+| A vault does a long computation in one call | 400,000,000 CPU instructions<br/>**Redesign:** Split the work across transactions, and keep its progress in storage, since the parts no longer succeed or fail together | 60,000 SHA-256 rounds fail with `instructions: 400001873 > 400000000` |
+| A vault reaches its strategy through a long chain of contracts | 40 MiB of memory<br/>**Redesign:** Fewer hops, or a smaller Wasm stack; see [call depth](#call-depth) | 34 frames pass at 97.67% of memory; 35 fail with `Error(Budget, ExceededLimit)` |
+
+The test host counts each written entry twice toward the 400-entry footprint limit, so 200 writes fail there with the footprint message. The network counts each entry once: on testnet, a call that writes 200 entries succeeded. A call that writes 201 passed simulation and was refused when sent, with `transaction entry-write resources exceed network config limit`. Reading an entry whose lifetime has ended restores it, so the read counts as a disk read and as a write (tested on the test host; on the network, read in source and not run). A restore of contract entries therefore meets the 132,096 written bytes before the 200,000 disk-read bytes.
+
+A transaction over 132,096 bytes, such as a call with a large argument, exceeds the transaction size limit. The test host does not check that limit, and simulation estimates the transaction's size for its fee without comparing it with the limit. On testnet, a call whose transaction, 140,144 bytes unsigned, passed simulation was refused when sent at 140,332 bytes signed, with `total transaction size exceeds network config limit`.
+
+A test measures the event's size for chosen lengths of the list:
+
+```text
+point n=1 events_bytes=160 outcome=passed
+...
+point n=369 events_bytes=16352 outcome=passed
+size(n) = 116 + 44 * n; largest list that passes: n=369 (16352 bytes)
+point n=370 events_bytes=16396 outcome=failed
+...
+```
+
+The redesigns follow the storage strategies guide: [bounded collections](/docs/build/guides/storage/storage-strategies#strategy-6-bounded-collections--a-capped-vec-or-map-in-one-entry), [an index you build yourself](/docs/build/guides/storage/storage-strategies#strategy-8-enumeration--build-the-index-yourself), and [pull settlement for unbounded holders](/docs/build/guides/storage/storage-strategies#strategy-9-pull-dont-push--lazy-settlement-for-unbounded-holders).
+
+## Call depth and memory {#call-depth}
+
+The host charges to the transaction's 40 MiB memory limit what it allocates for the call, including the Wasm linear memory of each contract on the call stack, which each contract holds on its own. Rust 1.93.1 places a contract's stack inside its linear memory, and gives Wasm targets a 1 MiB stack by default. The chain contract measured below has one function, which calls the next contract in a list.
+
+Each frame of the chain costs 1,202,631 bytes (1.15 MiB) with the default stack and 219,591 bytes (0.21 MiB) with a 64 KiB stack, measured between depths 8 and 16. Under `Env::default()`, the chain passes at depth 34 and fails at depth 35:
+
+```text wrap
+test test::default_limits_stop_chain_at_35 ... default stack depth 34 via env.invoke_contract: cpu=9021453 mem=40964218; passed, returned 33
+default stack depth 35 via env.invoke_contract: cpu=9140441 mem=41054638; failed with a panic
+HostError: Error(Budget, ExceededLimit)
+...
+```
+
+The depth-34 call's own `resources()` shows how close it comes to each limit. It counts 8,870,885 instructions, where the budget's `cpu` figure in the output above is 9,021,453:
+
+<Frame caption="A chain of 34 contract calls, default stack: the share of each per-transaction limit it uses. Test host, Env::default(), soroban-sdk 30.0.0, soroban-env-host 30.0.1, 2026-12-03.">
+
+<img
+  src="/assets/guides/fees/resource-limits/limit-use-depth-34-light.svg"
+  alt="Bar chart: a chain of 34 contract calls uses 97.67% of the memory limit, 8.75% of footprint entries, 2.22% of CPU, and none of the other five limits."
+  className="block dark:hidden"
+/>
+<img
+  src="/assets/guides/fees/resource-limits/limit-use-depth-34-dark.svg"
+  alt="Bar chart: a chain of 34 contract calls uses 97.67% of the memory limit, 8.75% of footprint entries, 2.22% of CPU, and none of the other five limits."
+  className="hidden dark:block"
+/>
+
+</Frame>
+
+| Limit             | Share  | Used by the call | Limit per transaction |
+| ----------------- | ------ | ---------------- | --------------------- |
+| CPU instructions  | 2.22%  | 8,870,885        | 400,000,000           |
+| Memory (bytes)    | 97.67% | 40,964,218       | 41,943,040            |
+| Footprint entries | 8.75%  | 35               | 400                   |
+| Disk-read entries | 0.00%  | 0                | 200                   |
+| Disk-read bytes   | 0.00%  | 0                | 200,000               |
+| Written entries   | 0.00%  | 0                | 200                   |
+| Written bytes     | 0.00%  | 0                | 132,096               |
+| Events (bytes)    | 0.00%  | 0                | 16,384                |
+
+From Protocol 28, the Wasm linear memory of a call is returned to the budget when the call returns. The host objects it created, such as `Vec`, `Map`, and `Bytes` values, stay counted until the transaction ends. So linear memory adds up only across the contracts on the call stack at the same moment, and host objects add up across the whole transaction. One contract that calls the chain contract 120 times in turn passes with 12,358,310 bytes, where 120 frames held at once would need about 144 MB. Each of those calls still adds about 84 KB, so about 470 calls in turn reach the limit.
+
+The host holds at most 100 frames on its stack and refuses the next with `Error(Context, ExceededLimit)`, whatever memory is left. A transaction's host function takes the first frame, so a transaction reaches at most 99 contracts. A unit test that calls through `env.invoke_contract` or a generated client pushes no such frame, so the test host allows 100. A test that enters the chain as a transaction does, through the host's `invoke_function`, shows the 99 (not run on a network):
+
+```text wrap
+test test::frame_limit_through_host_function ... chain of 99 contracts through Host::invoke_function, 64 KiB stack, limits off: passed, returned U32(98)
+chain of 100 contracts through Host::invoke_function, 64 KiB stack, limits off: failed with Error(Context, ExceededLimit)
+```
+
+A smaller stack does not take a chain past that limit. A call that names `InvokeError` as its error type, as the `try_invoke_contract` call in the output below does, reports the refusal as `Abort`, with no error code; one that names `soroban_sdk::Error`, as a generated client's `try_` call does for a function that returns no `Result`, reports it as `Error(Context, InvalidAction)` (read in source, not run at the frame limit). At depth 101 in a unit test, the `Abort` form, then the same call through `invoke_contract`, which panics with the host's error:
+
+```text wrap
+64 KiB stack, limits off, depth 101, through try_invoke_contract: failed, result=Err(Ok(Abort))
+64 KiB stack, limits off, depth 101, through invoke_contract: HostError: Error(Context, ExceededLimit)
+...
+```
+
+On the test host under `Env::default()`, the 64 KiB chain stops earlier: at depth 53, with `Error(Budget, ExceededLimit)` at 29% of the memory limit. The test host meters its own diagnostic work in a second budget with the same memory limit, and that budget runs out first. The limits-off run in the tables below tests a chain deeper than 52 frames, on a thread with a 256 MiB native stack.
+
+<Frame caption="Memory charged by a chain of contract calls, by call depth, against the 40 MiB limit. Test host, soroban-sdk 30.0.0, soroban-env-host 30.0.1, 2026-12-03. The 64 KiB line runs with the limits off to the 100-frame limit, marked at depth 101, the first call refused; under Env::default() the test host stops it at depth 53.">
+
+<img
+  src="/assets/guides/fees/resource-limits/memory-by-depth-light.svg"
+  alt="Line chart of memory by call depth: the default stack reaches the 40 MiB limit at depth 35; the 64 KiB stack grows about five times slower and, with limits off, stops at depth 101."
+  className="block dark:hidden"
+/>
+<img
+  src="/assets/guides/fees/resource-limits/memory-by-depth-dark.svg"
+  alt="Line chart of memory by call depth: the default stack reaches the 40 MiB limit at depth 35; the 64 KiB stack grows about five times slower and, with limits off, stops at depth 101."
+  className="hidden dark:block"
+/>
+
+</Frame>
+
+The table gives memory in bytes at chosen depths. A failing call's figure is the memory charged before the charge that failed. The calls are made through `try_invoke_contract` in a unit test, so the depths are counted as the test host counts them, and the call at depth 101 fails with no error code.
+
+| Depth | Default stack, `Env::default()` | 64 KiB stack, `Env::default()` | 64 KiB stack, limits off |
+| --- | --- | --- | --- |
+| 1 | 1,210,591 | 227,285 | 214,297 |
+| 8 | 9,592,605 | 1,728,285 | 1,728,285 |
+| 16 | 19,213,657 | 3,485,017 | 3,485,017 |
+| 34 | 40,964,218 | 7,540,858 | 7,540,858 |
+| 35 | 41,054,638, fails with `Error(Budget, ExceededLimit)` | 7,770,372 | 7,770,372 |
+| 40 |  | 8,924,557 | 8,924,557 |
+| 52 |  | 11,739,583 | 11,739,583 |
+| 53 |  | 11,977,035, fails with `Error(Budget, ExceededLimit)` | 11,977,035 |
+| 100 |  |  | 23,634,727 |
+| 101 |  |  | 23,871,877, fails with no error code |
+
+Set the stack size when you build, with a linker argument:
+
+```bash
+CARGO_TARGET_DIR=target/stack-64k \
+RUSTFLAGS="-C link-arg=-zstack-size=65536" \
+  stellar contract build --package resource-limits-chain \
+  --out-dir resource_limits/wasm/stack-64k
+```
+
+`CARGO_TARGET_DIR` keeps this build apart from the default one. `resource-limits-chain` is the package of the chain contract measured above, and `--out-dir` names the folder its Wasm goes to: put your own in their place. `stellar contract build` 30.0.1 has no option for the stack size, and soroban-sdk 30.0.0 does not set it.
+
+A contract that needs more stack than it was built with fails, and only a test that registers the compiled Wasm shows the failure. In a test, a recursion 100 levels deep with 1 KiB on the stack per level fails from a 64 KiB build, with `Error(Context, InvalidAction)` from a client's `try_` call and a panic with `Error(WasmVm, IndexBounds)` from the plain call, and passes with the default stack and when registered natively.
+
+The 34 frames the default stack allows are measured on the chain contract, one short function with nothing on its heap; a contract with more code or more memory in use fits fewer. When a call path runs through more than about 30 contracts, first remove hops. If the path must stay deep, build each contract on it with a smaller stack, which cuts each frame's memory by a factor of 5.48 at 64 KiB, and test the deepest path from the compiled Wasm.
+
+## Measuring against the network {#real-state}
+
+A unit test runs against the entries the test creates. To see what a call uses against real contracts and data, simulate it: simulation runs the call against the network's current state, without submitting it, and returns the resources for the transaction to declare and the resource fee for it to pay, both computed from what the call used. Simulation adds the return value's size to the events size it prices in the resource fee, which the test host leaves out. Stellar RPC 30.0.1 also adds a margin to what it returns: it declares the larger of 104% of the measured instructions and the measured instructions plus 50,000, or plus the request's instruction leeway when that is larger, prices the transaction's size at the larger of 110% and 500 bytes more, and raises the refundable part of the fee, rent and events, by 15%; read and written bytes get no margin (read in source, not run). The instruction margin counts against the network's limit: a call that uses more than about 384,600,000 instructions (400,000,000 divided by 1.04) passes its unit test and simulation, and the network refuses it with `transaction instructions resources exceed network config limit`. With the CLI, `stellar contract invoke --send=no` prints only the function's return value. To see the declared resources, [simulate and decode the transaction](/docs/build/guides/fees/analyzing-smart-contract-cost#measure-on-the-network). In stellar-cli 30.0.1, `--cost` prints the cost only after a transaction is sent.
+
+| Where | Which limits it checks |
+| --- | --- |
+| Simulation | CPU instructions, memory (read in source, not run) and, in Stellar RPC 30.0.1, the 400-entry footprint. A call over the written-entry, event or transaction-size limits simulates successfully and returns a fee. Over the disk-read and byte limits: read in source, not run |
+| stellar-core | The instruction, entry, byte and transaction-size limits when the transaction is submitted (read in source; on testnet, run for written entries and transaction size), and the events and return value when it is applied, after the fee is paid: on testnet, a call writing 250 entries was refused at submission, and a call emitting a 17,000-byte event and one returning 17,000 bytes each failed when applied |
+| A unit test | Every limit but transaction size and the return value |
+
+In the testnet runs, simulation's text is the error of Stellar RPC's `simulateTransaction`, and stellar-cli 30.0.1 prints it after `transaction simulation failed`. For a refusal at submission, stellar-cli 30.0.1 prints only `TxSorobanInvalid`; the text is in the error event of Stellar RPC's `sendTransaction` response. For a failure when applied, stellar-cli 30.0.1 prints the text in an error event, beside the result `ResourceLimitExceeded`.
+
+Before you send, run the call in a unit test. In that test, add the length of the return value's XDR encoding, `to_xdr(&env).len()`, to `contract_events_size_bytes`, and compare the resources simulation returns with the [limits table](#limits-table).
+
+To test a call against mainnet's contracts and data, copy them into a snapshot file with `stellar snapshot create --address`, and load the file in a test with `Env::from_ledger_snapshot_file`. The [fork testing guide](/docs/build/guides/testing/fork-testing) shows both steps. For ways to cut a call's cost once you know which limit it nears, see [analyzing smart contract cost](/docs/build/guides/fees/analyzing-smart-contract-cost).
