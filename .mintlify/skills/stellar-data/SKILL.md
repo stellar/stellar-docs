@@ -1,9 +1,9 @@
 ---
-name: data
+name: stellar-data
 description: Querying Stellar chain data via Stellar RPC (preferred) and Horizon (legacy). Covers RPC JSON-RPC methods, Horizon REST endpoints, streaming, pagination, historical queries, Hubble/Galexie for deep history, and the RPC/Horizon migration story. Use when reading balances, transactions, operations, ledgers, contract events, or building any indexer/analytics workflow.
 user-invocable: true
 argument-hint: "[data task]"
-source: https://github.com/stellar/stellar-dev-skill/tree/92434af940354a671979c17f89471ee24432dfab/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
 ---
 
 # Stellar Data: RPC + Horizon
@@ -18,10 +18,10 @@ API access for reading chain state. Stellar RPC is the preferred entry point for
 - Choosing between RPC and Horizon for a given workflow
 
 ## Related skills
-- Building transactions to send → `/.well-known/agent-skills/dapp/skill.md`
-- Smart contract simulation and event emission → `/.well-known/agent-skills/smart-contracts/skill.md`
-- Asset balance and trustline lookups → `/.well-known/agent-skills/assets/skill.md`
-- Standards (SEP-7 deeplinks, SEP-10 auth) → `/.well-known/agent-skills/standards/skill.md`
+- Building transactions to send → `/.well-known/agent-skills/stellar-dapp/skill.md`
+- Smart contract simulation and event emission → `/.well-known/agent-skills/stellar-smart-contracts/skill.md`
+- Asset balance and trustline lookups → `/.well-known/agent-skills/stellar-assets/skill.md`
+- Standards (SEP-7 deeplinks, SEP-10 auth) → `/.well-known/agent-skills/stellar-standards/skill.md`
 
 ---
 
@@ -303,7 +303,7 @@ See the full indexer directory: https://developers.stellar.org/docs/data/indexer
 
 ## Network Configuration
 
-> For a React/Next.js-specific setup, see the [dapp skill](/.well-known/agent-skills/dapp/skill.md).
+> For a React/Next.js-specific setup, see the [stellar-dapp skill](/.well-known/agent-skills/stellar-dapp/skill.md).
 > For mainnet RPC, set `STELLAR_MAINNET_RPC_URL` from a provider in the [RPC providers directory](https://developers.stellar.org/docs/data/apis/rpc/providers).
 
 ### Environment-Based Setup

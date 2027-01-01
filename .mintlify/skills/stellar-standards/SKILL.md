@@ -1,9 +1,9 @@
 ---
-name: standards
+name: stellar-standards
 description: Stellar standards, ecosystem, and reference. Covers SEPs (Stellar Ecosystem Proposals), CAPs (Core Advancement Proposals), and a quick map for picking the right standard for wallets, anchors, payments, deposits/withdrawals, federation, deep links, and KYC. Also bundles ecosystem references (DeFi protocols, dev tools, wallets, infra, community projects), curated documentation links, and MCP servers (live tools such as Raven). Use when you need to know which SEP applies, or want a starting point for ecosystem integrations, official docs, or live MCP tooling.
 user-invocable: true
 argument-hint: "[standards or ecosystem lookup]"
-source: https://github.com/stellar/stellar-dev-skill/tree/92434af940354a671979c17f89471ee24432dfab/skills
+source: https://github.com/stellar/stellar-dev-skill/tree/619c764dd587eaf069d87b06e77bcf279872ce13/skills
 ---
 
 # Standards, Ecosystem, and Resources
@@ -25,11 +25,11 @@ This file carries the SEP/CAP standards routing map. The other two live alongsid
 - Locating official docs, SDKs, or community resources
 
 ## Related skills
-- Implementing a SEP-41 token interface → `/.well-known/agent-skills/assets/skill.md`, `/.well-known/agent-skills/smart-contracts/skill.md`
-- Frontend SEP-7 / SEP-10 flows → `/.well-known/agent-skills/dapp/skill.md`
-- CAPs for cryptography (BLS, BN254, Poseidon) → `/.well-known/agent-skills/zk-proofs/skill.md`
-- x402/MPP protocol context → `/.well-known/agent-skills/agentic-payments/skill.md`
-- SEP-55 verified builds for mainnet contracts → `/.well-known/agent-skills/smart-contracts/skill.md`
+- Implementing a SEP-41 token interface → `/.well-known/agent-skills/stellar-assets/skill.md`, `/.well-known/agent-skills/stellar-smart-contracts/skill.md`
+- Frontend SEP-7 / SEP-10 flows → `/.well-known/agent-skills/stellar-dapp/skill.md`
+- CAPs for cryptography (BLS, BN254, Poseidon) → `/.well-known/agent-skills/stellar-zk-proofs/skill.md`
+- x402/MPP protocol context → `/.well-known/agent-skills/stellar-agentic-payments/skill.md`
+- SEP-55 verified builds for mainnet contracts → `/.well-known/agent-skills/stellar-smart-contracts/skill.md`
 
 ---
 
@@ -92,6 +92,7 @@ Treat this file as a routing map, not a source of final governance/status truth.
 - [CAP-0075](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0075.md): Poseidon/Poseidon2 permutation primitives — Final, Protocol 25+
 - [CAP-0079](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0079.md): muxed-address strkey conversion proposal
 - [CAP-0080](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0080.md): BN254 G1 MSM, Fr arithmetic, on-curve checks — Implemented, Protocol 26+
+- [CAP-0087](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0087.md): ML-DSA (FIPS 204) signature verification host functions — Implemented, Protocol 30. See `/.well-known/agent-skills/stellar-post-quantum/skill.md`
 
 Use the CAP preamble status fields as the source of truth for implementation readiness.
 
@@ -126,10 +127,10 @@ Use the CAP preamble status fields as the source of truth for implementation rea
 - Step 5: Document dependencies on draft standards explicitly.
 
 ## Related docs
-- Contract implementation details: [`/.well-known/agent-skills/smart-contracts/skill.md`](/.well-known/agent-skills/smart-contracts/skill.md)
-- Advanced architecture guidance: [`/.well-known/agent-skills/smart-contracts/skill.md#development-patterns`](/.well-known/agent-skills/smart-contracts/skill.md#development-patterns)
-- RPC and data access: [`/.well-known/agent-skills/data/skill.md`](/.well-known/agent-skills/data/skill.md)
-- Security considerations: [`/.well-known/agent-skills/smart-contracts/skill.md#security`](/.well-known/agent-skills/smart-contracts/skill.md#security)
+- Contract implementation details: [`/.well-known/agent-skills/stellar-smart-contracts/skill.md`](/.well-known/agent-skills/stellar-smart-contracts/skill.md)
+- Advanced architecture guidance: [`/.well-known/agent-skills/stellar-smart-contracts/skill.md#development-patterns`](/.well-known/agent-skills/stellar-smart-contracts/skill.md#development-patterns)
+- RPC and data access: [`/.well-known/agent-skills/stellar-data/skill.md`](/.well-known/agent-skills/stellar-data/skill.md)
+- Security considerations: [`/.well-known/agent-skills/stellar-smart-contracts/skill.md#security`](/.well-known/agent-skills/stellar-smart-contracts/skill.md#security)
 
 ---
 
@@ -344,7 +345,7 @@ Open protocol that connects mobile wallets to dapps. It defines a `stellar` name
 - **Methods**: `stellar_signXDR`, `stellar_signAndSubmitXDR`, `stellar_signMessage`, `stellar_signAuthEntry`
 - **Events**: `accountsChanged`, `chainChanged`
 - **Status**: the Stellar RPC standard is a proposal under review, so shapes can change
-- **Dapp integration**: the Stellar Wallets Kit WalletConnect module needs a project ID and app metadata. See [dapp/walletconnect.md](/.well-known/agent-skills/dapp/skill.md#walletconnect-on-stellar)
+- **Dapp integration**: the Stellar Wallets Kit WalletConnect module needs a project ID and app metadata. See [stellar-dapp/walletconnect.md](/.well-known/agent-skills/stellar-dapp/skill.md#walletconnect-on-stellar)
 
 #### WalletConnect Pay
 Payment network where WalletConnect Pay builds the payment and the wallet only signs. Supports Stellar since 29 October 2026; LOBSTR was the first live wallet.
@@ -356,7 +357,7 @@ Payment network where WalletConnect Pay builds the payment and the wallet only s
   - Advertise only `G...` accounts. Muxed (`M...`) accounts are not valid
   - The account must exist and hold a USDC trustline with enough USDC, or the gateway does not offer Stellar
   - Do not change the fee, sequence number, time bounds, memo or operations. The gateway rejects a changed envelope
-- **Implementation guide**: [dapp/walletconnect.md](/.well-known/agent-skills/dapp/skill.md#wallet-accept-walletconnect-pay)
+- **Implementation guide**: [stellar-dapp/walletconnect.md](/.well-known/agent-skills/stellar-dapp/skill.md#wallet-accept-walletconnect-pay)
 
 ## Developer Tools
 
@@ -438,7 +439,7 @@ Audited smart contract library for Stellar (track latest release tags before pin
 
 ### Security Tools
 
-Usage details, detector lists, and workflow guidance live in [the smart contract security guide](/.well-known/agent-skills/smart-contracts/skill.md#tooling). Catalog:
+Usage details, detector lists, and workflow guidance live in [the smart contract security guide](/.well-known/agent-skills/stellar-smart-contracts/skill.md#tooling). Catalog:
 
 - [Scout Soroban](https://github.com/CoinFabrik/scout-soroban) (CoinFabrik) - static analysis, 20+ detectors, VSCode extension, SARIF output ([examples](https://github.com/CoinFabrik/scout-soroban-examples))
 - [Security Detectors SDK](https://github.com/OpenZeppelin/soroban-security-detectors-sdk) (OpenZeppelin) - pre-built detectors plus a framework for custom ones
@@ -504,7 +505,7 @@ Each oracle below returns a timestamp and leaves the freshness check to your con
 
 `now` is `env.ledger().timestamp()`, in seconds. Pyth Pro timestamps are in microseconds.
 
-**Two sources for funds.** A contract that liquidates or mints against a price should read two independent oracles and refuse when they diverge past a set bound. Oracle input validation is covered in [the smart contract security guide](/.well-known/agent-skills/smart-contracts/skill.md#security).
+**Two sources for funds.** A contract that liquidates or mints against a price should read two independent oracles and refuse when they diverge past a set bound. Oracle input validation is covered in [the smart contract security guide](/.well-known/agent-skills/stellar-smart-contracts/skill.md#security).
 
 #### Reflector Network
 Community-powered price oracle for Stellar.
@@ -584,6 +585,14 @@ Suite of open standards for fiat-crypto bridges.
 SDF-maintained platform for building SEP-compliant anchors.
 - **Docs**: https://developers.stellar.org/docs/learn/fundamentals/anchors
 - **GitHub**: https://github.com/stellar/java-stellar-anchor-sdk
+
+#### TroqPay
+Global account for people and businesses, with balances in USDC on Stellar. Every account has its own Stellar address, so any Stellar app, wallet or exchange can send it USDC with no API key. Account holders add Brazilian reais by Pix and Mexican pesos by SPEI from accounts in their name, and the money arrives as USDC. The TroqPay API and TypeScript SDK pay out to bank accounts (Pix, SPEI, ACH, wire, SWIFT, SEPA) and to Stellar wallets. In production, the account owner approves each payout in the TroqPay app.
+- **Website**: https://troqpay.com
+- **Docs**: https://docs.troqpay.com
+- **SDK**: https://github.com/troqpay/sdk (`npm install @troqpay/sdk`)
+- **Testnet**: sandbox on Stellar testnet, see https://docs.troqpay.com/guides/quickstart
+- **Use Case**: USDC on-ramp from BRL and MXN, USDC off-ramp to local bank accounts, supplier and team payouts
 
 ### Block Explorers
 
@@ -690,6 +699,7 @@ Notable teams shipping production-level code on Stellar. For a broader directory
 | **Ultra Stellar** | [ultrastellar.com](https://ultrastellar.com) | [lobstrco](https://github.com/lobstrco) | [@Lobstrco](https://x.com/Lobstrco) | LOBSTR wallet, StellarExpert |
 | **Trustless Work** | [trustlesswork.com](https://www.trustlesswork.com) | [Trustless-Work](https://github.com/Trustless-Work) | [@TrustlessWork](https://x.com/TrustlessWork) | Escrow-as-a-Service platform |
 | **Boundless** | [boundlessfi.xyz](https://www.boundlessfi.xyz) | [boundlessfi](https://github.com/boundlessfi) | [@boundless_fi](https://x.com/boundless_fi) | Hackathon, bounty, grant, and crowdfunding platform |
+| **TroqPay** | [troqpay.com](https://troqpay.com) | [troqpay](https://github.com/troqpay) | [@troqpay](https://x.com/troqpay) | Global account API and TypeScript SDK: USDC on Stellar, payouts to local bank accounts |
 
 ## Project Directories
 
@@ -831,7 +841,7 @@ For DeFi protocols, wallets, oracles, gaming/NFTs, cross-chain bridges, and buil
 
 ## Security
 
-Vulnerability patterns, checklists, tooling (static analysis, formal verification, monitoring), the Audit Bank, and the Immunefi bounty programs are covered in [the smart contract security guide](/.well-known/agent-skills/smart-contracts/skill.md#security). The [Security Tools catalog in ecosystem.md](#security-tools) lists the tool links.
+Vulnerability patterns, checklists, tooling (static analysis, formal verification, monitoring), the Audit Bank, and the Immunefi bounty programs are covered in [the smart contract security guide](/.well-known/agent-skills/stellar-smart-contracts/skill.md#security). The [Security Tools catalog in ecosystem.md](#security-tools) lists the tool links.
 
 Additional resources not covered there:
 - [HackerOne VDP](https://stellar.org/grants-and-funding/bug-bounty) - Web application vulnerabilities
@@ -842,7 +852,7 @@ Additional resources not covered there:
 
 ## Zero-Knowledge Proofs (Status-Sensitive)
 
-For comprehensive ZK development guidance, see the [zk-proofs skill](/.well-known/agent-skills/zk-proofs/skill.md).
+For comprehensive ZK development guidance, see the [stellar-zk-proofs skill](/.well-known/agent-skills/stellar-zk-proofs/skill.md).
 
 Always verify CAP status and network support before treating any ZK primitive as production-available.
 
